@@ -7,7 +7,9 @@ changed.
 
     image sig  covers:  board.selectedItem identity, image loaded
                         state, view.zoom/offsetX/offsetY, viewport
-                        dims + DPR
+                        dims + DPR, capture-preview state (which
+                        image is being rendered — source or capture
+                        index)
     overlay sig covers: same base, plus overlay toggles
                         (board.showSelection / showContext /
                         showMultimask)
@@ -16,6 +18,17 @@ Placeholder text (`"waiting for a task"`, `"loading…"`) lives on
 the OVERLAY layer.  The image layer clears to transparent when
 there is no image or the image hasn't loaded yet; the shared pgkit
 CSS provides the dark fill under both layers.
+
+CAPTURE PREVIEW
+===============
+When `board.previewedCaptureIdx >= 0` and `board.previewedCaptureImg`
+is loaded, `currentFitRect` and `fitView` use the capture's natural
+dimensions instead of the source canvas's.  `_drawOverlayCanvas`
+suppresses overlays entirely in that mode (see the module docstring
+of `pg_state.py`, CANVAS PREVIEW).
+
+The signatures include the preview index so a preview switch (or a
+"Show source" click) triggers exactly one repaint of each layer.
 
 CHROME TEXT — CACHED AS AN OFFSCREEN BLIT
 =========================================
@@ -43,6 +56,10 @@ Overlay layer (placeholder case):
     clearRect                          (cheap)
     drawImage(cached placeholder)      (cheap)
 
+Overlay layer (capture-preview case):
+    clearRect                          (cheap)
+    (no overlays — suppressed)
+
 The only non-cached work is `_buildTinted` in `pg_view_image.js`,
 which iterates every pixel of a grayscale mask to tint it.  It runs
 exactly once per (mask, color) pair — the results are cached on
@@ -61,23 +78,36 @@ import {
 import { drawImageLayer, drawTintOverlays } from "./pg_view_image.js";
 
 /* ============================================================
-   Fit-rect helpers (unchanged interface; callers in
-   pg_dispatch.js use zoomAt / fitView from here)
+   Fit-rect helpers
    ============================================================ */
+
+/* True iff we're currently rendering a captured image (not the
+ * source canvas).  When true, the image to draw is
+ * `board.previewedCaptureImg`; when false it's the source canvas
+ * from `payload.canvas_b64`. */
+function _previewingCapture() {
+  return board.previewedCaptureIdx >= 0 && board.previewedCaptureImg !== null;
+}
 
 export function currentFitRect() {
   const item = board.selectedItem;
   if (!item) return null;
   const payload = item.payload || {};
-  const canvasImg = getCachedImage(payload.canvas_b64);
-  if (!canvasImg || !canvasImg.complete || !canvasImg.naturalWidth) {
+
+  let img;
+  if (_previewingCapture()) {
+    img = board.previewedCaptureImg;
+  } else {
+    img = getCachedImage(payload.canvas_b64);
+  }
+  if (!img || !img.complete || !img.naturalWidth) {
     return null;
   }
-  const W = canvasImg.naturalWidth;
-  const H = canvasImg.naturalHeight;
+  const W = img.naturalWidth;
+  const H = img.naturalHeight;
   const s = view.zoom;
   return {
-    img: canvasImg,
+    img,
     W, H, s,
     w: W * s, h: H * s,
     x0: view.offsetX, y0: view.offsetY,
@@ -87,18 +117,24 @@ export function currentFitRect() {
 export function fitView() {
   const item = board.selectedItem;
   if (!item) return;
-  const payload = item.payload || {};
-  const canvasImg = getCachedImage(payload.canvas_b64);
-  if (!canvasImg) return;
-  if (!canvasImg.complete || !canvasImg.naturalWidth) {
-    canvasImg.addEventListener("load", () => {
+
+  let img;
+  if (_previewingCapture()) {
+    img = board.previewedCaptureImg;
+  } else {
+    const payload = item.payload || {};
+    img = getCachedImage(payload.canvas_b64);
+  }
+  if (!img) return;
+  if (!img.complete || !img.naturalWidth) {
+    img.addEventListener("load", () => {
       fitView();
       import("./pg_dispatch.js").then(m => m.draw()).catch(() => {});
     }, { once: true });
     return;
   }
-  const W = canvasImg.naturalWidth;
-  const H = canvasImg.naturalHeight;
+  const W = img.naturalWidth;
+  const H = img.naturalHeight;
   const cw = window.innerWidth, ch = window.innerHeight;
   const pad = 40;
   const zoom = Math.min((cw - 2 * pad) / W, (ch - 2 * pad) / H);
@@ -144,10 +180,23 @@ function _imageSig() {
   const item = board.selectedItem;
   if (!item) return "none|" + _viewportKey();
   const payload = item.payload || {};
-  if (!payload.canvas_b64) return "none|" + _viewportKey();
-  const img = getCachedImage(payload.canvas_b64);
-  const loaded = (img && img.complete && img.naturalWidth) ? "1" : "0";
+
+  const previewing = _previewingCapture();
+  if (!previewing && !payload.canvas_b64) {
+    return "none|" + _viewportKey();
+  }
+
+  let loaded;
+  if (previewing) {
+    const img = board.previewedCaptureImg;
+    loaded = (img && img.complete && img.naturalWidth) ? "1" : "0";
+  } else {
+    const img = getCachedImage(payload.canvas_b64);
+    loaded = (img && img.complete && img.naturalWidth) ? "1" : "0";
+  }
+
   return _itemKey()
+       + "|" + (previewing ? "cap" + board.previewedCaptureIdx : "src")
        + "|" + loaded
        + "|" + _transformKey()
        + "|" + _viewportKey();
@@ -157,11 +206,19 @@ function _overlaySig() {
   const item = board.selectedItem;
   if (!item) return "no-item|" + _viewportKey();
   const payload = item.payload || {};
-  if (!payload.canvas_b64) return "no-canvas|" + _viewportKey();
-  const img = getCachedImage(payload.canvas_b64);
-  if (!img || !img.complete || !img.naturalWidth) {
-    return "loading|" + _viewportKey();
+
+  const previewing = _previewingCapture();
+  if (!previewing && !payload.canvas_b64) {
+    return "no-canvas|" + _viewportKey();
   }
+
+  if (!previewing) {
+    const img = getCachedImage(payload.canvas_b64);
+    if (!img || !img.complete || !img.naturalWidth) {
+      return "loading|" + _viewportKey();
+    }
+  }
+
   // Number of multimask masks helps the sig change when a snapshot
   // gains/loses entries without an item switch.  Cheap: object-key
   // count of a per-task dict.
@@ -169,6 +226,7 @@ function _overlaySig() {
   const mmMaskCount = (mm && mm.masks)
     ? Object.keys(mm.masks).length : 0;
   return "loaded|" + _itemKey()
+       + "|" + (previewing ? "cap" + board.previewedCaptureIdx : "src")
        + "|" + _transformKey()
        + "|" + _viewportKey()
        + "|" + (board.showSelection ? "1" : "0")
@@ -243,6 +301,16 @@ function _drawOverlayCanvas() {
   const item = board.selectedItem;
   if (!item || !(item.payload && item.payload.canvas_b64)) {
     _drawPlaceholder(overlayCtx, cw, ch, "waiting for a task");
+    return;
+  }
+
+  // Capture preview: suppress overlays entirely.  The capture may
+  // be at a different resolution than the source crop frame (outpaint
+  // workflows), so overlays would be misaligned, and even for inpaint
+  // captures the visual noise is not wanted while reviewing the
+  // result.  "Show source" restores the input view where overlays
+  // make sense.
+  if (_previewingCapture()) {
     return;
   }
 

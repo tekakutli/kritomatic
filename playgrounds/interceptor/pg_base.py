@@ -1,11 +1,27 @@
 """Interceptor's panel body and CSS.
 
-Sections: Tasks, Selected task, Multimask areas, Controlnets, Canvas.
+Sections: Tasks, Selected task (with Mode toggle), Captured, Multimask
+areas, Controlnets, Canvas.
 
 The Selected task section shows the workflow name, params, crop
 bounds, and (if present) warnings from the daemon, plus the prompt
 textarea and the Run / Discard buttons.  After Run returns, the
 result line (pasted layers, timing) appears below the buttons.
+
+The Mode subsection toggles **capture mode**.  When capture mode is
+on, Run stores the raw results in the Captured section instead of
+pasting them into Krita or publishing to the outpaint playground.
+Send and Delete in that section act on individual entries.
+
+The Captured section is populated when capture mode returns images.
+Each card is a thumbnail with two actions below it: → (Send to the
+active Krita document; repeatable — each press creates a new layer
+with a hash-suffixed name) and × (delete from the captured list).
+Clicking the thumbnail body previews the capture at full size in the
+canvas; a "Show source" button appears at the bottom of the section
+so the user can return to the input canvas.  The section itself is
+hidden when `captured` is empty, so users who don't use capture mode
+never see it.
 
 The Multimask areas section is populated when the daemon sends a
 multimask snapshot (i.e. the intercepted workflow uses a
@@ -43,6 +59,9 @@ Selection and context default OFF: the canvas shows the raw
 prepared image unless the user opts in.  Multimask defaults ON when
 a snapshot is present, because seeing the area masks is the whole
 point of reviewing a multimask workflow.
+
+Overlays are suppressed while previewing a captured image — see
+the Captured section notes above.
 
 Controlnet thumbnails live in the panel, not on the canvas.  They
 are RGB images (depth maps, canny edges, pose skeletons), not masks
@@ -92,7 +111,9 @@ Six statuses are rendered in `.taskStatus`:
 the daemon's live `intercepted_batches` registry — see
 `interceptor_server.py`'s "Task expiry" docstring.  Without the
 dedicated colour the status falls through to the default grey,
-indistinguishable from `cancelled`.
+indistinguishable from `cancelled`.  Note that `done` tasks with
+captured entries are NEVER flipped to `expired`: captures belong
+to the interceptor, not the daemon.
 """
 
 PG_CSS = r"""
@@ -245,6 +266,131 @@ PG_CSS = r"""
     accent-color: #00e5ff;
     margin: 0;
     cursor: pointer;
+  }
+
+  /* ---- Captured (capture mode) ---- */
+  #capturedInfo {
+    font-size:10px; color:#5a6774;
+    line-height:1.5; margin-bottom:6px;
+    white-space: pre-line; overflow-wrap: anywhere;
+  }
+
+  .capList {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
+    gap: 8px;
+    margin-top: 6px;
+  }
+  .capList .empty {
+    grid-column: 1 / -1;
+    font-size:10px; color:#3d4756;
+    font-style:italic; padding:3px 4px;
+  }
+
+  .capThumbWrap {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    border: 1px solid #223040;
+    border-radius: 2px;
+    padding: 4px;
+    background: rgba(220,230,242,0.015);
+    cursor: pointer;
+    transition: border-color 0.12s;
+  }
+  .capThumbWrap:hover { border-color: #34445a; }
+  .capThumbWrap.active {
+    border-color: #00e5ff;
+    box-shadow: 0 0 0 1px #00e5ff;
+  }
+
+  .capThumbImg {
+    width: 100%;
+    aspect-ratio: 1 / 1;
+    object-fit: contain;
+    display: block;
+    background: #050810;
+    border-radius: 1px;
+    pointer-events: none;
+  }
+
+  .capThumbLabel {
+    font-size: 9px;
+    color: #5a6774;
+    font-variant-numeric: tabular-nums;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    text-align: center;
+  }
+
+  #ui .capThumbActions {
+    display: flex;
+    gap: 4px;
+    justify-content: space-between;
+  }
+
+  #ui .capThumbActions button {
+    flex: 1 1 auto;
+    height: 20px;
+    margin: 0;
+    padding: 0;
+    border: 1px solid #34445a;
+    border-radius: 2px;
+    background: #14181f;
+    color: #a8b5c4;
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1;
+    cursor: pointer;
+    transition: background 0.12s, color 0.12s, border-color 0.12s;
+  }
+  #ui .capThumbActions .capSendBtn {
+    color: #ffe4b8;
+    border-color: rgba(255, 220, 120, 0.55);
+  }
+  #ui .capThumbActions .capSendBtn:hover:not(:disabled) {
+    background: rgba(255, 220, 120, 0.10);
+    border-color: rgba(255, 230, 140, 0.90);
+    color: #fff2d8;
+  }
+  #ui .capThumbActions .capSendBtn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+  #ui .capThumbActions .capDeleteBtn {
+    color: #ffb0bc;
+    border-color: rgba(255, 105, 125, 0.55);
+  }
+  #ui .capThumbActions .capDeleteBtn:hover:not(:disabled) {
+    background: rgba(220, 90, 110, 0.10);
+    border-color: rgba(255, 130, 150, 0.90);
+    color: #ffd0d8;
+  }
+  #ui .capThumbActions .capDeleteBtn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  #ui button#showSourceBtn {
+    border-color: rgba(180, 200, 255, 0.72);
+    color: #c8d4ff;
+    margin-top: 6px;
+  }
+  #ui button#showSourceBtn:hover:not(:disabled) {
+    border-color: rgba(200, 215, 255, 1.00);
+    background: rgba(180, 200, 255, 0.10);
+    color: #dfe6ff;
+  }
+
+  #capPreviewInfo {
+    font-size: 10px;
+    color: #5a6774;
+    margin-top: 6px;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.5;
   }
 
   /* ---- Multimask areas ---- */
@@ -408,11 +554,39 @@ PG_PANEL_BODY = r"""
                     placeholder="prompt override (blank = keep original)"
           ></textarea>
         </div>
+        <div class="overlayRow" style="margin-top:8px; margin-bottom:2px;">
+          <span class="label">Mode</span>
+          <label class="check">
+            <input type="checkbox" id="captureMode">
+            capture
+          </label>
+        </div>
+        <div style="font-size:9px;color:#3d4756;margin-bottom:6px;
+                    line-height:1.5;">
+          Capture: Run stores results in this panel instead of pasting
+          into Krita.  Use the Captured section below to Send or
+          Delete.
+        </div>
         <div class="row" style="margin-top:8px;">
           <button id="runBtn" disabled>Inpaint</button>
           <button id="discardBtn" disabled>Discard</button>
         </div>
         <div id="resultInfo"></div>
+      </div>
+    </details>
+
+    <details class="section" open id="capturedSection" style="display:none;">
+      <summary>Captured (<span id="capturedCount">0</span>)</summary>
+      <div class="section-body">
+        <div id="capturedInfo"></div>
+        <div id="capturedList" class="capList"></div>
+        <div class="row" style="margin-top:6px;">
+          <button id="showSourceBtn" style="display:none;"
+                  title="Return canvas to showing the input canvas.">
+            ↺ Show source
+          </button>
+        </div>
+        <div id="capPreviewInfo"></div>
       </div>
     </details>
 

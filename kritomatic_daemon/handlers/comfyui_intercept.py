@@ -17,7 +17,7 @@ place:
     `_post_intake`, `notify_interceptor_cancel`.
   · The `InterceptCommands` handler with `comfy_set_intercept`,
     `comfy_resume_intercepted`, `comfy_discard_intercepted`,
-    `comfy_list_intercepted`.
+    `comfy_list_intercepted`, `comfy_paste_captured`.
   · `_poll_job_for_resume` — the standalone poll loop the resume path
     uses (no `_BatchRecord`, no cancellation event).
 
@@ -54,6 +54,34 @@ intrinsically per-run user intent ("I want THIS area to say THIS"),
 while a controlnet apply toggle is workflow configuration (whether
 this checkpoint uses ControlNet X at all).
 
+CAPTURE MODE
+============
+`comfy_resume_intercepted` accepts a `capture_mode` flag.  When true,
+the daemon does NOT paste into Krita and does NOT publish an
+outpaint_result event.  Instead it returns the raw downloaded images
+as `data.captured` — a list of `{hash, b64, width, height, name,
+node_id}` entries.  The interceptor playground stores them and lets
+the user Send each entry individually via `comfy_paste_captured`
+(repeatable — the interceptor never pops the stored entry on Send).
+Captured entries the user never sends simply live in the interceptor's
+task state until the interceptor's GC sweeps the task (30 min).
+
+`comfy_paste_captured` runs `paste_result` under `_paste_lock`, same
+as the batch pipeline.  It does NOT publish `paste_applied` or
+`canvas_update` events — those belong to the batch pipeline, and the
+interceptor (which is the only caller) has no browser-side subscriber
+for them.  If a running inpaint playground tab is open when a capture
+is sent, its canvas will be stale until it next queries `comfy_status`;
+this matches the behavior of the direct `comfy_paste_image_b64`
+command.
+
+The `paste_config` used at Send time comes from the interceptor's
+task payload (snapshotted at intake time via the new `paste_config`
+field `_post_intake` now carries).  A change to the workflow's paste
+settings between intake and Send does not retroactively affect an
+existing capture — same "what you reviewed is what runs" contract
+that applies to the prompt override.
+
 OUTPAINT ROUTING
 ================
 `comfy_resume_intercepted` reads DESTINATION (or legacy OUTPAINT)
@@ -66,11 +94,15 @@ controlnets snapshot handling runs BEFORE this branch, so a
 controlnet workflow with outpaint destination still carries the
 snapshot through intake / item / display; only the paste step is
 skipped.
+
+Capture mode takes precedence over both branches: when
+`capture_mode=True`, neither paste NOR outpaint publish happens.
 """
 
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import time
 import urllib.error
@@ -89,6 +121,7 @@ from ..utils.comfyui_proxy_client import (
 from .comfyui_document import (
     _check_color_mode,
     _get_live_active_document,
+    _png_dimensions,
 )
 from .comfyui_paste import (
     download_outputs,
@@ -580,6 +613,11 @@ def _make_intercepted_batch(
     `@`-resource blobs (for display in the interceptor's canvas),
     and — when present — the multimask and controlnets snapshots
     (for display in the interceptor's panel).
+
+    The `paste_config` snapshot is what makes capture-mode Sends
+    correct: `comfy_paste_captured` uses it verbatim, so a change to
+    the workflow's paste settings between intake and Send does not
+    retroactively affect the batch.
     """
     # batch_id: suffix per-run index when count > 1 so ids are
     # distinct across runs of the same comfy_generate call.
@@ -676,6 +714,11 @@ def _post_intake(record) -> tuple:
     `payload`, not inside it — `payload` is conceptually the inpaint
     data, and the two snapshot fields are a different concern the
     interceptor stores in its own state.
+
+    `paste_config` is included in `payload` so the interceptor's
+    capture-mode Send path has everything it needs to call
+    `comfy_paste_captured` later without any further round-trip to
+    the daemon.  See the module docstring, CAPTURE MODE.
     """
     url = record.interceptor_url
     body = {
@@ -690,6 +733,7 @@ def _post_intake(record) -> tuple:
             "params":          record.params_snapshot,
             "crop_bounds":     list(record.crop_bounds),
             "output_rotation": record.output_rotation,
+            "paste_config":    dict(record.paste_config),
             "warnings":        list(record.warnings),
         },
     }
@@ -742,6 +786,13 @@ def notify_interceptor_cancel(url: str,
     mark the item cancelled before the user tries to run it and gets
     "batch expired or unknown".  Failure is swallowed: the
     interceptor's resume path handles a missing batch gracefully.
+
+    Note: this is only meaningful BEFORE `comfy_resume_intercepted`
+    has run.  After it runs (regardless of capture_mode), the batch
+    is gone from `_intercepted_batches`, `comfy_cancel` finds nothing,
+    and no cancel notification is sent — which is correct: the
+    generation has already finished and the images are in the
+    interceptor's captured store.
     """
     if not url:
         return
@@ -904,7 +955,12 @@ class InterceptCommands(AutoDispatchHandler):
                   "before calling this; the daemon does not push "
                   "multimask state itself.  Controlnets state is NOT "
                   "pushed back — controlnet configuration is "
-                  "workflow-authority, not per-run intent.",
+                  "workflow-authority, not per-run intent.  When "
+                  "--capture_mode is True, the daemon does NOT paste "
+                  "into Krita and does NOT publish an outpaint_result "
+                  "event; instead it returns the raw downloaded "
+                  "images as data.captured (see the module docstring, "
+                  "CAPTURE MODE).",
         args={
             "--batch_id":         {"type": "str", "required": True,
                                    "help": "batch id from the intake "
@@ -915,10 +971,19 @@ class InterceptCommands(AutoDispatchHandler):
                                            "'prompt' Primitive. "
                                            "No-op if the workflow has "
                                            "no such slot."},
+            "--capture_mode":     {"type": "bool", "default": False,
+                                   "help": "If True, return the raw "
+                                           "downloaded images to the "
+                                           "caller instead of pasting "
+                                           "into Krita.  The interceptor "
+                                           "stores them and lets the "
+                                           "user Send individually via "
+                                           "comfy_paste_captured."},
         },
     )
     def comfy_resume_intercepted(self, batch_id,
-                                 prompt_override=None):
+                                 prompt_override=None,
+                                 capture_mode=False):
         parent = self.parent
 
         # Sweep first so an expired record cannot be resumed.
@@ -1027,6 +1092,58 @@ class InterceptCommands(AutoDispatchHandler):
                 "data": {
                     "batch_id": record.batch_id,
                     "job_id": job_id,
+                },
+            }
+
+        # ---- CAPTURE MODE — skip paste and outpaint, return raw images ----
+        #
+        # Capture mode is the "review before applying" path: the user
+        # gets the raw images back and decides later (via Send in the
+        # interceptor's Captured section) whether to paste any of
+        # them, and to which document.  Repeats of the same Send are
+        # allowed — the interceptor never pops the stored entry.
+        #
+        # No paste means the user's original document is untouched.
+        # No outpaint_result event means an open outpaint tab will
+        # not auto-update; that is intentional (the user has not yet
+        # decided where the image belongs).
+        #
+        # See the module docstring, CAPTURE MODE.
+        if capture_mode:
+            captured = []
+            for out in downloaded:
+                png_bytes = out.get("png_bytes") or b""
+                if not png_bytes:
+                    continue
+                try:
+                    w, h = _png_dimensions(png_bytes)
+                except Exception:
+                    w, h = 0, 0
+                h_hex = hashlib.sha256(png_bytes).hexdigest()[:16]
+                captured.append({
+                    "hash":    h_hex,
+                    "b64":     base64.b64encode(png_bytes).decode("ascii"),
+                    "width":   int(w),
+                    "height":  int(h),
+                    "name":    out.get("name", ""),
+                    "node_id": out.get("node_id", ""),
+                })
+            elapsed = time.time() - started
+            return {
+                "success": True,
+                "message": (
+                    f"Captured {len(captured)} image(s) \u2014 "
+                    f"not yet sent"
+                ),
+                "data": {
+                    "batch_id": record.batch_id,
+                    "job_id": job_id,
+                    "workflow": record.workflow_name,
+                    "capture_mode": True,
+                    "image_count": len(captured),
+                    "timing": round(elapsed, 3),
+                    "prompt_override_applied": prompt_override_applied,
+                    "captured": captured,
                 },
             }
 
@@ -1200,3 +1317,110 @@ class InterceptCommands(AutoDispatchHandler):
                 "enabled": parent._intercept_enabled,
             },
         }
+
+    @command(
+        category="comfyui",
+        help_text="Paste a single captured image (from a prior "
+                  "capture_mode resume) into the active Krita document. "
+                  "Called by the interceptor's Send action.  Repeatable "
+                  "— the same image can be sent multiple times, each "
+                  "creating a new layer.  Does NOT publish "
+                  "paste_applied or canvas_update events; those are "
+                  "reserved for the batch pipeline.",
+        args={
+            "--image_b64":      {"type": "str",   "required": True,
+                                 "help": "Base64 PNG of the captured "
+                                         "image."},
+            "--crop_bounds":    {"type": "json",  "required": True,
+                                 "help": "[x, y, w, h] in document "
+                                         "coordinates — usually the "
+                                         "source's crop_bounds."},
+            "--output_rotation": {"type": "float", "default": 0.0,
+                                  "help": "Rotation in degrees that "
+                                          "the batch ran under, from "
+                                          "the source's "
+                                          "output_rotation."},
+            "--paste_config":   {"type": "json",  "required": False,
+                                 "help": "Dict of paste_config "
+                                         "(name, x, y, batch_mode, "
+                                         "resize_canvas) from the "
+                                         "source's paste_config. "
+                                         "The 'name' key (if set) "
+                                         "controls the layer name."},
+        },
+    )
+    def comfy_paste_captured(self, params):
+        parent = self.parent
+
+        image_b64 = params.get("image_b64") or ""
+        if not image_b64:
+            return {"success": False, "message": "image_b64 is required"}
+
+        try:
+            png = base64.b64decode(image_b64)
+        except Exception as e:
+            return {"success": False, "message": f"bad base64: {e}"}
+
+        crop_bounds_raw = params.get("crop_bounds")
+        if not crop_bounds_raw:
+            return {"success": False, "message": "crop_bounds is required"}
+        try:
+            if isinstance(crop_bounds_raw, str):
+                crop_bounds_raw = json.loads(crop_bounds_raw)
+            crop_bounds = tuple(int(x) for x in crop_bounds_raw)
+            if len(crop_bounds) != 4:
+                raise ValueError("crop_bounds must be 4 ints")
+        except (TypeError, ValueError) as e:
+            return {"success": False,
+                    "message": f"bad crop_bounds: {e}"}
+
+        try:
+            output_rotation = float(params.get("output_rotation") or 0.0)
+        except (TypeError, ValueError):
+            output_rotation = 0.0
+
+        paste_config_raw = params.get("paste_config") or {}
+        try:
+            if isinstance(paste_config_raw, str):
+                paste_config_raw = json.loads(paste_config_raw)
+            paste_config = dict(paste_config_raw)
+        except (TypeError, ValueError) as e:
+            return {"success": False,
+                    "message": f"bad paste_config: {e}"}
+
+        if not paste_config.get("name"):
+            paste_config["name"] = "Interceptor captured"
+
+        doc = _get_live_active_document()
+        if doc is None:
+            return {"success": False,
+                    "message": "No active document in Krita"}
+
+        with parent._paste_lock:
+            try:
+                result = paste_result(
+                    doc,
+                    [{
+                        "png_bytes": png,
+                        "name":      paste_config["name"],
+                        "node_id":   "_captured",
+                        "type":      "output",
+                    }],
+                    crop_bounds=crop_bounds,
+                    paste_config=paste_config,
+                    job_id="captured",
+                    seed_suffix=None,
+                    output_rotation=output_rotation,
+                )
+            except Exception as e:
+                import traceback
+                print("[comfyui] comfy_paste_captured raised:", flush=True)
+                traceback.print_exc()
+                return {
+                    "success": False,
+                    "message": f"paste raised: {e}",
+                }
+
+        print(f"[comfyui] comfy_paste_captured: "
+              f"{result.get('message', '')}", flush=True)
+        return result

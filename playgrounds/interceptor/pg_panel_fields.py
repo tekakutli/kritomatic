@@ -1,6 +1,6 @@
 """Panel sync: task list, selected-task details, prompt textarea,
-multimask area cards, controlnets list, button enable/disable,
-result display.
+multimask area cards, controlnets list, captured grid, button
+enable/disable, result display.
 
 `syncPanelFields` is called every frame from `draw()`.  Every DOM
 write is guarded against the current value so a steady-state frame
@@ -11,6 +11,49 @@ written by `syncPanelFields` unless the current DOM value differs
 from the model AND the element is not focused.  `_selectTask` in
 `pg_panel_bindings.js` sets the initial values when the selection
 changes; user typing is preserved across frames.
+
+CAPTURED GRID
+=============
+Populated when `board.selectedItem.captured` is non-empty.  This
+happens in BOTH capture mode and normal mode (for inpaint workflows;
+see `interceptor_server.py`'s docstring).  The only difference in
+normal mode is that each captured entry was auto-Sent immediately
+after capture, so the grid's info line reports the sent count.
+
+Each card holds:
+
+    · thumbnail  — fetched lazily via /intercept/captured_image; the
+                   img element gets the b64 as a `data:` URL.  Because
+                   `handle_item` strips b64s from `captured`, this is
+                   the only place the client receives them (other than
+                   click-preview, which is a cache hit for an
+                   already-rendered thumbnail).
+    · label      — dimensions `W×H` under the thumbnail.
+    · actions    — → (Send) and × (Delete), side by side.  Send is
+                   repeatable; Delete is immediate and irreversible.
+
+Clicking the thumbnail body calls `_previewCapturedAction(idx)` in
+pg_panel_bindings, which fetches the b64 (cache hit), loads an Image,
+sets `board.previewedCaptureIdx` / `board.previewedCaptureImg`, and
+re-fits the canvas to the capture's dimensions.  The canvas shows the
+capture at full size with overlays suppressed (see pg_state.py's
+CANVAS PREVIEW).  A "Show source" button appears under the grid
+while a capture is previewed.
+
+INFO LINE — AUTO-SENT vs NOT-YET-SENT
+=====================================
+The info line reads `item.result.auto_sent` to decide its message.
+Normal-mode inpaint runs set `auto_sent: true` and populate `sent`
+with a per-capture result list; capture-mode runs set neither, and
+the info line reads "N image(s) — not yet sent".  When some
+auto-sends succeeded and some failed (partial success), the info
+line reports "N image(s) — M/N auto-sent".  The user can re-Send the
+failed ones from the grid.
+
+The rebuild signature is `task_id + "|" + [capture hashes joined]`.
+This changes when the captured set changes (delete, new capture on
+re-run) or the task switches.  Rebuilds are cheap — thumbnails are
+small and the b64 fetch is a cache hit for already-rendered entries.
 
 MULTIMASK AREA CARDS
 ====================
@@ -64,18 +107,7 @@ so the panel's cache would hit and the thumbnails would keep
 showing the previous task's transformed images.
 
 The fix prepends `board.selectedTaskId` to the rebuild signature,
-forcing a rebuild on every task switch.  A new intercepted run
-creates a new `batch_id`, so the signature always changes when the
-user clicks a new queued task; re-selecting the currently-selected
-task does not (its snapshot is frozen at intake).
-
-The same treatment was applied to `_syncMultimaskAreas` as a
-defensive consistency measure.  Its masks are canvas-drawn per frame
-from `board.multimask.masks`, so they were not affected by the same
-bug; its prompt textareas are synced in the else branch, which
-correctly overwrites on task switch.  The task id is still included
-in its signature so both sections in this file follow the same
-"task switch always rebuilds" invariant.
+forcing a rebuild on every task switch.
 
 PENDING LOCAL RUNS
 ==================
@@ -93,7 +125,7 @@ through `task.status` directly:
     detail pane's "status:" line reports `"running"` during the
     local-pending window.
 
-  · `_syncResult` gates its "inpainting…" line on
+  · `_syncResult` gates its "Interceptor: running…" line on
     `effectiveStatus(item) === "running"` so the result line
     matches the button state.
 
@@ -111,9 +143,8 @@ EXPIRY AND PROMPT-OVERRIDE FALLTHROUGH
 Two additional states surfaced in `_syncResult`:
 
   · **`expired`** — the daemon's 15-minute intercept timeout swept
-    the batch.  Surfaced with a `"re-intercept from the docker"` 
-    action so the user knows there is a recovery path (there is no
-    in-place recovery: the prepared graph has been dropped).
+    the batch.  Surfaced with a `"re-intercept from the docker"`
+    action so the user knows there is a recovery path.
 
   · **`prompt_override_applied === false`** — the daemon's
     `comfy_resume_intercepted` reports this when the workflow has no
@@ -126,13 +157,52 @@ OUTPAINT
 ========
 A successful resume whose `result.outpaint` is `true` indicates the
 daemon published the raw images to the outpaint playground instead of
-pasting into Krita.  The user's original document was not modified.
-The result line reads "outpaint result published" instead of "pasted
-N layer(s)"; the outpaint playground's browser tab is the place to
-view / Send to Krita."""
+pasting into Krita.  This only happens for outpaint workflows in
+normal mode — the interceptor defers to the daemon's routing for
+those (see `interceptor_server.handle_run`).  The result line reads
+"outpaint result published" instead of "pasted N layer(s)"; the
+outpaint playground's browser tab is the place to view / Send to
+Krita.  The Captured section stays hidden — outpaint workflows in
+normal mode do NOT populate the interceptor's captured list.
+
+CAPTURE MODE RESULT
+===================
+A successful resume whose `result.capture_mode` is `true` indicates
+the user explicitly chose capture mode and the daemon returned the
+raw images as captured entries.  The result line reads "Interceptor:
+captured N image(s) in Xs — not yet sent" and points the user to the
+Captured section.  The per-entry Send / Delete actions live there;
+the result line is informational only.
+
+NORMAL-MODE AUTO-SEND
+=====================
+For inpaint workflows in normal mode, the interceptor's server
+captures the raw images and then auto-Sends each one via
+`comfy_paste_captured`.  The result shape matches the old paste
+path — `layer_names`, `output_count`, `timing` — plus additional
+`auto_sent: true` and `sent: [...]` fields, and `capture_mode` is
+stripped from the public response (it's the daemon's internal flag,
+not the user's choice).  The Captured section still populates (so
+the user can preview or re-Send).
+
+If auto-send succeeded for all captures, the result line reads
+"pasted N layer(s) in Xs" — identical to the old behavior.
+
+If auto-send partially failed (M of N), `output_count` reflects
+only the successes so the result line reads "pasted M layer(s)";
+the Captured info line separately reports "M/N auto-sent".  The
+user can re-Send the failed captures.
+
+If auto-send failed for all captures, `output_count` is 0 and the
+result line is overridden to "auto-send failed — N captured
+image(s) in Captured section" (rendered as an error, but the
+captures are safe and Sendable).  This is the only case where
+normal mode does not produce a "pasted ..." result line.
+"""
 
 PANEL_FIELDS_JS = r"""
 import { board, areaColorById, effectiveStatus } from "./pg_state.js";
+import { interceptCapturedImage } from "./pg_client.js";
 
 let _els = null;
 function _get() {
@@ -153,6 +223,14 @@ function _get() {
     controlnetsSection: document.getElementById("controlnetsSection"),
     controlnetsInfo:    document.getElementById("controlnetsInfo"),
     controlnetsList:    document.getElementById("controlnetsList"),
+    // Captured-section elements
+    capturedSection:  document.getElementById("capturedSection"),
+    capturedCount:    document.getElementById("capturedCount"),
+    capturedInfo:     document.getElementById("capturedInfo"),
+    capturedList:     document.getElementById("capturedList"),
+    showSourceBtn:    document.getElementById("showSourceBtn"),
+    capPreviewInfo:   document.getElementById("capPreviewInfo"),
+    captureModeCb:    document.getElementById("captureMode"),
   };
   return _els;
 }
@@ -284,6 +362,9 @@ function _syncTaskPayload(item) {
       const n = (item.controlnets.state.controlnets || []).length;
       text += "\ncontrolnets: " + n + " preprocessor image(s)";
     }
+    if (item.captured && item.captured.length > 0) {
+      text += "\ncaptured: " + item.captured.length + " image(s)";
+    }
   }
   if (text === _taskPayloadSig) return;
   _taskPayloadSig = text;
@@ -296,16 +377,24 @@ function _syncResult(item) {
   if (!e.resultInfo) return;
   let text = "", cls = "";
   // Effective status, not item.status: `effectiveStatus(item)` reports
-  // "running" during the local-pending window, so the "inpainting…"
-  // line appears as soon as Run is clicked rather than after the next
-  // poll.  See pg_state.py's "PENDING LOCAL RUNS".
+  // "running" during the local-pending window, so the running message
+  // appears as soon as Run is clicked rather than after the next poll.
+  // See pg_state.py's "PENDING LOCAL RUNS".
   const eff = item ? effectiveStatus(item) : null;
   if (item && item.result) {
     const r = item.result;
     const timing = r.timing != null
       ? (r.timing.toFixed ? r.timing.toFixed(2) : r.timing) + "s"
       : "?";
-    if (r.outpaint) {
+    if (r.capture_mode) {
+      // Capture mode: the daemon returned raw images and did NOT
+      // paste anywhere.  The user can Send or Delete them from the
+      // Captured section.  See the module docstring, CAPTURE MODE
+      // RESULT.
+      text = "Interceptor: captured " + (r.image_count || 0)
+           + " image(s) in " + timing
+           + "\nnot yet sent \u2014 use Send in the Captured section";
+    } else if (r.outpaint) {
       // Outpaint workflow: the daemon published the raw result to
       // the outpaint playground instead of pasting into Krita.  The
       // user's original document was not modified.  They can view
@@ -313,7 +402,23 @@ function _syncResult(item) {
       // browser tab.
       text = "outpaint result published in " + timing
            + "\ncheck the outpaint playground tab";
+    } else if (r.auto_sent
+               && (r.image_count || 0) > 0
+               && (r.output_count || 0) === 0) {
+      // Normal-mode auto-send failed for every capture.  The
+      // captures are safe in the Captured section, but nothing was
+      // pasted into Krita.  See the module docstring,
+      // NORMAL-MODE AUTO-SEND.
+      text = "auto-send failed \u2014 " + r.image_count
+           + " captured image(s) in Captured section";
+      cls = "err";
     } else {
+      // Normal mode: either no captures (outpaint - handled above)
+      // or auto-sent successfully (full or partial).  `output_count`
+      // reflects the actual pastes; for partial auto-send it's less
+      // than `image_count` but both are visible (Captured info line
+      // shows the captured total).  See the module docstring,
+      // NORMAL-MODE AUTO-SEND.
       const layers = (r.layer_names || []).join(", ") || "(none)";
       text = "pasted " + (r.output_count || 0) + " layer(s) in " + timing
            + "\n" + layers;
@@ -321,21 +426,18 @@ function _syncResult(item) {
     // If the daemon reports the override wasn't applied (no
     // workflow 'prompt' Primitive slot exists), tell the user.
     // Without this, a successful run with a dropped override looks
-    // identical to a successful run with it applied.  The daemon
-    // sends prompt_override_applied in the resume response data —
-    // see comfy_resume_intercepted in
-    // kritomatic_daemon/handlers/comfyui_intercept.py.  See this
+    // identical to a successful run with it applied.  See this
     // module's docstring, EXPIRY AND PROMPT-OVERRIDE FALLTHROUGH.
     if (r.prompt_override_applied === false) {
       text += "\n(prompt not applied \u2014 workflow has no "
             + "'prompt' Primitive slot)";
     }
-    cls = "ok";
+    if (cls !== "err") cls = "ok";
   } else if (item && eff === "error") {
     text = "failed: " + (item.message || "unknown");
     cls = "err";
   } else if (item && eff === "running") {
-    text = "inpainting\u2026";
+    text = "Interceptor: running\u2026";
     cls = "";
   } else if (item && eff === "cancelled") {
     text = "cancelled";
@@ -354,6 +456,198 @@ function _syncResult(item) {
   _resultSig = sig;
   e.resultInfo.textContent = text;
   e.resultInfo.className = cls;
+}
+
+/* ============================================================
+   Captured grid
+   ============================================================ */
+
+let _capturedSig = null;
+
+function _makeCapturedThumb(item, idx, entry) {
+  const wrap = document.createElement("div");
+  wrap.className = "capThumbWrap";
+  wrap.dataset.capIdx = String(idx);
+  if (board.previewedCaptureIdx === idx) wrap.classList.add("active");
+
+  // Thumbnail image — fetched lazily.
+  const img = document.createElement("img");
+  img.className = "capThumbImg";
+  img.alt = entry.name || "captured";
+  img.draggable = false;
+  wrap.appendChild(img);
+
+  if (board.selectedTaskId) {
+    interceptCapturedImage(board.selectedTaskId, idx)
+      .then(res => {
+        if (res && res.success && res.b64) {
+          img.src = "data:image/png;base64," + res.b64;
+        } else {
+          img.alt = "?";
+          img.style.opacity = "0.35";
+        }
+      })
+      .catch(() => {
+        img.alt = "?";
+        img.style.opacity = "0.35";
+      });
+  }
+
+  // Dimensions label.
+  const label = document.createElement("div");
+  label.className = "capThumbLabel";
+  label.textContent = (entry.width || 0) + "\u00d7" + (entry.height || 0);
+  wrap.appendChild(label);
+
+  // Actions: Send, Delete.
+  const actions = document.createElement("div");
+  actions.className = "capThumbActions";
+
+  const sendBtn = document.createElement("button");
+  sendBtn.className = "capSendBtn";
+  sendBtn.textContent = "\u2192";
+  sendBtn.title = "Send to active Krita document (repeatable)";
+  sendBtn.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    import("./pg_panel_bindings.js")
+      .then(m => m._sendCapturedAction(idx))
+      .catch(() => {});
+  });
+  actions.appendChild(sendBtn);
+
+  const deleteBtn = document.createElement("button");
+  deleteBtn.className = "capDeleteBtn";
+  deleteBtn.textContent = "\u00d7";
+  deleteBtn.title = "Delete from captured list";
+  deleteBtn.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    import("./pg_panel_bindings.js")
+      .then(m => m._deleteCapturedAction(idx))
+      .catch(() => {});
+  });
+  actions.appendChild(deleteBtn);
+
+  wrap.appendChild(actions);
+
+  // Click on the thumbnail body (not on the buttons, which stop
+  // propagation) → preview at full size.
+  wrap.addEventListener("click", () => {
+    import("./pg_panel_bindings.js")
+      .then(m => m._previewCapturedAction(idx))
+      .catch(() => {});
+  });
+
+  return wrap;
+}
+
+function _updateCapturedActiveState() {
+  const e = _get();
+  if (!e.capturedList) return;
+  const wraps = e.capturedList.querySelectorAll(".capThumbWrap");
+  for (const wrap of wraps) {
+    const idx = parseInt(wrap.dataset.capIdx, 10);
+    if (idx === board.previewedCaptureIdx) {
+      wrap.classList.add("active");
+    } else {
+      wrap.classList.remove("active");
+    }
+  }
+}
+
+function _updateShowSourceButton() {
+  const e = _get();
+  if (!e.showSourceBtn) return;
+  if (board.previewedCaptureIdx >= 0) {
+    e.showSourceBtn.style.display = "";
+  } else {
+    e.showSourceBtn.style.display = "none";
+  }
+}
+
+function _updateCapPreviewInfo(captured) {
+  const e = _get();
+  if (!e.capPreviewInfo) return;
+  if (board.previewedCaptureIdx >= 0
+      && board.previewedCaptureIdx < captured.length) {
+    const entry = captured[board.previewedCaptureIdx];
+    e.capPreviewInfo.textContent =
+      "Previewing " + (entry.width || 0) + "\u00d7"
+      + (entry.height || 0) + "   \u2022   "
+      + (board.previewedCaptureIdx + 1) + "/" + captured.length;
+  } else {
+    e.capPreviewInfo.textContent = "";
+  }
+}
+
+/* Compose the info line: "N image(s) — not yet sent" (capture mode),
+ * "N image(s) — all auto-sent" (normal, all sends ok),
+ * "N image(s) — M/N auto-sent" (normal, partial), or
+ * "N image(s) — none auto-sent (check result)" (normal, all failed).
+ * See the module docstring, INFO LINE — AUTO-SENT vs NOT-YET-SENT. */
+function _computeCapturedInfo(item, captured) {
+  const total = captured.length;
+  const autoSent = !!(item && item.result && item.result.auto_sent);
+  if (!autoSent) {
+    return total + " image(s) \u2014 not yet sent";
+  }
+  const sendResults = (item.result.sent || []);
+  const sentOk = sendResults.filter(s => s.success).length;
+  if (sentOk === total) {
+    return total + " image(s) \u2014 all auto-sent";
+  }
+  if (sentOk === 0) {
+    return total + " image(s) \u2014 none auto-sent (check result)";
+  }
+  return total + " image(s) \u2014 " + sentOk + "/" + total + " auto-sent";
+}
+
+function _syncCapturedSection(item) {
+  const e = _get();
+  if (!e.capturedSection) return;
+
+  const captured = (item && item.captured) || [];
+
+  // Clamp preview index if the captured list shrank out from under it
+  // (a delete triggered by another tab, or a task switch that wasn't
+  // caught by _selectTask — defensive).
+  if (board.previewedCaptureIdx >= captured.length) {
+    board.previewedCaptureIdx = -1;
+    board.previewedCaptureImg = null;
+  }
+
+  if (captured.length === 0) {
+    e.capturedSection.style.display = "none";
+    if (e.capturedCount) e.capturedCount.textContent = "0";
+    _capturedSig = null;
+    return;
+  }
+  e.capturedSection.style.display = "";
+  if (e.capturedCount) e.capturedCount.textContent = String(captured.length);
+
+  const infoText = _computeCapturedInfo(item, captured);
+  if (e.capturedInfo && e.capturedInfo.textContent !== infoText) {
+    e.capturedInfo.textContent = infoText;
+  }
+
+  // Rebuild signature: task id + hashes.  Changes on task switch, on
+  // delete, and on a fresh capture completing on the current task.
+  const sig = (board.selectedTaskId || "") + "||"
+            + captured.map(c => c.hash || "").join("|");
+  if (sig !== _capturedSig) {
+    _capturedSig = sig;
+    e.capturedList.innerHTML = "";
+    for (let i = 0; i < captured.length; i++) {
+      e.capturedList.appendChild(
+        _makeCapturedThumb(item, i, captured[i])
+      );
+    }
+  }
+
+  // Active state and preview info depend on previewedCaptureIdx,
+  // which can change without the hashes changing.  Update always.
+  _updateCapturedActiveState();
+  _updateShowSourceButton();
+  _updateCapPreviewInfo(captured);
 }
 
 /* ============================================================
@@ -441,12 +735,7 @@ function _syncMultimaskAreas(item) {
   // are not cached in DOM — but the prompt textareas are, and the
   // "what to display per card" defaults come from per-task state
   // (board.areaPromptOverrides[tid] and this snapshot's
-  // area.prompt).  The else branch below *does* correctly overwrite
-  // the textarea on a task switch with matching ids, so this is
-  // defensive rather than a fix for a live bug — included so that a
-  // task switch always rebuilds, matching _syncControlnetsSection's
-  // behavior and preventing any future DOM state that would survive
-  // a task switch unnoticed.  See the module docstring,
+  // area.prompt).  See the module docstring,
   // CONTROLNETS THUMBNAIL STALENESS — FIXED.
   const idsSig = (board.selectedTaskId || "") + "||"
                + areas.map(a => a.id).join("|");
@@ -581,16 +870,7 @@ function _syncControlnetsSection(item) {
   // Task id in the signature: raw image hashes do NOT change when
   // inpaint's crop frame rotates — only the transformed b64 behind
   // /controlnet_image does (see controlnets_server.py's CROP-FRAME
-  // TRANSFORM).  Two intercepted tasks that share raw hashes but
-  // were captured at different crop frames therefore produce the
-  // same `entrySig` without the task id, and the panel would keep
-  // showing the previous task's thumbnails (their `<img>` `src`
-  // holds the OLD transformed b64; nothing forces a rebuild).  The
-  // task id forces a rebuild on every task switch — a new
-  // intercepted run creates a new batch_id, so the signature always
-  // changes when the user clicks a new queued task; re-selecting
-  // the currently-selected task does not (its snapshot is frozen at
-  // intake).  See the module docstring,
+  // TRANSFORM).  See the module docstring,
   // CONTROLNETS THUMBNAIL STALENESS — FIXED.
   const entrySig = (board.selectedTaskId || "") + "||"
                  + entries.map(c => (c.image || {}).hash || "").join("|")
@@ -624,6 +904,7 @@ export function syncPanelFields() {
   _syncTaskInfo(item);
   _syncTaskPayload(item);
   _syncResult(item);
+  _syncCapturedSection(item);
   _syncMultimaskAreas(item);
   _syncControlnetsSection(item);
 
@@ -635,6 +916,17 @@ export function syncPanelFields() {
   // The prompt textarea is NOT written here — see the module
   // docstring.  It is set on task selection (in _selectTask) and
   // updated by the textarea's own input handler.
+
+  // Capture-mode checkbox is DOM-driven; syncPanelFields only writes
+  // to it when the board state has changed out from under it (e.g. a
+  // remote setter via pgkitRegisterField) and the checkbox is not
+  // focused.  See the module docstring, CAPTURE MODE TOGGLE.
+  if (e.captureModeCb && document.activeElement !== e.captureModeCb) {
+    const want = !!board.captureMode;
+    if (e.captureModeCb.checked !== want) {
+      e.captureModeCb.checked = want;
+    }
+  }
 
   // Button gating reads through effectiveStatus: a task this client
   // has fired Run / Discard for reports "running" even if the last

@@ -43,6 +43,10 @@ The split exists to exploit disjoint change triggers:
   · Image load (asynchronous, after a task switch) flips
     `loaded` from 0 to 1 in both sigs — both repaint once, then
     the overlay's tint layers become drawable.
+  · Capture-mode preview toggles (user clicks a thumbnail) flip
+    `previewedCaptureIdx` in both sigs — both repaint once.  The
+    image sig picks up the new captured-image element; the overlay
+    sig picks up the "suppress overlays" state.
 
 `_scheduleDraw`      → full `draw()` (canvas + panel syncs).
 `_scheduleDrawView`  → `drawView()` only (canvas-only repaint).
@@ -71,6 +75,39 @@ RESULTS
 successful resume: `{batch_id, job_id, layer_names, output_count,
 timing, prompt_override_applied}`.  `syncPanelFields` in
 `pg_panel_fields.js` renders it below the Run / Discard buttons.
+
+CAPTURE MODE
+============
+`board.captureMode` is the global toggle (per-session, not
+persisted).  When true, Run passes `capture_mode: true` to the
+server; the daemon returns captured entries; the panel renders them
+in the "Captured" section.
+
+Captured entries are held on `board.selectedItem.captured` as a list
+of `{hash, width, height, name, node_id}` — metadata only, not b64s.
+Thumbnails fetch their b64s lazily via `interceptCapturedImage`.  See
+`pg_panel_fields.py` for the render logic.
+
+CANVAS PREVIEW
+==============
+`board.previewedCaptureIdx` is `-1` while showing the input canvas,
+or an index into `selectedItem.captured` while previewing a captured
+image at full size.  `board.previewedCaptureImg` is the loaded Image
+element for the previewed capture (set asynchronously by
+`pg_panel_bindings.js._previewCapturedAction`).
+
+`currentFitRect` and `fitView` in `pg_view.js` respect the preview:
+when `previewedCaptureIdx >= 0` and `previewedCaptureImg` is loaded,
+they use the capture's natural dimensions; otherwise the source
+canvas's.  Overlays are suppressed while previewing a capture — the
+capture may be at a different resolution than the source crop frame
+(outpaint workflows), so overlay alignment is not guaranteed, and
+the visual noise is not wanted during preview anyway.  "Show source"
+clears both fields and re-fits to the source.
+
+The preview state is cleared on task switch by `_selectTask`; it
+survives normal draws (pan, zoom, poll updates) because nothing but
+an explicit "Show source" click or a task switch clears it.
 
 MULTIMASK SNAPSHOT
 ==================
@@ -203,6 +240,17 @@ export const board = {
   // whose terminal status has not yet been confirmed by a list
   // refresh.  See this module's docstring, "PENDING LOCAL RUNS".
   pendingLocalRuns:    new Set(),
+  // Global capture-mode toggle.  Per-session; not persisted.  See
+  // this module's docstring, "CAPTURE MODE".
+  captureMode:         false,
+  // Canvas preview state for captures.  `previewedCaptureIdx` is -1
+  // while showing the input canvas, or an index into
+  // selectedItem.captured while previewing a captured image at full
+  // size.  `previewedCaptureImg` is the loaded Image element for the
+  // previewed capture (set asynchronously by pg_panel_bindings.js).
+  // See this module's docstring, "CANVAS PREVIEW".
+  previewedCaptureIdx: -1,
+  previewedCaptureImg: null,
 };
 
 /* ============================================================

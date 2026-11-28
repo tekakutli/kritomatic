@@ -3,14 +3,54 @@
 wb_base.py — the workbench's CSS and HTML structure.
 
 WB_CSS styles the topbar (tab bar, +, ⚙), the iframe container, the
-start popup, and the transient banner.  The Manage-playgrounds modal
-frame, list rows, and status styles come from
-pgruntime/hub_manage_ui.py (HUB_MANAGE_UI_CSS) so the same modal
-looks identical in remote_panel and workbench.
+start popup, the transient error banner (bottom), and the new
+hub-state banner (top).
 
-The ⚙ button (id `wbManageBtn`) is new: clicking it opens the shared
-Manage-playgrounds modal.  It's a `.wb-start-btn` so it inherits the
-existing + button styling — no new CSS needed.
+HUB-STATE BANNER
+================
+`#wbHubBanner` sits above the tab row.  It is normally hidden
+(`[hidden]`).  `wb_client.py` shows it when the hub enters a
+non-connected state — see that file's HUB-STATE BANNER section for
+the state machine.  Two visual variants:
+
+    .wb-hub-banner.warning   amber — hub shutting down, or
+                             reconnecting after an unexpected
+                             disconnect.
+    .wb-hub-banner.error     red — hub is not running at all; the
+                             user must start a playground to bring
+                             it back.
+
+Both are non-dismissible (no × button) because the situation is
+transient: either the user acts on it (starts a playground, which
+also reloads the page to reconnect) or they close the workbench tab.
+A dismissible banner would be one more piece of state to reconcile
+with the underlying WS status.
+
+The banner participates in the body's flex column layout, so showing
+or hiding it pushes the tab row and iframe down cleanly — no
+overlay, no z-index games.
+
+TAB STRUCTURE — LABEL + CLOSE
+=============================
+Each tab is a `<div class="wb-tab">` containing two interactive
+children:
+
+    <span class="wb-tab-label">name</span>
+    <button class="wb-tab-close">×</button>
+
+The `<div>` wrapper replaces the old `<button class="wb-tab">` so
+that the × can be a real `<button>` (button-inside-button is invalid
+HTML and produces unpredictable focus/click behaviour across
+browsers).  The label handles click-to-activate and Enter/Space for
+keyboard accessibility.  The × handles close (which delegates to the
+hub's kill flow — see wb_client.py's `wbCloseTab`).
+
+The outer div carries the hover/active background and color
+transitions so both children inherit the tab's visual state.  The
+`.wb-tab-close` button stays semi-transparent (opacity 0.55) until
+hovered so the × is discoverable without competing with the name for
+attention.  On the active tab it inherits the accent colour; on
+inactive tabs it's the same dim grey as the label.
 """
 
 WB_CSS = """
@@ -21,6 +61,31 @@ WB_CSS = """
     font-size: 11px;
   }
   body { display: flex; flex-direction: column; height: 100vh; }
+
+  /* ---- Hub-state banner (top of page, above tab row) ----------- *
+   * Normally hidden; wb_client.py toggles the [hidden] attribute.  *
+   * See wb_base.py docstring, HUB-STATE BANNER.                    *
+   * ------------------------------------------------------------- */
+  #wbHubBanner {
+    flex: 0 0 auto;
+    padding: 8px 16px;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    line-height: 1.5;
+    text-align: center;
+  }
+  #wbHubBanner[hidden] { display: none; }
+  #wbHubBanner.warning {
+    background: #33280a;
+    color: #ffd060;
+    border-bottom: 1px solid #7a5f1a;
+  }
+  #wbHubBanner.error {
+    background: #330a10;
+    color: #ffb0b0;
+    border-bottom: 1px solid #7a1a26;
+  }
 
   #wbTabRow {
     display: flex;
@@ -41,19 +106,71 @@ WB_CSS = """
   #wbTabBar::-webkit-scrollbar { height: 4px; }
   #wbTabBar::-webkit-scrollbar-thumb { background: #1e2836; border-radius: 2px; }
 
+  /* Tab container: label + close button.  No padding on the outer
+     element — the label and the close button each own their own
+     horizontal padding so their hit targets don't overlap. */
   .wb-tab {
-    padding: 8px 14px; margin: 0; border: 0;
-    border-right: 1px solid #1e2836; background: transparent;
-    color: #7b8794; font-family: inherit;
-    font-size: 10px; font-weight: 700;
-    letter-spacing: 0.10em; text-transform: uppercase;
-    cursor: pointer; flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    margin: 0;
+    border-right: 1px solid #1e2836;
+    background: transparent;
+    color: #7b8794;
+    font-family: inherit;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.10em;
+    text-transform: uppercase;
+    flex: 0 0 auto;
     transition: color 0.08s ease, background 0.08s ease;
   }
   .wb-tab:hover { color: #dce6f2; background: rgba(220,230,242,0.03); }
   .wb-tab.active {
     color: #00e5ff; background: #0e1622;
     border-bottom: 2px solid #00e5ff; margin-bottom: -1px;
+  }
+
+  /* Label — the click target that activates the tab.  Padding is
+     asymmetric (14px left, 8px right) to preserve the pre-close-button
+     gap between the tab's left edge and the label text; the × picks
+     up the remaining right-side padding. */
+  .wb-tab-label {
+    padding: 8px 8px 8px 14px;
+    cursor: pointer;
+    outline: none;
+    user-select: none;
+  }
+  .wb-tab-label:focus-visible {
+    outline: 1px solid rgba(0,229,255,0.55);
+    outline-offset: -2px;
+  }
+
+  /* Close button — visually a ×, semantically a small danger button
+     that kills the playground (via the hub).  Kept quiet by default
+     so it doesn't visually dominate short tab labels; brightens to
+     danger-red on hover so the destructive action is announced. */
+  .wb-tab-close {
+    padding: 8px 10px 8px 4px;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font-family: inherit;
+    font-size: 14px;
+    font-weight: 400;
+    line-height: 1;
+    letter-spacing: 0;
+    text-transform: none;
+    cursor: pointer;
+    opacity: 0.55;
+    transition: opacity 0.08s ease, color 0.08s ease;
+  }
+  .wb-tab-close:hover:not(:disabled) {
+    opacity: 1;
+    color: #ff5a69;
+  }
+  .wb-tab-close:disabled {
+    opacity: 0.25;
+    cursor: not-allowed;
   }
 
   .wb-start-btn {
@@ -146,6 +263,7 @@ WB_CSS = """
 """
 
 WB_BODY = """
+<div id="wbHubBanner" hidden></div>
 <div id="wbTabRow">
   <div id="wbTabBar"></div>
   <button id="wbStartBtn" class="wb-start-btn"

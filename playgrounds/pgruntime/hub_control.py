@@ -65,6 +65,27 @@ reporting without try/catch.
 The listener-panel WS is the same one that `remote_panel` and
 `workbench` opened ad-hoc before this module existed.  The wire
 protocol is unchanged — the hub treats it exactly as before.
+
+CONNECTED-STATE CORRECTNESS
+===========================
+`state.connected` is what `isConnected()` returns.  It is set to
+`true` on the WS `open` event and `false` on the WS `close` event.
+
+The `shutdown_ack` path — where the hub acknowledged our own
+`shutdown_hub` request — used to leave `state.connected` `true`,
+because the WS close event was guarded by
+`if (state.socket !== sock) return;` and the shutdown handler had
+already nulled `state.socket` before the close event fired.  That
+meant a caller that checked `isConnected()` after the hub had shut
+down was told "yes", and any UI keyed off that fact showed
+playgrounds that no longer existed.
+
+`shutdown_ack` now sets `state.connected = false` explicitly before
+closing the socket.  `isConnected()` returns `false` from the moment
+the ack is processed; the Manage modal shows "not connected" on its
+next render, the workbench's `+` button tooltip switches to the
+"hub not up yet" text, and the workbench banner shows the hub-down
+message immediately.
 """
 
 HUB_CONTROL_JS = r"""
@@ -230,6 +251,12 @@ function createHubControl(opts) {
         state.pendingShutdown = null;
         if (finish) finish({ success: true, message: "hub is shutting down" });
       }
+      // Mark disconnected explicitly.  See pgruntime/hub_control.py's
+      // CONNECTED-STATE CORRECTNESS.  Without this line, isConnected()
+      // returns true after the hub has told us it is going away,
+      // because the WS close handler early-returns when state.socket
+      // has already been nulled below.
+      state.connected = false;
       state.shuttingDown = true;
       if (state.socket) {
         try { state.socket.close(); } catch (_) {}
@@ -246,6 +273,7 @@ function createHubControl(opts) {
         state.pendingShutdown = null;
         if (f2) f2({ success: true, message: "hub is shutting down" });
       }
+      state.connected = false;
       state.shuttingDown = true;
       if (state.socket) {
         try { state.socket.close(); } catch (_) {}

@@ -11,8 +11,8 @@ WB_CLIENT_JS = r"""
 
    The hub WS is opened by the shared `createHubControl` factory from
    pgruntime/hub_control.py — same snippet used by the remote panel.
-   This file wires its callbacks into the tab manager and the
-   "+ Start & Open" popup.
+   This file wires its callbacks into the tab manager, the
+   "+ Start & Open" popup, and the hub-state banner.
 
    THE ⚙ BUTTON — SHARED MANAGE MODAL
    ==================================
@@ -24,12 +24,75 @@ WB_CLIENT_JS = r"""
    whenever `playgrounds` changes (via `_hubManageModal.render()` in
    the onPlaygrounds callback).
 
-   Compared to remote_panel's instance, workbench uses
-   `logFn` that routes errors through `console.error("[wb-mgmt]",...)`
-   (which the inline-head mirror in workbench_html.py forwards to
-   `POST ./__log`) and `preferWorkbench: true` so the modal's "Open"
-   button navigates *this* workbench tab (via hash) rather than
-   spawning a new tab.
+   HUB-STATE BANNER
+   ================
+   `_wb.hubState` is a four-valued enum driving the top-of-page
+   banner (`#wbHubBanner`, styled in wb_base.py):
+
+       "connected"      — banner hidden.  Normal running state.
+       "shutting_down"  — hub acknowledged shutdown; playgrounds
+                          are being told to exit.  Amber banner.
+                          Set from `onShutdownAck`.
+       "reconnecting"   — the WS dropped and we're trying to
+                          re-establish.  Amber banner.  Entered
+                          from `onDisconnected` (any cause other
+                          than our own shutdown_ack) or from
+                          `onError` when the socket is already
+                          known to be closed.  Cleared immediately
+                          by `onConnected`.
+       "offline"        — hub is gone and reconnect is not
+                          succeeding.  Red banner, call-to-action
+                          text.  Entered two ways:
+
+                            (a) from "shutting_down" after the
+                                hub's own 0.5 s exit window (3 s
+                                here for margin), OR
+                            (b) from "reconnecting" after 8 s
+                                without a successful reconnect.
+
+                          Path (b) is the "killed from shell" case:
+                          no shutdown_ack was received, so we start
+                          in "reconnecting", then the 8 s timer
+                          fires and we escalate to "offline".  The
+                          user finally sees a clear red "hub is
+                          not running" message instead of an amber
+                          "reconnecting…" that never resolves.
+
+   The banner is never dismissible.  The situations it reports are
+   transient by design — either the user starts a playground (which
+   brings a new hub up; see RECOVERY) or they close the workbench
+   tab.
+
+   RECOVERY — why starting a playground reloads the page
+   ====================================================
+   After a clean hub shutdown, `createHubControl` sets
+   `state.shuttingDown = true` and stops reconnecting.  This is
+   correct for the remote_panel (the panel and the hub are both
+   about to disappear) but wrong for the workbench (the workbench
+   process survives; the user can bring a new hub back up by
+   starting a playground).
+
+   Clicking + → picking a name POSTs `/start`, which spawns the
+   playground subprocess.  That subprocess's own `hub_client`
+   detects the dead hub and spawns a fresh one.  But the
+   workbench's WS is dead and won't retry — hub_control made its
+   "no more reconnects" decision already.
+
+   Rather than change hub_control's contract for the workbench (which
+   would need a new opt-in option and complicate the shutdown-
+   semantics story across three consumers), `wbStartAndOpen`
+   shortcuts: if `_wb.hubState !== "connected"` when a start
+   succeeds, schedule `location.reload()` after 3 s — long enough
+   for the new playground to spawn the hub and register, short
+   enough to feel responsive.  The reloaded page's fresh WS connects
+   to the new hub, `onConnected` fires, `playgrounds` broadcast
+   arrives, tabs appear.
+
+   During the reload window, `_wbShowBanner` (the existing bottom
+   transient banner) shows "Started <name> — bringing hub back
+   up…".  If the hub never comes up, the reloaded page shows the
+   banner again, and the user can try a different playground or
+   check the terminal for errors.
 
    START & OPEN — TWO LAYERS
    =========================
@@ -72,30 +135,88 @@ WB_CLIENT_JS = r"""
    the subprocess normally and its 20 s poll window is enough for
    the hub to come up and broadcast the registration.
 
+   PER-TAB CLOSE BUTTON
+   ====================
+   Each tab carries a × button.  Clicking it does exactly what the
+   Manage modal's Kill button does: `hubCtrl.killPlayground(name,
+   false)`.  The hub sends a cooperative `shutdown` to the
+   playground, the playground's hub_client replies `shutdown_ack`
+   and then `os._exit(0)`, the WS drops, the hub deregisters and
+   broadcasts a new `playgrounds` event, and `wbSyncTabs` calls
+   `wbRemoveTab` on this playground.
+
+   GROUP GUARD
+   ===========
+   Playgrounds spawned by the workbench `+` button are standalone:
+   their own `main()` registers with the hub with `group=None`.  For
+   those, × closes with a single click and no dialog.
+
+   Playgrounds started some other way (typically `python
+   run_all.py`) are in a named group, and killing any member of a
+   group kills the whole launcher process — every sibling dies too.
+   For those, `wbCloseTab` prompts `confirm()` first.
+
    POLL INTERVAL — WHY 80 MS
    =========================
-   The registration broadcast arrives at the WS in under 20 ms after
-   the hub notices the new connection.  `/start` now returns in
-   ~300 ms (was 1.5 s).  At a 150 ms poll cadence the browser's next
-   `findPlayground` check could be up to 150 ms after the broadcast
-   landed in `state.playgrounds` — so a playground that registered
-   at t=350 ms wouldn't create its tab until t=500 ms.  At 80 ms
-   cadence that becomes t=430 ms.  The tighter interval costs
-   nothing on the rare slow path (a loop iteration is a cheap
-   `Array.find` over a handful of entries) and brings the visible
-   latency of the fast path closer to the spawn latency. */
+   See the module docstring, RECOVERY / wbStartAndOpen.  Unchanged. */
 
 const _wb = {
   playgrounds: [],       // populated from onPlaygrounds
   tabs:        new Map(),   // name -> { tabEl, iframeEl, url }
   activeTab:   null,
   catalog:     [],       // populated from POST /catalog
+  /* See the module docstring, HUB-STATE BANNER, for the state
+     machine.  Values: "connected" | "shutting_down" | "offline"
+     | "reconnecting". */
+  hubState:    "connected",
 };
+
+/* How long we tolerate "reconnecting" before treating the hub as
+   truly offline.  See HUB-STATE BANNER, path (b): the kill-from-
+   shell case.  Short enough to feel responsive (8 s), long enough
+   to ride out a transient reconnect failure on a healthy hub. */
+const RECONNECT_OFFLINE_TIMEOUT_MS = 8000;
+
+/* Timer handle for the reconnect→offline escalation.  Cleared on
+   every successful `onConnected` and on `onShutdownAck` (which has
+   its own shutdown→offline timer). */
+let _reconnectTimeoutId = null;
 
 /* Handle to the shared Manage-playgrounds modal.  Populated in the
    install IIFE at the bottom; declared here so `onPlaygrounds` can
    safely call `.render()` even before the IIFE runs. */
 let _hubManageModal = null;
+
+/* ============ HUB-STATE BANNER ============ */
+
+function wbRenderHubState() {
+  const el = document.getElementById("wbHubBanner");
+  if (!el) return;
+
+  if (_wb.hubState === "connected") {
+    el.hidden = true;
+    el.className = "wb-hub-banner";
+    el.textContent = "";
+    return;
+  }
+
+  el.hidden = false;
+  if (_wb.hubState === "shutting_down") {
+    el.className = "wb-hub-banner warning";
+    el.textContent =
+      "\u26a0 Hub is shutting down.  Start a playground with + to "
+      + "bring a new hub up; this page will reload automatically.";
+  } else if (_wb.hubState === "offline") {
+    el.className = "wb-hub-banner error";
+    el.textContent =
+      "\u26a0 Hub is not running.  Start a playground with + to "
+      + "bring it back up; this page will reload automatically.";
+  } else if (_wb.hubState === "reconnecting") {
+    el.className = "wb-hub-banner warning";
+    el.textContent =
+      "\u26a0 Hub disconnected \u2014 attempting to reconnect\u2026";
+  }
+}
 
 /* ============ HUB CONTROL ============ */
 
@@ -108,6 +229,12 @@ const hubCtrl = createHubControl({
   },
   onConnected: function () {
     wbRefreshStartButton();
+    if (_reconnectTimeoutId) {
+      clearTimeout(_reconnectTimeoutId);
+      _reconnectTimeoutId = null;
+    }
+    _wb.hubState = "connected";
+    wbRenderHubState();
   },
   onDisconnected: function () {
     _wb.playgrounds = [];
@@ -115,9 +242,74 @@ const hubCtrl = createHubControl({
     const pop = document.getElementById("wbStartPopup");
     if (pop) pop.hidden = true;
     if (_hubManageModal) _hubManageModal.render();
+    /* If we are already in "shutting_down", this is the expected
+       transition (our own shutdown_ack caused the close).  Don't
+       downgrade to "reconnecting" — the hub is not coming back on
+       its own.  The scheduled transition to "offline" (from the
+       shutdown_ack handler) will fire instead. */
+    if (_wb.hubState !== "shutting_down") {
+      _wb.hubState = "reconnecting";
+      wbRenderHubState();
+      try {
+        console.warn("[wb hub] disconnected, attempting to reconnect\u2026");
+      } catch (_) {}
+      if (_reconnectTimeoutId) {
+        clearTimeout(_reconnectTimeoutId);
+      }
+      _reconnectTimeoutId = setTimeout(function () {
+        _reconnectTimeoutId = null;
+        if (_wb.hubState === "reconnecting") {
+          _wb.hubState = "offline";
+          wbRenderHubState();
+          try {
+            console.error(
+              "[wb hub] reconnect failed for "
+              + RECONNECT_OFFLINE_TIMEOUT_MS
+              + "ms; hub is offline"
+            );
+          } catch (_) {}
+        }
+      }, RECONNECT_OFFLINE_TIMEOUT_MS);
+    }
+  },
+  onShutdownAck: function () {
+    if (_reconnectTimeoutId) {
+      clearTimeout(_reconnectTimeoutId);
+      _reconnectTimeoutId = null;
+    }
+    _wb.hubState = "shutting_down";
+    wbRenderHubState();
+    /* The hub's _shutdown_hub has a 0.5 s notify-then-exit window
+       (see pgkit/hub.py).  3 s gives it margin on a loaded machine;
+       if the hub is already gone by then the transition is just
+       cosmetic. */
+    setTimeout(function () {
+      if (_wb.hubState === "shutting_down") {
+        _wb.hubState = "offline";
+        wbRenderHubState();
+      }
+    }, 3000);
   },
   onError: function (msg) {
     try { console.error("[wb hub]", msg); } catch (_) {}
+    /* Defensive: some browsers/firewalls emit `error` and then take
+       several seconds to emit the matching `close`.  If the socket
+       is already known dead, don't wait for `close` to flip the
+       state — the user is staring at a stale UI right now.  This
+       also catches the case where `close` never fires at all (rare
+       but documented for some proxy-mediated WebSocket stacks). */
+    if (!hubCtrl.isConnected() && _wb.hubState === "connected") {
+      _wb.hubState = "reconnecting";
+      wbRenderHubState();
+      if (_reconnectTimeoutId) clearTimeout(_reconnectTimeoutId);
+      _reconnectTimeoutId = setTimeout(function () {
+        _reconnectTimeoutId = null;
+        if (_wb.hubState === "reconnecting") {
+          _wb.hubState = "offline";
+          wbRenderHubState();
+        }
+      }, RECONNECT_OFFLINE_TIMEOUT_MS);
+    }
   },
 });
 
@@ -173,12 +365,37 @@ function wbCreateTab(pg, base) {
   const html = pg.html_file || (name + "_playground.html");
   const url = base + "/" + name + "/" + html;
 
-  const tabEl = document.createElement("button");
+  const tabEl = document.createElement("div");
   tabEl.className = "wb-tab";
   tabEl.dataset.name = name;
-  tabEl.textContent = name;
   tabEl.title = url;
-  tabEl.addEventListener("click", () => wbActivateTab(name));
+
+  const labelEl = document.createElement("span");
+  labelEl.className = "wb-tab-label";
+  labelEl.textContent = name;
+  labelEl.setAttribute("role", "button");
+  labelEl.setAttribute("tabindex", "0");
+  labelEl.addEventListener("click", () => wbActivateTab(name));
+  labelEl.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" || ev.key === " ") {
+      ev.preventDefault();
+      wbActivateTab(name);
+    }
+  });
+  tabEl.appendChild(labelEl);
+
+  const closeEl = document.createElement("button");
+  closeEl.type = "button";
+  closeEl.className = "wb-tab-close";
+  closeEl.textContent = "\u00d7";
+  closeEl.title = pg.group
+    ? "Close " + name + " (kills its whole group)"
+    : "Close " + name;
+  closeEl.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    wbCloseTab(name, closeEl);
+  });
+  tabEl.appendChild(closeEl);
 
   const iframeEl = document.createElement("iframe");
   iframeEl.className = "wb-frame";
@@ -224,7 +441,44 @@ window.addEventListener("hashchange", () => {
   wbActivateOrCreateTab(name);
 });
 
-/* ============ BANNER (transient error reporting) ============ */
+/* ============ TAB CLOSE (per-tab ×) ============ */
+
+async function wbCloseTab(name, closeEl) {
+  const pg = hubCtrl.findPlayground(name);
+  if (!pg) {
+    return;
+  }
+
+  if (pg.group) {
+    if (!confirm(
+      "Close " + name + "?\n\n"
+      + "This playground is in group '" + pg.group + "'.  Closing it "
+      + "shuts down every playground in that group."
+    )) {
+      return;
+    }
+  }
+
+  if (closeEl) closeEl.disabled = true;
+
+  let res;
+  try {
+    res = await hubCtrl.killPlayground(name, false);
+  } catch (e) {
+    res = { success: false, message: String(e) };
+  }
+
+  if (!res || !res.success) {
+    if (closeEl) closeEl.disabled = false;
+    _wbShowBanner(
+      "Close " + name + " failed: "
+      + ((res && res.message) || "unknown")
+    );
+    return;
+  }
+}
+
+/* ============ BANNER (transient error reporting, bottom) ============ */
 
 function _wbShowBanner(text, cls) {
   const banner = document.getElementById("wbBanner");
@@ -236,9 +490,6 @@ function _wbShowBanner(text, cls) {
 
 /* ============ START & OPEN ============ */
 
-/* Fetch the catalog from the workbench's own HTTP server.
-   Populates _wb.catalog.  Silent on network error — the popup
-   handles the empty case. */
 async function wbRefreshCatalog() {
   try {
     const res = await fetch("./catalog", {
@@ -256,7 +507,6 @@ async function wbRefreshCatalog() {
   }
 }
 
-/* Catalog names minus what is currently registered. */
 function wbAvailableNames() {
   const running = new Set();
   for (const p of _wb.playgrounds) {
@@ -269,19 +519,17 @@ function wbAvailableNames() {
   return out.sort();
 }
 
-/* The + button is never disabled — see module docstring,
-   THE `+` BUTTON IS NOT GATED ON HUB CONNECTIVITY.  The tooltip
-   is still informative: it tells the user the hub is not yet up,
-   which is useful context if clicking + fails to produce a tab
-   within a few seconds. */
 function wbRefreshStartButton() {
   const btn = document.getElementById("wbStartBtn");
   if (!btn) return;
   btn.disabled = false;
-  btn.title = hubCtrl.isConnected()
-    ? "Start a playground and open it here"
-    : "Hub not connected yet \u2014 the playground will start and "
-      + "register once the hub comes up";
+  if (_wb.hubState === "connected") {
+    btn.title = "Start a playground and open it here";
+  } else if (_wb.hubState === "shutting_down") {
+    btn.title = "Start a playground \u2014 this will spawn a new hub";
+  } else {
+    btn.title = "Start a playground \u2014 this will bring the hub back up";
+  }
 }
 
 async function wbOpenStartPopup() {
@@ -339,9 +587,6 @@ async function wbOpenStartPopup() {
 }
 
 async function wbStartAndOpen(name) {
-  /* Already running?  Just activate.  This handles the case where
-     the subprocess registered before we got here (e.g. rapid
-     double-click on the same name, or a stale catalog entry). */
   const existing = hubCtrl.findPlayground(name);
   if (existing) {
     if (_wb.tabs.has(existing.name)) wbActivateTab(existing.name);
@@ -375,18 +620,22 @@ async function wbStartAndOpen(name) {
     return;
   }
 
-  /* The subprocess is alive.  Wait for its registration to reach
-     this workbench via the hub's `playgrounds` broadcast, then
-     activate the tab.  The tab itself is created by wbSyncTabs
-     when the broadcast arrives.
+  /* If the hub is not connected right now, we cannot observe the
+     new playground's registration — our WS is dead and
+     hub_control won't reconnect (it decided "shutting down" the
+     moment we clicked Shut Down Hub, or the reconnect loop has
+     already exhausted its retries on the offline path).  The
+     newly-started playground's hub_client *will* spawn a fresh
+     hub; we just can't see it from here.  Reload the page.  See
+     the module docstring, RECOVERY. */
+  if (_wb.hubState !== "connected") {
+    _wbShowBanner("Started " + name + " \u2014 bringing hub back up\u2026");
+    setTimeout(() => { location.reload(); }, 3000);
+    return;
+  }
 
-     80 ms interval — see the module docstring, POLL INTERVAL — WHY
-     80 MS.  The first check is synchronous: if the broadcast
-     already landed while `/start` was in flight (the common case
-     now that /start returns in ~300 ms), no polling happens at
-     all.  The tight interval only matters when the playground
-     takes longer than /start's response to register — which is
-     exactly the case the loop exists to cover. */
+  /* Normal path: hub is up, wait for the broadcast.  See the
+     module docstring, POLL INTERVAL — WHY 80 MS. */
   const deadline = Date.now() + 20000;
   while (Date.now() < deadline) {
     const pg = hubCtrl.findPlayground(name);
@@ -408,18 +657,14 @@ async function wbStartAndOpen(name) {
 (function wbInstall() {
   function start() {
     wbRefreshStartButton();
+    /* Render the initial hub-state, in case the WS failed before
+       the DOM was ready and the banner element didn't exist yet
+       when `onDisconnected` first tried to draw. */
+    wbRenderHubState();
+
     const btn = document.getElementById("wbStartBtn");
     if (btn) btn.addEventListener("click", () => { wbOpenStartPopup(); });
 
-    // ---- Manage playgrounds modal -------------------------------
-    //
-    // Same shared modal that the remote panel opens; see
-    // pgruntime/hub_manage_ui.py.  Errors route through
-    // console.error so the inline-head mirror in
-    // workbench_html.py forwards them to `POST ./__log`.
-    // `preferWorkbench: true` makes the modal's "Open" button
-    // navigate *this* workbench tab (via hash) rather than
-    // spawning a new tab.
     _hubManageModal = createHubManageUI(hubCtrl, {
       logFn: function (kind, text) {
         if (kind === "error")      { try { console.error("[wb-mgmt]", text); } catch (_) {} }

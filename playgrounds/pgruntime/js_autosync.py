@@ -2,11 +2,9 @@ AUTOSYNC_JS = r"""
 /* ==========================================================================
    makeAutosync — layer-slot autosync.
 
-   Polls /comfy/active_state on the playground server; when the
-   registered `@slot`'s selector changes, fetches /resource_image
-   and applies the result.  Detects daemon death (consecutive
-   failures) and self-heals the playground's registry entry via
-   /playground_reregister.
+   Standard post-success behaviour (all ported playgrounds):
+     · flash "layer → <label>" on the ok channel
+     · call `draw()` via the playground's `pg_dispatch.js`
 
    Opts:
      playgroundId            — "magi", "layout", ...
@@ -14,12 +12,8 @@ AUTOSYNC_JS = r"""
      fetchActiveState        — async () => {success, data}
      fetchResourceImage      — async (spec) => {success, data_url, hash, width, height}
      applyCanvasImage        — (hash, dataUrl, width, height) => void
-     onImage(img)            — optional post-apply hook
-     onSpecChanged(spec)     — optional, called before fetch on spec change
-     onBatchEnded(spec)      — optional, batch-end trigger (only if enableBatchEnd)
-     onDaemonDown()          — optional, fires once per failure streak
-     onNotRegistered()       — optional, fires on registry-miss
-     onWarn(msg)             — optional, warn-once flash
+     onWarn(msg, level)      — single warn callback; level is "bad" or "warn"
+     onImage(img, spec)      — optional extra post-success hook
      enableBatchEnd          — default false
      enableReregister        — default true
      reregisterUrl           — default "/playground_reregister"
@@ -29,6 +23,8 @@ AUTOSYNC_JS = r"""
    Returns { start, stop, fetchSelectedLayer, resolveSpec }.
    ========================================================================== */
 
+import { flashStatus } from "../../pgkit/panel_core.js";
+
 export function makeAutosync(opts) {
   const {
     playgroundId,
@@ -36,12 +32,8 @@ export function makeAutosync(opts) {
     fetchActiveState,
     fetchResourceImage,
     applyCanvasImage,
-    onImage = null,
-    onSpecChanged = null,
-    onBatchEnded = null,
-    onDaemonDown = null,
-    onNotRegistered = null,
     onWarn = null,
+    onImage = null,
     enableBatchEnd = false,
     enableReregister = true,
     reregisterUrl = "/playground_reregister",
@@ -59,9 +51,14 @@ export function makeAutosync(opts) {
   let _warnedBackendDown = false;
   let _warnedNotRegistered = false;
 
-  function _selectorKey(sel) {
-    if (!sel || typeof sel !== "object") return "";
-    return (sel.source || "active") + ":" + (sel.layer_name || "");
+  function _warn(msg, level) {
+    if (onWarn) {
+      try { onWarn(msg, level || "warn"); } catch (_) {}
+    }
+  }
+
+  function _draw() {
+    import("../../pg_dispatch.js").then(m => m.draw()).catch(() => {});
   }
 
   function _specFromPlayground(data) {
@@ -101,8 +98,9 @@ export function makeAutosync(opts) {
     };
     const img = await fetchResourceImage(spec);
     if (!img || !img.success || !img.data_url) {
-      if (onWarn) onWarn(
-        "layer refresh failed: " + ((img && img.message) || "unknown")
+      _warn(
+        "layer refresh failed: " + ((img && img.message) || "unknown"),
+        "bad",
       );
       return;
     }
@@ -110,7 +108,12 @@ export function makeAutosync(opts) {
       img.hash || ("layer_" + Date.now()),
       img.data_url, img.width, img.height,
     );
-    if (onImage) onImage(img);
+    const label = spec.source === "layer" ? spec.layer_name : spec.source;
+    flashStatus("layer \u2192 " + label, "ok");
+    if (onImage) {
+      try { onImage(img, spec); } catch (_) {}
+    }
+    _draw();
   }
 
   async function _reregisterIfMissing() {
@@ -140,17 +143,18 @@ export function makeAutosync(opts) {
     try {
       const resp = await fetchActiveState();
       if (!resp || !resp.success) {
+        _daemonDownStreak += 1;
         if (!_warnedBackendDown) {
           _warnedBackendDown = true;
-          if (onDaemonDown) onDaemonDown();
-          if (onWarn) onWarn(
-            "autosync: cannot reach daemon state ("
-              + ((resp && resp.message) || "no response") + ")"
+          _warn(
+            "daemon unreachable \u2014 playground will exit",
+            "bad",
           );
         }
         return;
       }
       _warnedBackendDown = false;
+      _daemonDownStreak = 0;
 
       const data = resp.data || null;
 
@@ -160,11 +164,11 @@ export function makeAutosync(opts) {
       if (!entry || !slotPresent) {
         if (!_warnedNotRegistered) {
           _warnedNotRegistered = true;
-          if (onNotRegistered) onNotRegistered(entry);
-          if (onWarn) onWarn(
+          _warn(
             entry
-              ? `slot ${slotId} missing — re-registering`
-              : "not registered with daemon — re-registering"
+              ? `slot ${slotId} missing from registered entry`
+              : "not registered with daemon \u2014 re-registering",
+            "warn",
           );
         }
         await _reregisterIfMissing();
@@ -181,16 +185,16 @@ export function makeAutosync(opts) {
         _lastSpec = specKey;
         _lastActiveBatches = activeBatches;
         if (spec !== null) {
-          await fetchSelectedLayer(spec);
+          const imageLoaded = await _hasImage();
+          if (!imageLoaded) {
+            await fetchSelectedLayer(spec);
+          }
         }
         return;
       }
 
       const specChanged = (specKey !== _lastSpec);
-      if (specChanged) {
-        _lastSpec = specKey;
-        if (onSpecChanged) onSpecChanged(spec);
-      }
+      if (specChanged) _lastSpec = specKey;
 
       const batchEnded = enableBatchEnd
         && (_lastActiveBatches > 0 && activeBatches === 0);
@@ -198,15 +202,23 @@ export function makeAutosync(opts) {
 
       if (spec === null) return;
 
-      if (specChanged) {
-        await fetchSelectedLayer(spec);
-      } else if (batchEnded) {
-        if (onBatchEnded) onBatchEnded(spec);
+      if (specChanged || batchEnded) {
         await fetchSelectedLayer(spec);
       }
     } finally {
       _running = false;
       _schedule();
+    }
+  }
+
+  async function _hasImage() {
+    // Best-effort: read the field if the caller exposes it.  All
+    // ported playgrounds do; if one doesn't, treat as "no image".
+    try {
+      const mod = await import("../../pg_state.js");
+      return !!(mod.board && mod.board.imageHash);
+    } catch (_) {
+      return false;
     }
   }
 

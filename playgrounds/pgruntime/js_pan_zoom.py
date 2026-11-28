@@ -1,16 +1,21 @@
 PAN_ZOOM_JS = r"""
 /* ==========================================================================
-   installPanZoom — standard pan (middle / space+left) and zoom (wheel).
+   installPanZoom — pan (middle / space+left) + zoom (wheel) + reset key.
 
-   Opts:
-     view, clampPan, zoomAt, resetView   — from the state bundle
-     _scheduleDrawView                   — canvas-only scheduler
-     onBeforeMouseDown(e)                — return true to claim the
-                                           event before pan logic runs
-     onPanStart, onPanEnd, onZoom        — optional notifications
-     panButton = "middle-or-space"
-     resetKey  = "Home"
-     resetKeys = ["Home", "0"]
+   Ordering note: pan wins over `onBeforeMouseDown`.  A space-held
+   left-click or a middle-click starts a pan even if the caller's
+   `onBeforeMouseDown` would have claimed the click.  This matches
+   what every ported playground did locally before the extraction
+   (magi, layout, controlnets all put the pan check first).
+
+   The factory also blurs any focused input on canvas mousedown —
+   every ported playground did this; making it unconditional is
+   correct (clicking on the canvas means the user is done typing in
+   the panel).
+
+   Return value exposes `isSpaceDown()` and `isPanActive()` so the
+   caller's own mousemove handler can skip its cursor updates while
+   the factory is managing the cursor.
    ========================================================================== */
 
 export function installPanZoom(canvasEl, opts) {
@@ -30,8 +35,17 @@ export function installPanZoom(canvasEl, opts) {
   let _spaceDown = false;
 
   canvasEl.addEventListener("mousedown", (e) => {
-    if (onBeforeMouseDown && onBeforeMouseDown(e)) return;
+    const active = document.activeElement;
+    if (active && active !== canvasEl
+        && (active.tagName === "INPUT"
+            || active.tagName === "TEXTAREA"
+            || active.tagName === "SELECT")) {
+      active.blur();
+    }
 
+    // Pan wins over onBeforeMouseDown — the caller's scratch-rect
+    // handler (or equivalent) must not fire while the user is
+    // explicitly asking to pan.
     if (e.button === 1 || (e.button === 0 && _spaceDown)) {
       e.preventDefault();
       _panActive = true;
@@ -43,6 +57,8 @@ export function installPanZoom(canvasEl, opts) {
       if (onPanStart) onPanStart();
       return;
     }
+
+    if (onBeforeMouseDown && onBeforeMouseDown(e)) return;
   });
 
   canvasEl.addEventListener("mousemove", (e) => {
@@ -99,5 +115,10 @@ export function installPanZoom(canvasEl, opts) {
   });
 
   canvasEl.style.cursor = "crosshair";
+
+  return {
+    isSpaceDown: () => _spaceDown,
+    isPanActive: () => _panActive,
+  };
 }
 """

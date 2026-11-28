@@ -1,7 +1,5 @@
 """Magi HTML assembly and module manifest."""
 
-import sys
-
 from .pg_base        import PG_CSS, PG_PANEL_BODY
 from .pg_tuning      import TUNING_JS
 from .pg_state       import STATE_JS
@@ -12,10 +10,10 @@ from .pg_dispatch    import DISPATCH_JS
 from .pg_panel       import PANEL_JS
 from .pg_autosync    import AUTOSYNC_JS
 
-from pgkit.html_shell import page
-from pgkit.js_check   import JsSyntaxError
+from pgkit.html_shell  import page
 from pgkit.modules     import pgkit_modules
 from pgruntime.modules import pgruntime_modules
+from pgruntime.html    import render_or_exit
 
 
 _BOOT_JS = r"""
@@ -25,7 +23,7 @@ import { setRemoteDraw, setRemoteSelect, setRemoteDeselect }
 import { setPanelDraw } from "./pgkit/panel_core.js";
 import { drawView } from "./pg_view.js";
 import {
-  resize, _setDraw, setViewingCharacter,
+  resize, _setDraw, _setDrawView, setViewingCharacter,
 } from "./pg_state.js";
 import {
   installPanelBindings, magiBootSync, onDrawComplete,
@@ -41,10 +39,10 @@ function draw() {
 
 try {
   _setDraw(draw);
+  _setDrawView(drawView);
   setPanelDraw(draw);
   setRemoteDraw(draw);
   setRemoteSelect((level, name) => {
-    // Row selection via remote not implemented for now.
     return false;
   });
   setRemoteDeselect(() => {
@@ -87,8 +85,8 @@ def module_sources():
 
 
 def render():
-    try:
-        return page(
+    return render_or_exit(
+        lambda: page(
             title          = "Magi",
             panel_title    = "Magi",
             panel_body     = PG_PANEL_BODY,
@@ -96,11 +94,6 @@ def render():
             boot_module    = BOOT_MODULE,
             extra_css      = PG_CSS,
             status_text    = "idle",
-        )
-    except JsSyntaxError as err:
-        print(file=sys.stderr)
-        print("=" * 60, file=sys.stderr)
-        print(f"JS syntax error in {err.label}", file=sys.stderr)
-        print(f"  {err.message}", file=sys.stderr)
-        print("=" * 60, file=sys.stderr)
-        sys.exit(1)
+        ),
+        label = "magi_html.py",
+    )

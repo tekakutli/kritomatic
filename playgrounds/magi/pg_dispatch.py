@@ -1,18 +1,21 @@
 """Mouse handling and drag math for the scratch rectangle.
 
-No character-bbox drags — those bboxes are frozen historical records.
-The only draggable thing on the canvas is the scratch rect, and only
-when `viewingCharacterIdx === -1`.
+Pan/zoom is delegated to `installPanZoom` from pgruntime.  Pan wins
+over scratch-rect interaction (space+left or middle-click starts a
+pan even when the cursor is over a scratch handle) — matching the
+original magi behaviour, and the factory's check-order.
 
-Pan (space / middle mouse) and zoom (wheel) work in both view modes.
+The scratch-rect drag, hover cursor, and the Escape-to-clear-crop
+shortcut stay local — those are magi-specific.
 """
 
 DISPATCH_JS = r"""
 import {
   canvas, board, view,
   screenToImage, fittedImageRect, clampPan, zoomAt, resetView,
-  setScratchRect, setViewingCharacter, _scheduleDraw,
+  setScratchRect, setViewingCharacter, _scheduleDrawView,
 } from "./pg_state.js";
+import { installPanZoom } from "./pgruntime/js/pan_zoom.js";
 import { BBOX_MIN_SIZE, HANDLE_TOL_PX } from "./pg_tuning.js";
 
 /* ============================================================
@@ -137,46 +140,18 @@ function _applyRectDrag(startRect, handle, dxNorm, dyNorm) {
 }
 
 /* ============================================================
-   Pan state
+   Pan / zoom — from the factory
    ============================================================ */
 
-let _panActive = false;
-let _panStartSx = 0, _panStartSy = 0;
-let _panStartX = 0, _panStartY = 0;
-let _spaceDown = false;
-
-/* ============================================================
-   Mousedown
-   ============================================================ */
-
-canvas.addEventListener("mousedown", (e) => {
-  const active = document.activeElement;
-  if (active && active !== canvas
-      && (active.tagName === "INPUT"
-          || active.tagName === "TEXTAREA"
-          || active.tagName === "SELECT")) {
-    active.blur();
-  }
-
-  if (e.button === 1 || (e.button === 0 && _spaceDown)) {
-    e.preventDefault();
-    _panActive = true;
-    _panStartSx = e.clientX;
-    _panStartSy = e.clientY;
-    _panStartX = view.panX;
-    _panStartY = view.panY;
-    canvas.style.cursor = "grabbing";
-    return;
-  }
-
-  if (e.button !== 0) return;
-  if (!board.imageEl) return;
-  if (board.viewingCharacterIdx >= 0) return;  // read-only crop view
+function _tryStartScratchDrag(e) {
+  if (e.button !== 0) return false;
+  if (!board.imageEl) return false;
+  if (board.viewingCharacterIdx >= 0) return false;
 
   const rect = canvas.getBoundingClientRect();
   const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
   const r = fittedImageRect();
-  if (!r) return;
+  if (!r) return false;
   const [cx, cy] = screenToImage(sx, sy);
 
   const hname = _hitScratchHandle(sx, sy);
@@ -188,7 +163,7 @@ canvas.addEventListener("mousedown", (e) => {
     board.dragStartIy   = cy;
     canvas.style.cursor = _cursorFor(hname);
     e.preventDefault();
-    return;
+    return true;
   }
 
   if (_hitScratchInterior(cx, cy)) {
@@ -199,32 +174,33 @@ canvas.addEventListener("mousedown", (e) => {
     board.dragStartIy   = cy;
     canvas.style.cursor = 'move';
     e.preventDefault();
-    return;
+    return true;
   }
+
+  return false;
+}
+
+const _panZoom = installPanZoom(canvas, {
+  view, clampPan, zoomAt, resetView,
+  _scheduleDrawView,
+  onBeforeMouseDown: _tryStartScratchDrag,
 });
+
+/* ============================================================
+   Scratch-rect drag, hover, and crop-view exit
+   ============================================================ */
 
 canvas.addEventListener("contextmenu", (e) => e.preventDefault());
 
-/* ============================================================
-   Mousemove
-   ============================================================ */
-
 canvas.addEventListener("mousemove", (e) => {
-  const rect = canvas.getBoundingClientRect();
-  const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
+  // Pan/space handlers own the cursor while active — skip our updates.
+  if (_panZoom.isPanActive()) return;
+  if (_panZoom.isSpaceDown()) return;
 
-  if (_panActive) {
-    view.panX = _panStartX + (e.clientX - _panStartSx);
-    view.panY = _panStartY + (e.clientY - _panStartSy);
-    clampPan();
-    canvas.style.cursor = "grabbing";
-    _scheduleDraw();
-    return;
-  }
-
-  if (_spaceDown) { canvas.style.cursor = "grab"; return; }
   if (!board.imageEl) { canvas.style.cursor = "default"; return; }
 
+  const rect = canvas.getBoundingClientRect();
+  const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
   const r = fittedImageRect();
   if (!r) return;
   const [cx, cy] = screenToImage(sx, sy);
@@ -257,27 +233,7 @@ canvas.addEventListener("mousemove", (e) => {
   canvas.style.cursor = "crosshair";
 });
 
-canvas.addEventListener("wheel", (e) => {
-  e.preventDefault();
-  const rect = canvas.getBoundingClientRect();
-  const mx = e.clientX - rect.left, my = e.clientY - rect.top;
-  const dy = e.deltaY * (e.deltaMode === 1 ? 16
-                       : e.deltaMode === 2 ? 100
-                       : 1);
-  const factor = Math.exp(-dy * 0.0015);
-  zoomAt(mx, my, view.zoom * factor);
-  _scheduleDraw();
-}, { passive: false });
-
-/* ============================================================
-   Mouseup / Keyup
-   ============================================================ */
-
 window.addEventListener("mouseup", () => {
-  if (_panActive) {
-    _panActive = false;
-    canvas.style.cursor = _spaceDown ? "grab" : "crosshair";
-  }
   if (board.dragActive) {
     board.dragActive    = false;
     board.dragHandle    = null;
@@ -286,40 +242,11 @@ window.addEventListener("mouseup", () => {
   }
 });
 
-window.addEventListener("keyup", (e) => {
-  if (e.key === " " || e.key === "Spacebar") {
-    _spaceDown = false;
-    if (!_panActive) canvas.style.cursor = "crosshair";
-  }
-});
-
-canvas.addEventListener("mouseleave", () => {
-  // no persistent hover state to clear in v2
-});
-
-/* ============================================================
-   Keyboard
-   ============================================================ */
-
 window.addEventListener("keydown", (e) => {
   const t = e.target;
   if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA"
             || t.tagName === "SELECT")) return;
 
-  if (e.key === " " || e.key === "Spacebar") {
-    e.preventDefault();
-    if (!_spaceDown) {
-      _spaceDown = true;
-      if (!_panActive) canvas.style.cursor = "grab";
-    }
-    return;
-  }
-  if (e.key === "Home" || e.key === "0") {
-    e.preventDefault();
-    resetView();
-    _scheduleDraw();
-    return;
-  }
   if (e.key === "Escape") {
     e.preventDefault();
     if (board.viewingCharacterIdx >= 0) {

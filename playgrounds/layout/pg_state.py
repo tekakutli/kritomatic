@@ -1,112 +1,65 @@
-"""Layout state: image, viewer, bboxes, view, drags.
+"""Layout state — canvas, view, board, viewer, bboxes, drags.
 
-Leaf module — no imports from other project modules.
+Delegates universal canvas/view/fit/schedule boilerplate to
+`makeStateBase`.  Layout's board extends the base with:
 
-Coordinate systems
-==================
-  · Canvas image pixels     — what `screenToImage()` returns. Range [0, W]×[0, H].
-  · Canvas-normalized       — [0, 1] of canvas image (x / W, y / H).
-  · Viewer-normalized       — [0, 1] of the viewer rectangle. What the model receives.
+    · viewer  (rect in canvas-normalized coords, aspect-locked)
+    · textBboxes + characterBboxes + referenceEmbeddings
+    · magi discovery (magiLabels, magiReachable — display-only)
+    · selection / hover / drag state for both bbox families
+    · viewer drag state
 
-The viewer is stored as `{x, y, w, h}` in canvas-normalized coords.
-Bboxes are stored as `{x, y, w, h}` in viewer-normalized coords.
+`resetViewerToFit()` fits the viewer to the image's aspect at 90% of
+the fit dimension, centred.  It runs on boot and whenever the image
+dims change (via the `onDimsChanged` hook).
 
-Text bboxes additionally carry a `text` field — the string the user
-wants rendered in that bubble.  The DrawatoonSetIP node does not read
-it (the ip branch only encodes position).  It travels with the bbox in
-browser memory and is folded into the CLIP prompt at Generate time.
-
-Character bboxes additionally carry a `magiLabel` field — the name of
-the magi character whose embedding should be paired with this
-position.  Empty string means "no pairing" (falls back to the
-learned `character_cls_embedding`, same as if magi were unreachable).
-Layout's server resolves labels to 768-d vectors at read time; the
-browser is the pairing authority, the server is the resolver.
-
-IMAGE INSTALL
-=============
-`applyCanvasImage` is the sole image-install path.  It preserves
-`board.textBboxes`, `board.characterBboxes`, `board.referenceEmbeddings`,
-`board.viewer`, and `view` (pan/zoom), so an autosync pull or a manual
-`Refresh @thelayout` click can never wipe the user's layout work.
-
-The former `setImage` (fresh install, resets everything) and
-`clearImage` (wipe everything) helpers existed for the removed
-pick/clear/import-image buttons and are gone.
+`applyCanvasImage` preserves bboxes, referenceEmbeddings, and viewer
+across image swaps — the base's default.  When dims changed, the base
+fires `onDimsChanged`, which calls `resetViewerToFit()`.  Same
+behaviour as the pre-port version's inline `if (!dimsMatch) refit`.
 """
 
 STATE_JS = r"""
-import {
-  VIEW_ZOOM_MIN, VIEW_ZOOM_MAX, VIEW_PAN_MARGIN,
-} from "./pg_tuning.js";
-
-export const canvas = document.getElementById("c");
-export const ctx    = canvas.getContext("2d");
-
-let _dpr = window.devicePixelRatio || 1;
-
-export const view = { zoom: 1, panX: 0, panY: 0 };
-
-export function resetView() {
-  view.zoom = 1;
-  view.panX = 0;
-  view.panY = 0;
-}
-
-export function clampPan() {
-  if (!board.imageWidth || !board.imageHeight) return;
-  const cw = window.innerWidth, ch = window.innerHeight;
-  const pad = 40;
-  const sx = (cw - 2 * pad) / board.imageWidth;
-  const sy = (ch - 2 * pad) / board.imageHeight;
-  const s = Math.min(sx, sy) * view.zoom;
-  const w = board.imageWidth  * s;
-  const h = board.imageHeight * s;
-  const baseX = (cw - w) / 2;
-  const baseY = (ch - h) / 2;
-  const m = VIEW_PAN_MARGIN;
-  view.panX = Math.max(m - baseX - w, Math.min(cw - m - baseX, view.panX));
-  view.panY = Math.max(m - baseY - h, Math.min(ch - m - baseY, view.panY));
-}
-
-export function zoomAt(sx, sy, nz) {
-  const r0 = fittedImageRect();
-  if (!r0) return;
-  const ix = (sx - r0.x0) / r0.s;
-  const iy = (sy - r0.y0) / r0.s;
-  view.zoom = Math.max(VIEW_ZOOM_MIN, Math.min(VIEW_ZOOM_MAX, nz));
-  const r1 = fittedImageRect();
-  view.panX += sx - (r1.x0 + ix * r1.s);
-  view.panY += sy - (r1.y0 + iy * r1.s);
-  clampPan();
-}
+import { makeStateBase } from "./pgruntime/js/state_base.js";
 
 /* ============================================================
-   Board
+   Base state — canvas, view, image, applyCanvasImage, schedulers
    ============================================================ */
 
-export const board = {
-  imageHash:    null,
-  imageWidth:   0,
-  imageHeight:  0,
-  imageEl:      null,
-  imageDataUrl: null,
+const _base = makeStateBase(document.getElementById("c"), {
+  applyHooks: {
+    onDimsChanged: () => {
+      // Dims are already updated to the new values when this fires.
+      // Refit the viewer so the bboxes still make geometric sense.
+      resetViewerToFit();
+    },
+  },
+});
 
+export const {
+  canvas, ctx, view, board,
+  resetView, clampPan, zoomAt,
+  fittedImageRect, imageToScreen, screenToImage,
+  applyCanvasImage,
+  _setDraw, _scheduleDraw,
+  _setDrawView, _scheduleDrawView,
+  resize,
+} = _base;
+
+/* ============================================================
+   Layout-specific board fields
+   ============================================================ */
+
+Object.assign(board, {
   viewer: {
     x: 0.05, y: 0.05, w: 0.9, h: 0.9,
     ratio: "1.00",
   },
 
-  // Bboxes are normalized [0, 1] OF VIEWER, not of canvas.
-  // Text bboxes additionally carry a `text` field (string).
-  // Character bboxes additionally carry a `magiLabel` field (string,
-  // magi character name to pair with this position; empty = none).
   textBboxes:          [],
   characterBboxes:     [],
   referenceEmbeddings: [],
 
-  // Magi discovery — populated from /state responses (server merges
-  // these from magi's own /state).  Display-only.
   magiLabels:    [],
   magiReachable: false,
 
@@ -130,10 +83,10 @@ export const board = {
   viewerDragStartIy: 0,
 
   mouse: { x: 0, y: 0, inside: false },
-};
+});
 
 /* ============================================================
-   Viewer aspect / fit helpers
+   Viewer aspect / fit
    ============================================================ */
 
 export function viewerAspect() {
@@ -159,39 +112,6 @@ export function resetViewerToFit() {
   }
   v.x = (1 - v.w) / 2;
   v.y = (1 - v.h) / 2;
-  _scheduleDraw();
-}
-
-/* ============================================================
-   Image loading
-   ============================================================ */
-
-/* Swap the displayed image in response to an autosync pull or a
- * manual `Refresh @thelayout` click.  Preserves bboxes, viewer, and
- * pan/zoom across the swap — only the image and its dims change.
- * If the new dims differ from the old, refits the viewer so the
- * bboxes still make geometric sense; otherwise the viewer rect and
- * per-bbox normalized coords are left alone. */
-export function applyCanvasImage(hash, dataUrl, width, height) {
-  const dimsMatch = (
-    board.imageWidth === width && board.imageHeight === height
-  );
-
-  board.imageHash    = hash;
-  board.imageDataUrl = dataUrl;
-  board.imageWidth   = width;
-  board.imageHeight  = height;
-
-  const img = new Image();
-  img.onload = () => {
-    board.imageEl = img;
-    if (!dimsMatch) {
-      resetViewerToFit();
-    }
-    _scheduleDraw();
-  };
-  img.onerror = () => { board.imageEl = null; _scheduleDraw(); };
-  img.src = dataUrl;
   _scheduleDraw();
 }
 
@@ -240,7 +160,6 @@ export function setBbox(kind, idx, bbox) {
   if (idx < 0 || idx >= list.length) return false;
   const old = list[idx];
   list[idx] = { ...bbox };
-  // Preserve non-geometric fields across drags.
   if (kind === 'text' && old.text !== undefined) {
     list[idx].text = old.text;
   }
@@ -318,79 +237,4 @@ export function viewerNormToCanvasPx(vnx, vny) {
   const vPxH = v.h * board.imageHeight;
   return [vPxX + vnx * vPxW, vPxY + vny * vPxH];
 }
-
-/* ============================================================
-   Image-fit rect — memoized
-   ============================================================ */
-
-let _firKey = null;
-let _firVal = null;
-
-export function fittedImageRect() {
-  const cw = window.innerWidth, ch = window.innerHeight;
-  if (!board.imageWidth || !board.imageHeight) return null;
-
-  const key = cw + "," + ch + "," + board.imageWidth + ","
-            + board.imageHeight + "," + view.zoom + ","
-            + view.panX + "," + view.panY;
-  if (key === _firKey) return _firVal;
-
-  const pad = 40;
-  const sx = (cw - 2 * pad) / board.imageWidth;
-  const sy = (ch - 2 * pad) / board.imageHeight;
-  const s = Math.min(sx, sy) * view.zoom;
-  const w = board.imageWidth  * s;
-  const h = board.imageHeight * s;
-  const x0 = (cw - w) / 2 + view.panX;
-  const y0 = (ch - h) / 2 + view.panY;
-
-  _firKey = key;
-  _firVal = { x0, y0, w, h, s };
-  return _firVal;
-}
-
-export function imageToScreen(x, y) {
-  const r = fittedImageRect();
-  if (!r) return [x, y];
-  return [r.x0 + x * r.s, r.y0 + y * r.s];
-}
-
-export function screenToImage(sx, sy) {
-  const r = fittedImageRect();
-  if (!r) return [0, 0];
-  return [(sx - r.x0) / r.s, (sy - r.y0) / r.s];
-}
-
-/* ============================================================
-   Draw scheduling
-   ============================================================ */
-
-let _drawScheduled = false;
-let _drawFn = null;
-
-export function _setDraw(fn) { _drawFn = fn; }
-
-export function _scheduleDraw() {
-  if (_drawScheduled) return;
-  _drawScheduled = true;
-  const fire = () => {
-    _drawScheduled = false;
-    if (_drawFn) _drawFn();
-  };
-  if (typeof requestAnimationFrame === "function") requestAnimationFrame(fire);
-  else setTimeout(fire, 16);
-}
-
-export function resize() {
-  _dpr = window.devicePixelRatio || 1;
-  const cw = window.innerWidth, ch = window.innerHeight;
-  canvas.width  = Math.round(cw * _dpr);
-  canvas.height = Math.round(ch * _dpr);
-  canvas.style.width  = cw + "px";
-  canvas.style.height = ch + "px";
-  ctx.setTransform(_dpr, 0, 0, _dpr, 0, 0);
-  clampPan();
-  if (_drawFn) _drawFn();
-}
-window.addEventListener("resize", resize);
 """

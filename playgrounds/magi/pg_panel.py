@@ -1,39 +1,17 @@
 """Panel: character list, scratch-rect-driven Add Character flow,
 state sync, label editing, crop viewing, save/load.
 
-Workflow:
-  1. `@thecharacter` is pulled automatically by `pg_autosync.js`
-     whenever the daemon's slot selector changes (and once on boot).
-     `Refresh @thecharacter` forces a re-read when the pixels behind
-     a constant selector change in Krita.
-  2. Drag + resize the scratch rect on the canvas.
-  3. Click "Add Character" → crop the scratch rect, analyze, add to
-     list.
-  4. Repeat 2-3 for more characters.
-  5. Click a list row to view that character's crop.
-  6. "← Back to @thecharacter" to return.
-  7. Edit labels inline; delete rows; clear all.
-  8. Save state → downloads a self-contained JSON (image + chars +
-     crops + 768-d embeddings).  Load state → restores it.
+State sync goes through `makeStateSync` from pgruntime — same debounce,
+same success-only commit discipline, same warn-once flash.  The
+`_lastStateSnapshot` tracker is gone; the factory owns it.
 
-Labels are user-editable, browser-authoritative, and published to
-`/state` as `character_labels` (parallel to `character_bboxes`).  They
-are the pairing key downstream consumers (layout) use to bind each of
-their position boxes to one of this playground's identities.
+The imageInfo element is driven by `syncImageInfo` from pgruntime.
 
-IMAGE INSTALL
-=============
-The current `@thecharacter` layer is pulled by `pg_autosync.js`
-whenever the daemon's slot selector changes (including on boot).
-`Refresh @thecharacter` bypasses the selector-change gate to force a
-re-read.
+The Krita status check button is wired by `installKritaStatusCheck`
+from pgruntime; the boot sync calls the returned check function.
 
-There is no local file pick, no `Clear`, and no explicit composite
-import — the panel-mutation those buttons performed is redundant with
-`applyCanvasImage` (autosync) and `Refresh @thecharacter`.  The
-`Save state` / `Load state` JSON flow remains the way to install a
-`magi-state-v1` file, and `_loadStateAction` calls `setImage` to
-rehydrate the image alongside the characters, crops, and embeddings.
+Everything else — character list rendering, scratch-rect-driven
+add-character flow, save/load JSON, back-to-canvas — is unchanged.
 """
 
 PANEL_JS = r"""
@@ -45,10 +23,14 @@ import {
   setScratchRect,
 } from "./pg_state.js";
 import {
-  checkKritaStatus,
   fetchActiveState, fetchResourceImage, analyzeCharacters,
 } from "./pg_client.js";
 import { fetchSelectedLayer } from "./pg_autosync.js";
+import {
+  makeKritaClient, installKritaStatusCheck,
+} from "./pgruntime/js/daemon_client.js";
+import { makeStateSync } from "./pgruntime/js/state_sync.js";
+import { syncImageInfo } from "./pgruntime/js/panel_fields.js";
 import { flashStatus } from "./pgkit/panel_core.js";
 import { pgkitNotifyAll } from "./pgkit/remote_client.js";
 import { SYNC_DEBOUNCE_MS } from "./pg_tuning.js";
@@ -57,11 +39,15 @@ const PLAYGROUND_ID = "magi";
 const SLOT_ID       = "@thecharacter";
 
 /* ============================================================
-   State sync
+   Krita status check
    ============================================================ */
 
-let _syncTimer = null;
-let _lastStateSnapshot = "";
+const _kritaStatusClient = makeKritaClient();
+const _kritaCheck = installKritaStatusCheck({ client: _kritaStatusClient });
+
+/* ============================================================
+   State sync
+   ============================================================ */
 
 function _stateSnapshot() {
   return JSON.stringify({
@@ -89,36 +75,28 @@ function _buildPayload() {
   };
 }
 
-function _scheduleStateSync() {
-  if (_syncTimer) clearTimeout(_syncTimer);
-  _syncTimer = setTimeout(_doStateSync, SYNC_DEBOUNCE_MS);
-}
+const _stateSync = makeStateSync({
+  buildPayload: _buildPayload,
+  keyFn:        _stateSnapshot,
+  url:          "/state",
+  debounceMs:   SYNC_DEBOUNCE_MS,
+  onSuccess: (data) => {
+    board.lastSync = Date.now();
+    const v = (data.version || "").slice(0, 8);
+    const el = document.getElementById("stateVersion");
+    if (el) el.textContent = v || "\u2014";
+    _refreshStatusLine();
+    pgkitNotifyAll();
+  },
+  onError: (msg) => {
+    flashStatus("state sync failed: " + msg, "bad");
+    _refreshStatusLine();
+    pgkitNotifyAll();
+  },
+});
 
-async function _doStateSync() {
-  _syncTimer = null;
-  const snap = _stateSnapshot();
-  if (snap === _lastStateSnapshot) return;
-  try {
-    const res = await fetch("/state", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(_buildPayload()),
-    });
-    const data = await res.json();
-    if (data.success) {
-      _lastStateSnapshot = snap;
-      board.lastSync = Date.now();
-      const v = (data.version || "").slice(0, 8);
-      const el = document.getElementById("stateVersion");
-      if (el) el.textContent = v || "—";
-    } else {
-      flashStatus("state sync failed: " + (data.message || "unknown"), "bad");
-    }
-  } catch (e) {
-    flashStatus("state sync failed: " + e.message, "bad");
-  }
-  _refreshStatusLine();
-  pgkitNotifyAll();
+function _scheduleStateSync() {
+  _stateSync.schedule();
 }
 
 /* ============================================================
@@ -219,7 +197,7 @@ function _renderBboxList() {
 
     const emb = document.createElement("span");
     emb.className = "bboxEmbed " + (hasEmbed ? "yes" : "no");
-    emb.textContent = hasEmbed ? "768d" : "—";
+    emb.textContent = hasEmbed ? "768d" : "\u2014";
     row.appendChild(emb);
 
     const del = document.createElement("button");
@@ -315,11 +293,7 @@ export function syncPanelFields() {
   };
 
   if (e.imageInfo) {
-    const text = board.imageEl
-      ? board.imageWidth + " \u00d7 " + board.imageHeight
-        + "   [" + String(board.imageHash).slice(0, 8) + "\u2026]"
-      : "No image loaded";
-    if (e.imageInfo.textContent !== text) e.imageInfo.textContent = text;
+    syncImageInfo(e.imageInfo, board, { hint: "No image loaded" });
   }
 
   const hasImage = !!board.imageEl;
@@ -589,23 +563,6 @@ function _loadStateAction() {
 }
 
 /* ============================================================
-   Krita status
-   ============================================================ */
-
-async function _kritaStatusAction() {
-  const res = await checkKritaStatus();
-  const el = document.getElementById("kritaStatus");
-  if (!el) return;
-  if (res.reachable) {
-    el.textContent = "\u2713 reachable";
-    el.className = "ok";
-  } else {
-    el.textContent = "\u2717 not reachable";
-    el.className = "bad";
-  }
-}
-
-/* ============================================================
    Install
    ============================================================ */
 
@@ -617,7 +574,6 @@ export function installPanelBindings() {
     clearAll:    "clearBboxesBtn",
     saveState:   "saveStateBtn",
     loadState:   "loadStateBtn",
-    kritaCheck:  "kritaCheckBtn",
   };
   const el = {};
   for (const k in ids) el[k] = document.getElementById(ids[k]);
@@ -628,8 +584,8 @@ export function installPanelBindings() {
   if (el.clearAll)     el.clearAll.addEventListener("click", _clearAllAction);
   if (el.saveState)    el.saveState.addEventListener("click", _saveStateAction);
   if (el.loadState)    el.loadState.addEventListener("click", _loadStateAction);
-  if (el.kritaCheck)   el.kritaCheck.addEventListener("click", _kritaStatusAction);
 
+  // Krita status check button is wired by installKritaStatusCheck().
   _bootPull().catch(() => {});
 }
 
@@ -644,8 +600,8 @@ async function _bootPull() {
     if (data.success) {
       const v = (data.version || "").slice(0, 8);
       const el = document.getElementById("stateVersion");
-      if (el) el.textContent = v || "—";
-      _lastStateSnapshot = _stateSnapshot();
+      if (el) el.textContent = v || "\u2014";
+      // The factory's tracker is seeded by keyFn; nothing to set here.
     }
   } catch (_) {}
   _renderBboxList();
@@ -655,7 +611,7 @@ async function _bootPull() {
 export function magiBootSync() {
   _renderBboxList();
   syncPanelFields();
-  _kritaStatusAction();
+  _kritaCheck();
 }
 
 export function onDrawComplete() {

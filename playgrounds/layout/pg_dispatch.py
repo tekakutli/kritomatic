@@ -1,24 +1,28 @@
 """Mouse handling and drag math.
 
-Bbox drags operate in viewer-normalized coords. Viewer drags operate
-in canvas-normalized coords. Hit priority is:
-  1. Viewer corner handle      → viewer resize
-  2. Selected bbox corner      → bbox resize
-  3. Bbox interior             → bbox drag
-  4. Viewer interior           → viewer drag
-  5. Nothing                   → deselect
+Pan/zoom is delegated to `installPanZoom`.  Pan wins over every other
+interaction (space+left / middle-click start a pan even when the
+cursor is over a bbox handle), matching the factory's check order.
 
-Pan (space / middle mouse) and zoom (wheel) behave as before.
+The mousedown priority tree for the non-pan case — viewer corner,
+bbox corner, bbox body, viewer interior, deselect — is the
+`onBeforeMouseDown` callback.
+
+Drag-end hooks (`window._layoutOnDragEnd`) for viewer and bbox drags
+stay local to the playground; the factory's `onPanEnd` covers only
+pans.
 """
 
 DISPATCH_JS = r"""
 import {
   canvas, board, view,
-  screenToImage, fittedImageRect, imageToScreen,
+  screenToImage, fittedImageRect,
   clampPan, zoomAt, resetView,
   setBbox, selectBbox,
   canvasPxToViewerNorm,
+  _scheduleDraw, _scheduleDrawView,
 } from "./pg_state.js";
+import { installPanZoom } from "./pgruntime/js/pan_zoom.js";
 import {
   hitTestViewerHandle, hitTestViewerInterior,
   viewerCursorFor, applyViewerMove, applyViewerResize,
@@ -26,7 +30,7 @@ import {
 import { BBOX_MIN_SIZE, HANDLE_TOL_PX } from "./pg_tuning.js";
 
 /* ============================================================
-   Public helpers
+   Public helpers (used by pg_view_image.js)
    ============================================================ */
 
 export function bboxScreenRect(bbox) {
@@ -69,7 +73,7 @@ function _bboxCursorFor(name) {
 }
 
 /* ============================================================
-   Hit-testing (bbox side)
+   Hit-testing helpers
    ============================================================ */
 
 function _hitBboxHandleOfSelected(sx, sy) {
@@ -106,7 +110,7 @@ function _hitAnyBbox(vnx, vny) {
 }
 
 /* ============================================================
-   Bbox drag math (operates in viewer-normalized space)
+   Bbox drag math
    ============================================================ */
 
 function _applyBboxDrag(bbox, handle, dxNorm, dyNorm) {
@@ -146,58 +150,30 @@ function _applyBboxDrag(bbox, handle, dxNorm, dyNorm) {
 }
 
 /* ============================================================
-   Pan state
+   Pan / zoom — from the factory
    ============================================================ */
 
-let _panActive = false;
-let _panStartSx = 0, _panStartSy = 0;
-let _panStartX = 0, _panStartY = 0;
-let _spaceDown = false;
-
-/* ============================================================
-   Mousedown
-   ============================================================ */
-
-canvas.addEventListener("mousedown", (e) => {
-  const active = document.activeElement;
-  if (active && active !== canvas
-      && (active.tagName === "INPUT"
-          || active.tagName === "TEXTAREA"
-          || active.tagName === "SELECT")) {
-    active.blur();
-  }
-
-  if (e.button === 1 || (e.button === 0 && _spaceDown)) {
-    e.preventDefault();
-    _panActive = true;
-    _panStartSx = e.clientX;
-    _panStartSy = e.clientY;
-    _panStartX = view.panX;
-    _panStartY = view.panY;
-    canvas.style.cursor = "grabbing";
-    return;
-  }
-
-  if (e.button !== 0) return;
-  if (!board.imageEl) return;
+function _mousedownPriority(e) {
+  if (e.button !== 0) return false;
+  if (!board.imageEl) return false;
 
   const rect = canvas.getBoundingClientRect();
   const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
   const r = fittedImageRect();
-  if (!r) return;
+  if (!r) return false;
   const [cx, cy] = screenToImage(sx, sy);
 
   // 1) Viewer corner handle
   const viewerHandle = hitTestViewerHandle(sx, sy, r);
   if (viewerHandle) {
-    board.viewerDragActive = true;
-    board.viewerDragHandle = viewerHandle;
-    board.viewerDragStart  = { ...board.viewer };
+    board.viewerDragActive  = true;
+    board.viewerDragHandle  = viewerHandle;
+    board.viewerDragStart   = { ...board.viewer };
     board.viewerDragStartIx = cx;
     board.viewerDragStartIy = cy;
     canvas.style.cursor = viewerCursorFor(viewerHandle);
     e.preventDefault();
-    return;
+    return true;
   }
 
   // 2) Selected bbox handle
@@ -206,16 +182,16 @@ canvas.addEventListener("mousedown", (e) => {
     const list = board.selectedKind === 'text'
       ? board.textBboxes : board.characterBboxes;
     const bbox = list[board.selectedIdx];
-    board.dragActive = true;
-    board.dragHandle = bboxHandle;
-    board.dragKind = board.selectedKind;
-    board.dragIdx = board.selectedIdx;
+    board.dragActive    = true;
+    board.dragHandle    = bboxHandle;
+    board.dragKind      = board.selectedKind;
+    board.dragIdx       = board.selectedIdx;
     board.dragStartBbox = { ...bbox };
-    board.dragStartIx = cx;
-    board.dragStartIy = cy;
+    board.dragStartIx   = cx;
+    board.dragStartIy   = cy;
     canvas.style.cursor = _bboxCursorFor(bboxHandle);
     e.preventDefault();
-    return;
+    return true;
   }
 
   // 3) Any bbox interior
@@ -226,60 +202,58 @@ canvas.addEventListener("mousedown", (e) => {
     const list = hit.kind === 'text'
       ? board.textBboxes : board.characterBboxes;
     const bbox = list[hit.idx];
-    board.dragActive = true;
-    board.dragHandle = 'move';
-    board.dragKind = hit.kind;
-    board.dragIdx = hit.idx;
+    board.dragActive    = true;
+    board.dragHandle    = 'move';
+    board.dragKind      = hit.kind;
+    board.dragIdx       = hit.idx;
     board.dragStartBbox = { ...bbox };
-    board.dragStartIx = cx;
-    board.dragStartIy = cy;
+    board.dragStartIx   = cx;
+    board.dragStartIy   = cy;
     canvas.style.cursor = 'move';
     e.preventDefault();
-    return;
+    return true;
   }
 
   // 4) Viewer interior
   if (hitTestViewerInterior(cx, cy)) {
-    board.viewerDragActive = true;
-    board.viewerDragHandle = 'move';
-    board.viewerDragStart  = { ...board.viewer };
+    board.viewerDragActive  = true;
+    board.viewerDragHandle  = 'move';
+    board.viewerDragStart   = { ...board.viewer };
     board.viewerDragStartIx = cx;
     board.viewerDragStartIy = cy;
     canvas.style.cursor = 'move';
     e.preventDefault();
-    return;
+    return true;
   }
 
   // 5) Nothing: deselect
   selectBbox(null, -1);
+  return true;
+}
+
+const _panZoom = installPanZoom(canvas, {
+  view, clampPan, zoomAt, resetView,
+  _scheduleDrawView,
+  onBeforeMouseDown: _mousedownPriority,
 });
+
+/* ============================================================
+   Contextmenu
+   ============================================================ */
 
 canvas.addEventListener("contextmenu", (e) => e.preventDefault());
 
 /* ============================================================
-   Mousemove
+   Mousemove — drag tracking (pan handled by the factory)
    ============================================================ */
 
 canvas.addEventListener("mousemove", (e) => {
-  const rect = canvas.getBoundingClientRect();
-  const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
-
-  if (_panActive) {
-    view.panX = _panStartX + (e.clientX - _panStartSx);
-    view.panY = _panStartY + (e.clientY - _panStartSy);
-    clampPan();
-    canvas.style.cursor = "grabbing";
-    _scheduleDraw();
-    return;
-  }
-
-  if (_spaceDown) {
-    canvas.style.cursor = "grab";
-    return;
-  }
-
+  if (_panZoom.isPanActive()) return;
+  if (_panZoom.isSpaceDown()) return;
   if (!board.imageEl) { canvas.style.cursor = "default"; return; }
 
+  const rect = canvas.getBoundingClientRect();
+  const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
   const r = fittedImageRect();
   if (!r) return;
   const [cx, cy] = screenToImage(sx, sy);
@@ -309,7 +283,7 @@ canvas.addEventListener("mousemove", (e) => {
     return;
   }
 
-  // Hover state (priority order matches mousedown)
+  // Hover state — same priority order as mousedown.
   const viewerHandle = hitTestViewerHandle(sx, sy, r);
   if (viewerHandle) {
     canvas.style.cursor = viewerCursorFor(viewerHandle);
@@ -343,27 +317,11 @@ canvas.addEventListener("mousemove", (e) => {
   canvas.style.cursor = "crosshair";
 });
 
-canvas.addEventListener("wheel", (e) => {
-  e.preventDefault();
-  const rect = canvas.getBoundingClientRect();
-  const mx = e.clientX - rect.left, my = e.clientY - rect.top;
-  const dy = e.deltaY * (e.deltaMode === 1 ? 16
-                       : e.deltaMode === 2 ? 100
-                       : 1);
-  const factor = Math.exp(-dy * 0.0015);
-  zoomAt(mx, my, view.zoom * factor);
-  _scheduleDraw();
-}, { passive: false });
-
 /* ============================================================
-   Mouseup / Keyup
+   Mouseup — drag-end (pan handled by the factory)
    ============================================================ */
 
 window.addEventListener("mouseup", () => {
-  if (_panActive) {
-    _panActive = false;
-    canvas.style.cursor = _spaceDown ? "grab" : "crosshair";
-  }
   if (board.viewerDragActive) {
     board.viewerDragActive = false;
     board.viewerDragHandle = null;
@@ -382,12 +340,9 @@ window.addEventListener("mouseup", () => {
   }
 });
 
-window.addEventListener("keyup", (e) => {
-  if (e.key === " " || e.key === "Spacebar") {
-    _spaceDown = false;
-    if (!_panActive) canvas.style.cursor = "crosshair";
-  }
-});
+/* ============================================================
+   Mouseleave
+   ============================================================ */
 
 canvas.addEventListener("mouseleave", () => {
   board.mouse.inside = false;
@@ -399,7 +354,7 @@ canvas.addEventListener("mouseleave", () => {
 });
 
 /* ============================================================
-   Keyboard
+   Keyboard — Escape to deselect (Space / Home / 0 in the factory)
    ============================================================ */
 
 window.addEventListener("keydown", (e) => {
@@ -407,26 +362,9 @@ window.addEventListener("keydown", (e) => {
   if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA"
             || t.tagName === "SELECT")) return;
 
-  if (e.key === " " || e.key === "Spacebar") {
-    e.preventDefault();
-    if (!_spaceDown) {
-      _spaceDown = true;
-      if (!_panActive) canvas.style.cursor = "grab";
-    }
-    return;
-  }
-  if (e.key === "Home" || e.key === "0") {
-    e.preventDefault();
-    resetView();
-    _scheduleDraw();
-    return;
-  }
   if (e.key === "Escape") {
     e.preventDefault();
     selectBbox(null, -1);
-    return;
   }
 });
-
-import { _scheduleDraw } from "./pg_state.js";
 """

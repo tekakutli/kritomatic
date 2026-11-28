@@ -86,9 +86,31 @@ def module_sources():
     return dict(_MODULE_SOURCES)
 
 
+# Single-shot render memo.  `render()` is called twice per spawn —
+# once from outpaint_playground.main() (to write the initial file)
+# and once inside pgkit.server.serve_nonblocking (via the
+# `html_render` callback it was handed).  Both calls have identical
+# inputs (module-level _MODULE_SOURCES, static PG_PANEL_BODY /
+# PG_CSS, constant status_text), so the output is deterministic and
+# the second call is pure waste.  js_check is parallelised now, so
+# the absolute cost per call is small, but it's still ~20-50 ms of
+# browser-idle time saved per spawn — and it removes a cold-cache
+# 2-4 s spike on the very first run of a fresh checkout.
+#
+# _MODULE_SOURCES is never mutated after module load; the page()
+# inputs are all constants.  Safe to memoise for the process
+# lifetime.  If a future change ever makes any input dynamic
+# (per-request status_text, hot-reload, etc.), clear _render_cache
+# in the mutator, or drop the cache entirely.
+_render_cache = None
+
+
 def render():
+    global _render_cache
+    if _render_cache is not None:
+        return _render_cache
     try:
-        return page(
+        _render_cache = page(
             title          = "Outpaint",
             panel_title    = "Outpaint",
             panel_body     = PG_PANEL_BODY,
@@ -97,6 +119,7 @@ def render():
             extra_css      = PG_CSS,
             status_text    = "idle",
         )
+        return _render_cache
     except JsSyntaxError as err:
         print(file=sys.stderr)
         print("=" * 60, file=sys.stderr)

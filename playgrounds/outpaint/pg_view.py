@@ -9,29 +9,51 @@ function _chromeText() {
        + "   \u00b7   ZOOM " + view.zoom.toFixed(2) + "\u00d7";
 }
 
-let _chromeCache = { key: null, canvas: null };
+/* Chrome label is rasterised into a single persistent offscreen
+ * canvas and blitted per frame.  The text string changes on
+ * area-dims changes and on every zoom tick during a wheel-zoom, so
+ * the old code (which allocated a fresh <canvas> element on every
+ * string change) was doing exactly one element allocation per frame
+ * while the user was scrubbing the wheel.  This version reuses one
+ * canvas and only re-rasterises when the string actually differs
+ * from the last one blitted.  The canvas only ever grows; it is
+ * sized once at module load and grown on demand if a longer label
+ * ever appears. */
+const _CHROME_FONT = "700 10px 'JetBrains Mono', monospace";
+const _chromeCanvas = document.createElement("canvas");
+_chromeCanvas.width  = 512;
+_chromeCanvas.height = 20;
+const _chromeCtx = _chromeCanvas.getContext("2d");
+let _chromeKey = null;
+let _chromeW   = 0;
 
 function _drawChrome() {
   const text = _chromeText();
-  let entry = _chromeCache;
-  if (entry.key !== text) {
+
+  if (_chromeKey !== text) {
     ctx.save();
-    ctx.font = "700 10px 'JetBrains Mono', monospace";
-    const w = Math.ceil(ctx.measureText(text).width) + 4;
+    ctx.font = _CHROME_FONT;
+    _chromeW = Math.ceil(ctx.measureText(text).width) + 4;
     ctx.restore();
 
-    const c = document.createElement("canvas");
-    c.width  = Math.max(1, w);
-    c.height = 20;
-    const cx = c.getContext("2d");
-    cx.font = "700 10px 'JetBrains Mono', monospace";
-    cx.fillStyle = "#5a6774";
-    cx.textAlign = "left";
-    cx.textBaseline = "top";
-    cx.fillText(text, 0, 0);
-    entry = _chromeCache = { key: text, canvas: c };
+    if (_chromeW > _chromeCanvas.width) {
+      // Growing a canvas resets its context state and clears its
+      // contents, so all context properties below must be set
+      // *after* this point.
+      _chromeCanvas.width = _chromeW + 32;
+    }
+
+    _chromeCtx.clearRect(0, 0, _chromeCanvas.width, _chromeCanvas.height);
+    _chromeCtx.font          = _CHROME_FONT;
+    _chromeCtx.fillStyle     = "#5a6774";
+    _chromeCtx.textAlign     = "left";
+    _chromeCtx.textBaseline  = "top";
+    _chromeCtx.fillText(text, 0, 0);
+
+    _chromeKey = text;
   }
-  ctx.drawImage(entry.canvas, 14, 14);
+
+  ctx.drawImage(_chromeCanvas, 0, 0, _chromeW, 20, 14, 14, _chromeW, 20);
 }
 
 export function drawView() {

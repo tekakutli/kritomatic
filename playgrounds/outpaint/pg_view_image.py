@@ -12,6 +12,19 @@ Area handles use a cyan accent to distinguish them from the white
 viewer handles at a glance.  They mirror the viewer handle visual
 language (dark halo → accent fill → dark stroke) so they read as
 "same family, different role".
+
+PER-FRAME COST NOTES
+====================
+The image draw inside the viewer does NOT need a clip path: the
+contain-fit math (`scale = min(vw/iw, vh/ih)`, `dx`/`dy` centring)
+guarantees `dx >= vx0`, `dy >= vy0`, `dx+dw <= vx0+vw`,
+`dy+dh <= vy0+vh` for any positive image size.  The old code paid
+save/beginPath/rect/clip/restore on every frame to enforce an
+invariant the arithmetic already provides.  Removed.
+
+The halo + dashed strokes on the viewer frame trace the same rect,
+so they share one `beginPath/rect` and issue two `stroke()` calls
+instead of building the path twice.
 """
 
 VIEW_IMAGE_JS = r"""
@@ -36,7 +49,9 @@ function _drawViewerContent(r) {
   ctx.fillStyle = "rgba(16, 20, 28, 1.0)";
   ctx.fillRect(vx0, vy0, vw, vh);
 
-  // Image — contain-fit inside the viewer, centred.
+  // Image — contain-fit inside the viewer, centred.  The fit math
+  // guarantees the drawn rect stays inside the viewer, so no clip
+  // is needed.  See module docstring, PER-FRAME COST NOTES.
   const img = board.areaImageEl;
   if (img) {
     const iw = img.naturalWidth  || img.width  || 0;
@@ -48,14 +63,9 @@ function _drawViewerContent(r) {
       const dx = vx0 + (vw - dw) / 2;
       const dy = vy0 + (vh - dh) / 2;
 
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(vx0, vy0, vw, vh);
-      ctx.clip();
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = "high";
       ctx.drawImage(img, dx, dy, dw, dh);
-      ctx.restore();
     }
   }
 }
@@ -69,19 +79,20 @@ function _drawViewerFrame(r) {
 
   ctx.save();
 
+  // Halo + dashed bright strokes share one path build.  See module
+  // docstring, PER-FRAME COST NOTES.
+  ctx.beginPath();
+  ctx.rect(vx0, vy0, vx1 - vx0, vy1 - vy0);
+
   // Halo stroke
   ctx.strokeStyle = "rgba(8, 10, 14, 0.85)";
   ctx.lineWidth = 5.5;
-  ctx.beginPath();
-  ctx.rect(vx0, vy0, vx1 - vx0, vy1 - vy0);
   ctx.stroke();
 
   // Bright dashed stroke
   ctx.strokeStyle = "rgba(255, 255, 255, 0.95)";
   ctx.lineWidth = 2.0;
   ctx.setLineDash([10, 5]);
-  ctx.beginPath();
-  ctx.rect(vx0, vy0, vx1 - vx0, vy1 - vy0);
   ctx.stroke();
   ctx.setLineDash([]);
 

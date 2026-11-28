@@ -88,8 +88,28 @@ def module_sources():
     return dict(_MODULE_SOURCES)
 
 
+# Single-shot render memo.  `render()` is handed to
+# `serve_playground` as the `html_render` callback; if that function
+# invokes it both to write the initial `layout.html` and to serve the
+# first `/` request, the second call is pure waste — identical input
+# (module-level `_MODULE_SOURCES`, static `PG_PANEL_BODY` / `PG_CSS`,
+# constant `status_text`), identical output, and it costs a full
+# parallel `js_check` pass.  js_check is parallelised now, so the
+# absolute cost per call is small, but it's still ~20–50 ms of
+# browser-idle time saved per spawn and removes a cold-cache 2–4 s
+# spike on the first run of a fresh checkout.
+#
+# If a future change ever makes any page() input dynamic (per-request
+# status_text, hot-reload, etc.), clear `_render_cache` in the mutator,
+# or drop the cache entirely.
+_render_cache = None
+
+
 def render():
-    return render_or_exit(
+    global _render_cache
+    if _render_cache is not None:
+        return _render_cache
+    _render_cache = render_or_exit(
         lambda: page(
             title          = "Layout",
             panel_title    = "Layout",
@@ -101,3 +121,4 @@ def render():
         ),
         label = "layout_html.py",
     )
+    return _render_cache

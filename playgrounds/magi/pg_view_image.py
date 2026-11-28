@@ -7,6 +7,21 @@ Two rendering modes driven by `board.viewingCharacterIdx`:
     scratch rect is the only draggable/visible overlay.
   · character view  — draw only the character's stored crop,
     letterboxed into the fitted rect.  No overlays.
+
+PER-FRAME COST NOTES
+====================
+The scratch-rect outline was previously stroked twice — a dark halo
+pass and a bright dashed pass — using two separate
+`beginPath/rect/stroke` sequences on the *same* rect.  They share
+one `beginPath/rect` now and issue two `stroke()` calls instead.
+Same visual result, one path build per outline instead of two.  This
+stroke fires every frame in canvas view (the default view), so it is
+on the hot path for every mouse-move-driven redraw including drags
+of the scratch rect's corners and interior.
+
+The character-crop letterbox math (`Math.min(r.w/cw, r.h/ch)` +
+centering) guarantees the drawn rect stays inside the fitted area,
+so `drawImage` needs no clip there either.
 """
 
 VIEW_IMAGE_JS = r"""
@@ -31,19 +46,20 @@ function _drawScratchRect() {
   ctx.fillStyle = COLORS.scratchFill;
   ctx.fillRect(r.x0, r.y0, w, h);
 
+  // Halo + bright dashed strokes share one path build.  See module
+  // docstring, PER-FRAME COST NOTES.
+  ctx.beginPath();
+  ctx.rect(r.x0, r.y0, w, h);
+
   // Halo
   ctx.strokeStyle = "rgba(8, 10, 14, 0.85)";
   ctx.lineWidth = 6.0;
-  ctx.beginPath();
-  ctx.rect(r.x0, r.y0, w, h);
   ctx.stroke();
 
   // Bright dashed
   ctx.strokeStyle = COLORS.scratchBorder;
   ctx.lineWidth = 2.8;
   ctx.setLineDash([6, 4]);
-  ctx.beginPath();
-  ctx.rect(r.x0, r.y0, w, h);
   ctx.stroke();
   ctx.setLineDash([]);
 
@@ -115,7 +131,9 @@ function _drawCharacterCropView(r, idx) {
     return;
   }
 
-  // Letterbox the crop into the fitted rect while preserving aspect
+  // Letterbox the crop into the fitted rect while preserving aspect.
+  // The fit math keeps the drawn rect inside `r`, so no clip is
+  // needed.  See module docstring, PER-FRAME COST NOTES.
   const cw = cropEl.naturalWidth;
   const ch = cropEl.naturalHeight;
   const s  = Math.min(r.w / cw, r.h / ch);

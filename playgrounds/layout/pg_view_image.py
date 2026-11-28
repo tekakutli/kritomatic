@@ -6,6 +6,16 @@ Render order:
   3. Bboxes (inside viewer, so never dimmed)
   4. Viewer outline + corner handles
   5. Image border
+
+PER-FRAME COST NOTES
+====================
+Each bbox outline and the viewer frame outline were previously
+stroked twice — a dark halo pass and a bright colour pass — using
+two separate `beginPath/rect/stroke` sequences on the *same* rect.
+They share one `beginPath/rect` now and issue two `stroke()` calls
+instead.  Same visual result, one path build per outline instead of
+two.  This is the stroke that shows up while dragging a bbox or the
+viewer, and while wheel-zooming with a bbox selected.
 """
 
 VIEW_IMAGE_JS = r"""
@@ -39,16 +49,17 @@ function _drawOneBbox(kind, idx, bbox, isSelected, isHovered) {
   ctx.fillStyle = pal.fill;
   ctx.fillRect(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0);
 
-  ctx.strokeStyle = "rgba(8, 10, 14, 0.85)";
-  ctx.lineWidth = isSelected ? 6.0 : 3.5;
+  // One path build, two strokes (halo then bright).  See module
+  // docstring, PER-FRAME COST NOTES.
   ctx.beginPath();
   ctx.rect(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0);
+
+  ctx.strokeStyle = "rgba(8, 10, 14, 0.85)";
+  ctx.lineWidth = isSelected ? 6.0 : 3.5;
   ctx.stroke();
 
   ctx.strokeStyle = stroke;
   ctx.lineWidth = isSelected ? 2.8 : 2.0;
-  ctx.beginPath();
-  ctx.rect(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0);
   ctx.stroke();
 
   const label = (kind === 'text' ? 'TEXT ' : 'CHAR ') + (idx + 1);
@@ -115,19 +126,20 @@ function _drawViewerFrame(r) {
 
   ctx.save();
 
+  // Halo + dashed bright strokes share one path build.  See module
+  // docstring, PER-FRAME COST NOTES.
+  ctx.beginPath();
+  ctx.rect(vx0, vy0, vx1 - vx0, vy1 - vy0);
+
   // Halo stroke
   ctx.strokeStyle = "rgba(8, 10, 14, 0.85)";
   ctx.lineWidth = 5.5;
-  ctx.beginPath();
-  ctx.rect(vx0, vy0, vx1 - vx0, vy1 - vy0);
   ctx.stroke();
 
-  // Bright stroke
+  // Bright dashed stroke
   ctx.strokeStyle = "rgba(255, 255, 255, 0.95)";
   ctx.lineWidth = 2.0;
   ctx.setLineDash([10, 5]);
-  ctx.beginPath();
-  ctx.rect(vx0, vy0, vx1 - vx0, vy1 - vy0);
   ctx.stroke();
   ctx.setLineDash([]);
 

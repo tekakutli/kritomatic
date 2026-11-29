@@ -1,93 +1,71 @@
-"""Multimask state: image, areas, view, draw scheduling.
+"""Multimask state — canvas, view, board, areas, draw scheduling.
 
-Leaf module.  Every other project module imports from here and
-nothing here imports from them.
+Universal canvas/view/fit/schedule boilerplate delegated to
+`makeStateBase`.  Multimask's board extends the base with:
 
-`applyCanvasImage` is the sole image-install path: used by the
-autosync poller (`pg_autosync.js`) and by the manual `Refresh
-@thecanvas` button.  It preserves `board.areas` (invalidating each
-mask's pixel caches so tinted overlays rebuild) so refreshing the
-canvas does not wipe out area work.  The former `setImage` /
-`clearImage` helpers existed for the removed pick/clear/import-
-image buttons and are gone.
+    · areas[]        — mask entries with per-area metadata
+    · globals        — default conditioning parameters
+    · selection/hover — areaIds
+    · mouse          — cursor position for hover hit-tests
+    · nextAreaNum    — name counter for auto-named areas
 
-TWO SCHEDULERS
-==============
-`_scheduleDraw`      → full `draw()`: canvas + `syncPanelFields` +
-                       `syncAreaList` (card DOM rebuild).
-`_scheduleDrawView`  → `drawView()` only: canvas repaint.
+`applyCanvasImage` preserves `board.areas` (base default) and, on
+every load, invalidates each mask's pixel caches so tinted overlays
+rebuild against the new frame.  When the new image's dims differ from
+the previous, a console warning fires (area masks may no longer
+align) — same behaviour as the pre-port inline code.
 
-Hover changes (`board.hoveredAreaId`) and selection changes feed only
-the canvas's alpha and chrome text — no panel field or card row reads
-either — so callers that know their mutation is canvas-only (currently
-`hoverArea`) use `_scheduleDrawView`, avoiding a full card-DOM rebuild
-on every mask-boundary crossing.
+Two schedulers (from the base):
+    `_scheduleDraw`     → full `draw()` (canvas + panel + area list)
+    `_scheduleDrawView` → `drawView()` only (canvas repaint)
 
-Both schedulers coalesce via `requestAnimationFrame`.  A pending
-`_scheduleDraw` supersedes a pending `_scheduleDrawView` — the full
-draw already calls `drawView()`, so the view-only RAF is dropped.
-
-`fittedImageRect()` is memoized on the tuple of inputs that fully
-determine its result: `(innerWidth, innerHeight, imageWidth,
-imageHeight, zoom, panX, panY)`.  The function runs 2–4 times per
-`mousemove` frame (once explicitly in `pg_dispatch`, once inside
-`screenToImage`, once inside `drawView`, once inside `zoomAt`).
-The cache turns all but the first into a string compare.
-
-Callers must treat the returned object as read-only — none of them
-mutate it, verified across `pg_view.py`, `pg_view_image.py`,
-`pg_dispatch.py`, `pg_areas.py`, `pg_autosync.py`."""
+`hoverArea` in `pg_areas.js` uses `_scheduleDrawView` — hover only
+changes `drawImageLayer`'s globalAlpha, not any panel field or card
+row.  `selectArea` keeps `_scheduleDraw` — selection is
+canvas-visible and flows into pgkit entities.
+"""
 
 STATE_JS = r"""
-import {
-  VIEW_ZOOM_MIN, VIEW_ZOOM_MAX, VIEW_PAN_MARGIN,
-} from "./pg_tuning.js";
+import { makeStateBase } from "./pgruntime/js/state_base.js";
 
-export const canvas = document.getElementById("c");
-export const ctx    = canvas.getContext("2d");
+/* ============================================================
+   Base — canvas, view, image, schedulers
+   ============================================================ */
 
-let _dpr = window.devicePixelRatio || 1;
+const _base = makeStateBase(document.getElementById("c"), {
+  applyHooks: {
+    onDimsChanged: (board, oldW, oldH, newW, newH) => {
+      console.warn(
+        "[multimask] @thecanvas dims changed from "
+        + oldW + "\u00d7" + oldH + " to " + newW + "\u00d7" + newH
+        + "; area masks may no longer align"
+      );
+    },
+    onLoad: (board) => {
+      for (const a of board.areas) {
+        if (a.mask) {
+          a.mask._pixels = null;
+          a.mask._tinted = null;
+          a.mask._tintedKey = null;
+        }
+      }
+    },
+  },
+});
 
-export const view = { zoom: 1, panX: 0, panY: 0 };
+export const {
+  canvas, ctx, view, board,
+  resetView, clampPan, zoomAt,
+  fittedImageRect, imageToScreen, screenToImage,
+  applyCanvasImage,
+  _setDraw, _scheduleDraw,
+  _setDrawView, _scheduleDrawView,
+  resize,
+} = _base;
 
-export function resetView() {
-  view.zoom = 1;
-  view.panX = 0;
-  view.panY = 0;
-}
-
-export function clampPan() {
-  if (!board.imageWidth || !board.imageHeight) return;
-  const cw = window.innerWidth, ch = window.innerHeight;
-  const pad = 40;
-  const sx = (cw - 2 * pad) / board.imageWidth;
-  const sy = (ch - 2 * pad) / board.imageHeight;
-  const baseS = Math.min(sx, sy);
-  const s = baseS * view.zoom;
-
-  const bw = board.imageWidth * s;
-  const bh = board.imageHeight * s;
-  const baseX = (cw - bw) / 2;
-  const baseY = (ch - bh) / 2;
-  const m = VIEW_PAN_MARGIN;
-
-  const minPanX = m - baseX - bw;
-  const maxPanX = cw - m - baseX;
-  view.panX = Math.max(minPanX, Math.min(maxPanX, view.panX));
-
-  const minPanY = m - baseY - bh;
-  const maxPanY = ch - m - baseY;
-  view.panY = Math.max(minPanY, Math.min(maxPanY, view.panY));
-}
-
-export function zoomAt(screenX, screenY, newZoom) {
-  const [ix0, iy0] = screenToImage(screenX, screenY);
-  view.zoom = Math.max(VIEW_ZOOM_MIN, Math.min(VIEW_ZOOM_MAX, newZoom));
-  const [sx1, sy1] = imageToScreen(ix0, iy0);
-  view.panX += screenX - sx1;
-  view.panY += screenY - sy1;
-  clampPan();
-}
+/* ============================================================
+   Area colours
+   ============================================================ */
 
 export const MASK_COLORS = [
   { r: 255, g:  90, b: 105 },
@@ -107,6 +85,10 @@ export function areaColorById(id) {
   }
   return MASK_COLORS[Math.abs(h) % MASK_COLORS.length];
 }
+
+/* ============================================================
+   Default globals — conditioning parameters
+   ============================================================ */
 
 export function _defaultGlobals() {
   return {
@@ -128,180 +110,18 @@ export function _defaultGlobals() {
   };
 }
 
-export const board = {
-  imageHash:     null,
-  imageWidth:    0,
-  imageHeight:   0,
-  imageDataUrl:  null,
-  imageEl:       null,
-  originalImageEl: null,
-  originalWidth:   0,
-  originalHeight:  0,
+/* ============================================================
+   Multimask-specific board fields
+   ============================================================ */
 
+Object.assign(board, {
   mouse: { x: 0, y: 0, inside: false },
 
-  areas: [],                // [{id, name, prompt, useTagger, mask: entry, ...}]
+  areas: [],
   selectedAreaId: null,
   hoveredAreaId:  null,
   nextAreaNum:    1,
 
   globals: _defaultGlobals(),
-};
-
-/* ============================================================
-   applyCanvasImage — autosync + refresh-canvas target
-   ============================================================
-   Swap the displayed image in response to a `@thecanvas` spec
-   change (autosync) or a manual refresh.  Unlike the removed
-   `setImage`, this keeps the area list intact (invalidating only
-   each mask's pixel caches so the tinted overlays rebuild).
-   Warns when the new dims differ from the old, since area masks
-   may no longer align. */
-export function applyCanvasImage(hash, dataUrl, width, height) {
-  const oldW = board.imageWidth;
-  const oldH = board.imageHeight;
-  const dimsMatch = (oldW === 0 || oldH === 0
-                     || (width === oldW && height === oldH));
-
-  board.imageHash       = hash;
-  board.originalWidth   = width;
-  board.originalHeight  = height;
-
-  const img = new Image();
-  img.onload = () => {
-    board.imageEl         = img;
-    board.originalImageEl = img;
-    board.originalWidth   = img.naturalWidth;
-    board.originalHeight  = img.naturalHeight;
-    board.imageWidth      = img.naturalWidth;
-    board.imageHeight     = img.naturalHeight;
-    board.imageDataUrl    = dataUrl;
-
-    for (const a of board.areas) {
-      if (a.mask) {
-        a.mask._pixels = null;
-        a.mask._tinted = null;
-        a.mask._tintedKey = null;
-      }
-    }
-
-    if (!dimsMatch) {
-      console.warn(
-        "[multimask] @thecanvas dims changed from "
-        + oldW + "\u00d7" + oldH + " to " + width + "\u00d7" + height
-        + "; area masks may no longer align"
-      );
-    }
-
-    _scheduleDraw();
-  };
-  img.onerror = () => _scheduleDraw();
-  img.src = dataUrl;
-  _scheduleDraw();
-}
-
-/* ============================================================
-   Image-fit rect — MEMOIZED on the input tuple.
-   See the module docstring.  Callers must not mutate the
-   returned object.
-   ============================================================ */
-
-let _firCacheKey = null;
-let _firCacheVal = null;
-
-export function fittedImageRect() {
-  const cw = window.innerWidth, ch = window.innerHeight;
-  if (!board.imageWidth || !board.imageHeight) return null;
-
-  const key = cw + "," + ch + ","
-            + board.imageWidth + "," + board.imageHeight + ","
-            + view.zoom + "," + view.panX + "," + view.panY;
-  if (key === _firCacheKey) return _firCacheVal;
-
-  const pad = 40;
-  const sx = (cw - 2 * pad) / board.imageWidth;
-  const sy = (ch - 2 * pad) / board.imageHeight;
-  const baseS = Math.min(sx, sy);
-  const s = baseS * view.zoom;
-  const w = board.imageWidth  * s;
-  const h = board.imageHeight * s;
-  const x0 = (cw - w) / 2 + view.panX;
-  const y0 = (ch - h) / 2 + view.panY;
-
-  const val = { x0, y0, w, h, s };
-  _firCacheKey = key;
-  _firCacheVal = val;
-  return val;
-}
-
-export function imageToScreen(x, y) {
-  const r = fittedImageRect();
-  if (!r) return [x, y];
-  return [r.x0 + x * r.s, r.y0 + y * r.s];
-}
-
-export function screenToImage(sx, sy) {
-  const r = fittedImageRect();
-  if (!r) return [0, 0];
-  return [(sx - r.x0) / r.s, (sy - r.y0) / r.s];
-}
-
-/* ============================================================
-   Draw scheduling — two levels
-   ============================================================
-   `_drawPending`  a RAF is queued.
-   `_drawFull`     the queued RAF should call `_drawFn` (draw), not
-                   `_drawViewFn` (drawView).
-
-   `_scheduleDraw`     sets `_drawFull = true` and (re)uses the
-                       pending RAF.  Upgrades a pending view-only
-                       RAF to full.
-   `_scheduleDrawView` sets `_drawFull = false` only if no RAF is
-                       pending.  A pending full draw is left alone
-                       (it will call `drawView` internally). */
-
-let _drawPending = false;
-let _drawFull    = false;
-let _drawFn      = null;
-let _drawViewFn  = null;
-
-export function _setDraw(fn)     { _drawFn = fn; }
-export function _setDrawView(fn) { _drawViewFn = fn; }
-
-function _fire() {
-  const full = _drawFull;
-  _drawPending = false;
-  _drawFull = false;
-  if (full) { if (_drawFn) _drawFn(); }
-  else      { if (_drawViewFn) _drawViewFn(); }
-}
-
-export function _scheduleDraw() {
-  _drawFull = true;
-  if (_drawPending) return;
-  _drawPending = true;
-  if (typeof requestAnimationFrame === "function") requestAnimationFrame(_fire);
-  else setTimeout(_fire, 16);
-}
-
-export function _scheduleDrawView() {
-  if (_drawPending) return;   // don't downgrade a pending full draw
-  _drawFull = false;
-  _drawPending = true;
-  if (typeof requestAnimationFrame === "function") requestAnimationFrame(_fire);
-  else setTimeout(_fire, 16);
-}
-
-export function resize() {
-  _dpr = window.devicePixelRatio || 1;
-  const cw = window.innerWidth, ch = window.innerHeight;
-  canvas.width  = Math.round(cw * _dpr);
-  canvas.height = Math.round(ch * _dpr);
-  canvas.style.width  = cw + "px";
-  canvas.style.height = ch + "px";
-  ctx.setTransform(_dpr, 0, 0, _dpr, 0, 0);
-  clampPan();
-  if (_drawFn) _drawFn();
-}
-window.addEventListener("resize", resize);
+});
 """

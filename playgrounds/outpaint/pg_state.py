@@ -1,137 +1,97 @@
 """Outpaint state: area (plain rect + image), viewer (pixel-space
 rect), view, and the generated-image stack.
 
-The viewer rect is stored in **area pixel coordinates**
-(`{pxX, pxY, pxW, pxH}`).  Its aspect ratio is not a stored field —
-it is derived from the currently displayed image
-(`board.areaImageW / board.areaImageH`) inside `viewerAspect()`.
-The viewer *is* the image: as soon as an image is loaded, the viewer
-aspect equals the image aspect, and the contain-fit inside the
-viewer degenerates to an exact full fill (no letterboxing).
+Why this file does NOT use `makeStateBase`
+==========================================
+Every other playground's `pg_state.js` models **one image slot**:
+`applyCanvasImage()` sets `imageHash`/`imageEl`/`imageWidth`/`imageHeight`
+in place, and that's the image the canvas renders.  `makeStateBase`
+implements exactly that contract.
 
-Area resize does NOT alter the viewer — it only clamps the viewer's
-position if the new area would otherwise not contain it, and clamps
-the area dims up to at least the viewer size.
+Outpaint has **two image slots** with a *derived* relationship:
+
+    board.sourceImage*     the live `@thecanvas` snapshot from Krita;
+                           always updated by `applyCanvasImage()`,
+                           even while a generated item is being
+                           previewed.
+
+    board.areaImage*       the image the canvas is currently
+                           rendering; equal to the source when
+                           `previewIndex === -1`, or a stack entry
+                           when the user has clicked a thumbnail.
+
+`applyCanvasImage()` therefore does *not* touch the visible fields
+when `previewIndex >= 0`.  `previewGenerated()` and `previewSource()`
+are the only writers of the visible fields in that mode.  Forcing
+this into `makeStateBase` would add a "two-slot mode" flag that no
+other playground uses, which is worse than the duplication it saves.
+
+What this file *does* use from pgruntime
+========================================
+`makeStateSync` — the debounced/success-only-commit/deduped state
+sync.  The server must always see the *source* layout, never the
+preview layout (see STATE SYNC TO SERVER); `_buildSyncPayload()`
+already reads `previewIndex`/`savedSourceView` and returns the right
+payload for each mode, so the factory's dedupe-by-payload-string
+does the rest.
+
+Two schedulers (same contract as every other playground):
+    `_scheduleDraw`  full redraw (`pg_dispatch.draw()` — canvas +
+                     panel; there is no `_scheduleDrawView` here
+                     because there is no overlay canvas)
 
 SOURCE vs PREVIEW vs GENERATED STACK
 ====================================
-Two image channels exist:
+See the pre-port docstring for the full rationale.  Condensed:
 
-  · **Source** (`@thecanvas`) — the live Krita layer picked in the
-    docker's Playground Input row.  Loaded via `applyCanvasImage()`:
-    contain-fit inside the viewer, aspect follows the image.
+  · **Source** (`@thecanvas`) — pulled by `pg_autosync.js`; contain-fit
+    inside the viewer, aspect follows the image.
 
   · **Generated stack** (`board.generatedStack`) — outpaint results
     received from the daemon's event bus.  Each entry is
-    `{id, hash, b64, dataUrl, width, height, ts}`.  Entries are
-    never auto-displayed: they sit in the stack until the user
-    clicks one, which calls `previewGenerated(idx)`.
+    `{id, hash, b64, dataUrl, width, height, ts}`.  Never
+    auto-displayed: the user clicks a thumbnail to call
+    `previewGenerated(idx)`.
 
 `board.previewIndex` is `-1` while showing the source, or `>= 0`
-(the stack index) while previewing a generated result.  Previewing
-saves the source's current area+viewer state in
-`board.savedSourceView` and resizes the area to the generated
-image's exact dimensions (full-size preview); `previewSource()`
-restores from that snapshot.  The restore is best-effort — if the
-user resized the area *during* preview, that resize is discarded,
-which is the intent: preview is temporary.
-
-`bufferIsGenerated()` is now `previewIndex >= 0` — the previous
-"hash prefix" heuristic is gone.
+(the stack index) while previewing a generated result.
 
 RENDER SCALE — NO FIT-TO-WINDOW
 ===============================
-`view.zoom` is pixels-of-screen per pixel-of-area, and it is the
-*only* thing that scales the rendered area.  There is no automatic
-fit-to-window: a 400-px area renders at 400 screen px at zoom=1, a
-4000-px area renders at 4000 screen px at zoom=1 (extending
-off-screen as needed), and both scale identically with wheel zoom.
-Pan and zoom are the user's navigation, not an auto-fit heuristic.
-
-One-shot auto-fit at boot lives in `pg_panel.js`
-(`_fitAreaIfOverflow`) and is the *only* place where the scale is
-computed from window size.  It never fires during a drag and never
-fires on `resize()`, so the boundary cannot reappear through any
-interactive path.
+`view.zoom` is pixels-of-screen per pixel-of-area.  No auto-fit;
+one-shot boot fit lives in `pg_panel.js::_fitAreaIfOverflow()`.
 
 AREA CORNER DRAG
 ================
-The area's four corners are draggable for resizing (no aspect lock —
-the area is a plain rect, not a viewport).  The area model has no
-origin offset: it always spans `(0, 0) → (areaWidth, areaHeight)`.
-`beginAreaDrag` / `updateAreaDrag` / `endAreaDrag` implement the drag
-with the *opposite* corner anchored:
-
-  · SE drag → `areaWidth`/`areaHeight` grow/shrink; viewer pos fixed.
-  · NW drag → area shrinks/grows from top-left; viewer position is
-    shifted in area-pixel space so it stays visually put.
-  · NE drag → width grows right, height shrinks/grows from top;
-    viewer Y is shifted.
-  · SW drag → height grows down, width shrinks/grows from left;
-    viewer X is shifted.
-
-The mouse → area-pixel conversion uses a **frozen `s`** captured at
-drag-start (in `beginAreaDrag`).  Since `s = view.zoom` is not
-window-dependent anymore, this frozen `s` is also just `view.zoom`,
-which doesn't change mid-drag — so the drag is guaranteed stable
-regardless.
+`beginAreaDrag` / `updateAreaDrag` / `endAreaDrag` implement corner
+resize with the *opposite* corner anchored.  Mouse → area-pixel
+conversion uses a frozen `s` captured at drag-start.
 
 STATE SYNC TO SERVER
 ====================
-The viewer rect and area dims are mirrored to the server via
-`/state` (POST `{op: "set", state: {...}}`).  The server's `/params`
-route computes the `OUTPAINT_*_PAD` values from that state, which the
-daemon queries at generation time to feed the corresponding workflow
-parameters.  See `outpaint_server.py`'s PARAM VALUES for the
-connection.
-
 **The server must always see the SOURCE-mode layout, never the
-PREVIEW layout.**  Preview mode (`previewIndex >= 0`) resizes the
-area to the previewed image's exact dims and fills the viewer to
-the whole area.  If that layout reached the server, `handle_params`
-would compute:
+PREVIEW layout.**  Preview mode resizes the area to the previewed
+image's exact dims and fills the viewer; if that reached `/state`,
+`/params` would compute all-zero pads and the next generation would
+outpaint with no padding (returning the input unchanged).
 
-    LEFT   = viewer.pxX           = 0
-    TOP    = viewer.pxY           = 0
-    RIGHT  = area_w - pxX - pxW   = 0
-    BOTTOM = area_h - pxY - pxH   = 0
+`_buildSyncPayload()` reads `previewIndex`/`savedSourceView`: when
+`previewIndex >= 0`, it returns the *snapshot* payload; otherwise
+the live fields.  `makeStateSync`'s dedupe-by-payload then
+correctly skips a no-op POST when the source layout is unchanged
+(which is exactly what happens on every preview enter/exit).
 
-...i.e. all four pads = 0, and the next generation would outpaint
-with zero padding, producing the same image as its input.  That is
-exactly the "generate while previewing → get the input back as the
-output" bug.  The user saw it as "if I forget to click Show source
-before Run, the next generated image is identical to the input".
-
-The fix is in `_doSync()`: when `board.previewIndex >= 0`, the
-posted state is taken from `board.savedSourceView` (the source
-snapshot `previewGenerated()` took on entry) instead of the current
-preview-visible fields.  Preview remains a pure display mode; it
-never touches what the daemon sees.
-
-The payload still includes a `ratio` string, computed from
-`board.sourceImageW/H` (persistent source dims — always current,
-even while previewing) in source mode, and from `viewerAspect()`
-otherwise.  The server stores it but never uses it for pad math
-(pads derive from `viewer.px*` and `area_dims` only), so the field
-is informational.
-
-`scheduleSync()` debounces (250 ms), so dragging the viewer or
-scrubbing area dims produces at most one round-trip per debounce
-window.  `syncNow()` bypasses the debounce and is used at drag-end
-so that the first generation triggered after a drag sees current
-values, not the last debounced snapshot.
-
-`_syncInFlight` prevents overlapping POSTs.  If a sync is in flight
-when a state change fires, the change is dropped — the next change
-(or the next explicit `syncNow`) will pick up the latest state.  A
-brief "server state is one debounce behind the browser" window is
-acceptable; a queue of stacked POSTs racing each other is not.
+`scheduleSync()` debounces (250 ms); `syncNow()` bypasses the
+debounce, called at drag-end so the first Run after a drag sees the
+settled values.
 """
 
 STATE_JS = r"""
 import {
   VIEW_ZOOM_MIN, VIEW_ZOOM_MAX, VIEW_PAN_MARGIN, VIEWER_MIN_SIZE_PX,
+  SYNC_DEBOUNCE_MS,
 } from "./pg_tuning.js";
+import { makeStateSync } from "./pgruntime/js/state_sync.js";
 
 export const canvas = document.getElementById("c");
 export const ctx    = canvas.getContext("2d");
@@ -150,8 +110,6 @@ export function clampPan() {
   if (!board.areaWidth || !board.areaHeight) return;
   const cw = window.innerWidth, ch = window.innerHeight;
   const m  = VIEW_PAN_MARGIN;
-  // No fit-to-window: scale is view.zoom, always.  See module
-  // docstring, RENDER SCALE — NO FIT-TO-WINDOW.
   const s = view.zoom;
   const w = board.areaWidth  * s;
   const h = board.areaHeight * s;
@@ -177,46 +135,22 @@ export const board = {
   areaWidth:  1024,
   areaHeight: 1024,
 
-  // Currently displayed image (either the source or the
-  // currently-previewed generated item).  `areaImageHash` is set
-  // from `sourceImageHash` or the previewed stack entry's `id`.
   areaImageEl:      null,
   areaImageHash:    null,
   areaImageDataUrl: null,
   areaImageW:       0,
   areaImageH:       0,
 
-  // Persistent snapshot of the source (@thecanvas) image.  Always
-  // kept up to date by applyCanvasImage, even while a generated
-  // item is being previewed.  The visible fields above mirror these
-  // only when previewIndex < 0.
   sourceImageEl:      null,
   sourceImageHash:    null,
   sourceImageDataUrl: null,
   sourceImageW:       0,
   sourceImageH:       0,
 
-  // Generated-image stack.  Each entry: {id, hash, b64, dataUrl,
-  // width, height, ts}.  Populated by pg_autosync.js on
-  // outpaint_result events.  Never auto-displayed — the user must
-  // click a thumbnail to preview it.  See module docstring,
-  // SOURCE vs PREVIEW vs GENERATED STACK.
   generatedStack: [],
-  // -1 = showing source; >= 0 = previewing generatedStack[previewIndex].
   previewIndex: -1,
-  // Snapshot of area+viewer taken when entering preview mode.
-  // Restored by previewSource().  Null while not previewing.
-  //
-  // Also read by _doSync(): while previewing, the server is sent
-  // THIS snapshot's state (the source layout) instead of the
-  // preview-visible fields, so /params continues to report the
-  // user's configured pads rather than 0/0/0/0.  See module
-  // docstring, STATE SYNC TO SERVER.
   savedSourceView: null,
 
-  // Viewer: absolute pixel coords in area space.  Aspect follows
-  // `viewerAspect()` (i.e. the fetched image).  NEVER resized by
-  // area-dims changes.
   viewer: {
     pxX: 50, pxY: 50, pxW: 900, pxH: 900,
   },
@@ -227,10 +161,6 @@ export const board = {
   viewerDragStartIx: 0,
   viewerDragStartIy: 0,
 
-  // Area corner drag state.  `areaDragStart` captures { w, h, pxX,
-  // pxY, sx, sy, s } at drag start; `s` is view.zoom at start (it
-  // doesn't change mid-drag, so freezing is defensive rather than
-  // load-bearing).
   areaDragActive: false,
   areaDragHandle: null,
   areaDragStart:  null,
@@ -238,8 +168,6 @@ export const board = {
   mouse: { x: 0, y: 0, inside: false },
 };
 
-/* Aspect ratio of the currently displayed image.  Falls back to 1.0
- * (square) before any image has loaded. */
 export function viewerAspect() {
   const w = board.areaImageW;
   const h = board.areaImageH;
@@ -247,37 +175,22 @@ export function viewerAspect() {
   return 1.0;
 }
 
-/* True iff the buffer is currently showing a generated image (i.e.
- * the user has clicked a stack thumbnail).  Send to Krita requires
- * this — it never sends the source.  See module docstring,
- * SOURCE vs PREVIEW vs GENERATED STACK. */
 export function bufferIsGenerated() {
   return board.previewIndex >= 0
       && board.previewIndex < board.generatedStack.length;
 }
 
-/* Return the currently previewed stack entry, or null if the source
- * is showing. */
 export function getPreviewed() {
   if (!bufferIsGenerated()) return null;
   return board.generatedStack[board.previewIndex];
 }
 
-/* Notify any listener (currently pg_panel.js) that the stack or
- * preview index changed.  Fires synchronously on the caller's
- * thread — pg_panel re-renders the thumbnail strip. */
 function _notifyStackChanged() {
   try {
     window.dispatchEvent(new CustomEvent("pg:stackChanged"));
-  } catch (_) {
-    // CustomEvent not available (very old browsers) — the panel
-    // will still update on the next draw via onDrawComplete.
-  }
+  } catch (_) {}
 }
 
-/* Append one generated entry to the stack.  Does NOT change the
- * current preview selection.  Called by pg_autosync.js when a new
- * outpaint_result arrives from the daemon.  Returns the new index. */
 export function pushGeneratedToStack(entry) {
   const id = entry.id || ("gen_" + (entry.ts || Date.now()));
   board.generatedStack.push({
@@ -293,13 +206,9 @@ export function pushGeneratedToStack(entry) {
   return board.generatedStack.length - 1;
 }
 
-/* Preview stack[idx] at full size: resize the area to the image's
- * exact dimensions and make the viewer fill the whole area.  The
- * source's current area+viewer is saved for restore. */
 export function previewGenerated(idx) {
   if (idx < 0 || idx >= board.generatedStack.length) return;
   if (board.previewIndex < 0) {
-    // Entering preview from source mode: snapshot the source view.
     board.savedSourceView = {
       areaWidth:  board.areaWidth,
       areaHeight: board.areaHeight,
@@ -312,9 +221,6 @@ export function previewGenerated(idx) {
   _notifyStackChanged();
 }
 
-/* Return to showing the source (@thecanvas).  Restores the saved
- * area+viewer if one exists; otherwise falls back to the current
- * source image's natural dims and contain-fit viewer. */
 export function previewSource() {
   if (board.previewIndex < 0) return;
   board.previewIndex = -1;
@@ -325,8 +231,6 @@ export function previewSource() {
     board.viewer = { ...board.savedSourceView.viewer };
     board.savedSourceView = null;
   } else if (board.sourceImageW > 0 && board.sourceImageH > 0) {
-    // Defensive fallback: no saved view but we have a source
-    // image's dims.  Fit it.
     board.areaWidth  = Math.max(VIEWER_MIN_SIZE_PX, board.sourceImageW);
     board.areaHeight = Math.max(VIEWER_MIN_SIZE_PX, board.sourceImageH);
     resetViewerToFit();
@@ -339,8 +243,6 @@ export function previewSource() {
   _notifyStackChanged();
 }
 
-/* Delete stack[idx].  If it was the active preview, fall back to
- * the adjacent item; if the stack becomes empty, return to source. */
 export function deleteFromStack(idx) {
   if (idx < 0 || idx >= board.generatedStack.length) return;
   board.generatedStack.splice(idx, 1);
@@ -348,9 +250,8 @@ export function deleteFromStack(idx) {
   if (board.generatedStack.length === 0) {
     if (board.previewIndex >= 0) {
       previewSource();
-      return;  // previewSource already notified
+      return;
     }
-    // Nothing to preview; notify so the panel removes the strip.
     _notifyStackChanged();
     return;
   }
@@ -366,9 +267,6 @@ export function deleteFromStack(idx) {
   _notifyStackChanged();
 }
 
-/* Internal: set visible image fields from the current
- * generatedStack[previewIndex].  Resizes area to the image and
- * fills the viewer. */
 function _applyPreviewedImage() {
   const entry = board.generatedStack[board.previewIndex];
   if (!entry) return;
@@ -384,7 +282,6 @@ function _applyPreviewedImage() {
     if (!board.areaImageW)  board.areaImageW  = img.naturalWidth;
     if (!board.areaImageH)  board.areaImageH  = img.naturalHeight;
 
-    // Full-size preview: area = image dims, viewer covers area.
     board.areaWidth  = Math.max(VIEWER_MIN_SIZE_PX, board.areaImageW);
     board.areaHeight = Math.max(VIEWER_MIN_SIZE_PX, board.areaImageH);
     board.viewer.pxX = 0;
@@ -400,7 +297,6 @@ function _applyPreviewedImage() {
   _scheduleDraw();
 }
 
-/* Internal: mirror the source snapshot into the visible fields. */
 function _applySourceImage() {
   board.areaImageHash    = board.sourceImageHash;
   board.areaImageDataUrl = board.sourceImageDataUrl;
@@ -409,19 +305,12 @@ function _applySourceImage() {
   board.areaImageEl      = board.sourceImageEl;
 }
 
-/* Clamp viewer position (not size) so it fits inside the area. */
 export function clampViewerPos() {
   const v = board.viewer;
   v.pxX = Math.max(0, Math.min(board.areaWidth  - v.pxW, v.pxX));
   v.pxY = Math.max(0, Math.min(board.areaHeight - v.pxH, v.pxY));
 }
 
-/* Fit the viewer inside the current area at ~90% of the larger
- * fit dimension, aspect-locked to the current image and centred.
- * Called once at boot, and again from applyCanvasImage() when a new
- * image arrives with a different aspect (via refitViewerAspect).
- * NOT called on area resize — that would violate "area resize must
- * not change viewer proportions". */
 export function resetViewerToFit() {
   const v = board.viewer;
   const r = viewerAspect();
@@ -445,10 +334,6 @@ export function resetViewerToFit() {
   scheduleSync();
 }
 
-/* Re-fit viewer width/height to the current image aspect, keeping
- * the current centre and clamping to area.  Called when a new source
- * image arrives with a different aspect ratio (see
- * applyCanvasImage). */
 export function refitViewerAspect() {
   const v = board.viewer;
   const r = viewerAspect();
@@ -477,12 +362,6 @@ export function refitViewerAspect() {
   scheduleSync();
 }
 
-/* Change area dims.  Enforces:
- *   · areaW ≥ viewer.pxW     (constraint 4: area ≥ viewer size)
- *   · areaH ≥ viewer.pxH
- *   · viewer.pxX/Y clamped so viewer is fully inside the new area.
- * Does NOT touch viewer.pxW / viewer.pxH (constraint 3).
- * Returns the actual new dims (may be larger than requested). */
 export function setAreaDims(w, h) {
   const v = board.viewer;
   const nw = Math.max(
@@ -505,45 +384,11 @@ export function setAreaDims(w, h) {
 }
 
 /* ============================================================
-   State sync to server (for playground-owned params)
+   State sync to server — via makeStateSync
    ============================================================
-   Mirrors {area_dims, viewer} to /state so the server can compute
-   the OUTPAINT_*_PAD values that the daemon queries at generation
-   time.  See the module docstring, STATE SYNC TO SERVER. */
+   The payload is mode-dependent (source layout vs source-snapshot
+   during preview).  See the module docstring, STATE SYNC TO SERVER. */
 
-let _syncTimer = null;
-let _syncInFlight = false;
-
-export function scheduleSync() {
-  if (_syncTimer) clearTimeout(_syncTimer);
-  _syncTimer = setTimeout(_doSync, 250);
-}
-
-export function syncNow() {
-  if (_syncTimer) { clearTimeout(_syncTimer); _syncTimer = null; }
-  _doSync();
-}
-
-/* Build the {area_dims, viewer, ratio} payload that goes to the
- * server.  Two modes:
- *
- *   · Source mode (previewIndex < 0): use the live fields —
- *     that's the user's configured outpaint layout.
- *
- *   · Preview mode (previewIndex >= 0): use board.savedSourceView
- *     (the snapshot taken on entering preview) instead of the
- *     current visible fields.  Preview mode resizes the area to
- *     the previewed image's exact dims and fills the viewer to
- *     the whole area, so the live fields would compute all-zero
- *     pads and the next generation would outpaint with no padding
- *     — returning the input unchanged.  See the module docstring,
- *     STATE SYNC TO SERVER.
- *
- * The `ratio` field is informational (the server stores it but
- * never uses it for pad math).  In preview mode it is computed from
- * the persistent source image dims, not `viewerAspect()` — that
- * function returns the *previewed* image's aspect while a preview
- * is active, which is not what we want here. */
 function _buildSyncPayload() {
   if (board.previewIndex >= 0 && board.savedSourceView) {
     const sv = board.savedSourceView;
@@ -573,25 +418,14 @@ function _buildSyncPayload() {
   };
 }
 
-async function _doSync() {
-  _syncTimer = null;
-  if (_syncInFlight) return;
-  _syncInFlight = true;
-  try {
-    await fetch("/state", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        op: "set",
-        state: _buildSyncPayload(),
-      }),
-    });
-  } catch (_) {
-    // Network errors are transient; next change retries.
-  } finally {
-    _syncInFlight = false;
-  }
-}
+const _stateSync = makeStateSync({
+  buildPayload: _buildSyncPayload,
+  url:          "/state",
+  debounceMs:   SYNC_DEBOUNCE_MS,
+});
+
+export function scheduleSync() { _stateSync.schedule(); }
+export function syncNow()      { _stateSync.now(); }
 
 /* ============================================================
    Area corner drag
@@ -608,7 +442,7 @@ export function beginAreaDrag(handle, sx, sy) {
     pxX: board.viewer.pxX,
     pxY: board.viewer.pxY,
     sx, sy,
-    s:   r.s,   // view.zoom at drag start
+    s:   r.s,
   };
   return true;
 }
@@ -618,7 +452,6 @@ export function updateAreaDrag(sx, sy) {
   const st = board.areaDragStart;
   if (!st || !st.s) return;
 
-  // Convert screen delta to area-pixel delta using the frozen scale.
   const dax = (sx - st.sx) / st.s;
   const day = (sy - st.sy) / st.s;
 
@@ -652,12 +485,9 @@ export function updateAreaDrag(sx, sy) {
     return;
   }
 
-  // Area must always be at least MIN and at least the viewer size —
-  // this is what enforces "area fully contains viewer" during drag.
   newW = Math.max(MIN, pxW, newW);
   newH = Math.max(MIN, pxH, newH);
 
-  // Viewer must stay inside the area.
   newPxX = Math.max(0, Math.min(newW - pxW, newPxX));
   newPxY = Math.max(0, Math.min(newH - pxH, newPxY));
 
@@ -677,15 +507,6 @@ export function endAreaDrag() {
   scheduleSync();
 }
 
-/* Apply the fetched source image (autosync path).  The source
- * snapshot is always updated; the visible fields are only updated
- * when the source is currently being shown (previewIndex < 0).  A
- * same-aspect refresh leaves the user's viewer placement alone; a
- * genuinely different aspect re-fits via refitViewerAspect
- * (centre-preserving).  While previewing a generated item, the
- * source update is silent — when the user clicks "Show source", the
- * latest source is what appears.  See module docstring,
- * SOURCE vs PREVIEW vs GENERATED STACK. */
 export function applyCanvasImage(hash, dataUrl, width, height) {
   const prevSourceW = board.sourceImageW;
   const prevSourceH = board.sourceImageH;
@@ -713,10 +534,8 @@ export function applyCanvasImage(hash, dataUrl, width, height) {
     if (!board.sourceImageW) board.sourceImageW = img.naturalWidth;
     if (!board.sourceImageH) board.sourceImageH = img.naturalHeight;
 
-    // While previewing, do NOT touch the visible fields.
     if (board.previewIndex >= 0) return;
 
-    // Mirror source → visible.
     _applySourceImage();
 
     const newAspect = (board.sourceImageW > 0 && board.sourceImageH > 0)
@@ -749,8 +568,6 @@ export function clearAreaImage() {
   _scheduleDraw();
 }
 
-/* Viewer-normalised → area-pixel.  Kept for compatibility with code
- * that still asks for viewer-normalised coordinates. */
 export function canvasPxToViewerNorm(cx, cy) {
   const v = board.viewer;
   if (!v.pxW || !v.pxH) return [0, 0];
@@ -774,8 +591,6 @@ export function fittedImageRect() {
             + view.panX + "," + view.panY;
   if (key === _firKey) return _firVal;
 
-  // No fit-to-window: scale is view.zoom, always.  See module
-  // docstring, RENDER SCALE — NO FIT-TO-WINDOW.
   const s = view.zoom;
   const w = board.areaWidth  * s;
   const h = board.areaHeight * s;

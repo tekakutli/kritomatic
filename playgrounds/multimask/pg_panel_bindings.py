@@ -1,64 +1,20 @@
 """Panel button handlers, pgkit registrations, state sync.
 
-The state-sync path: any change to areas or globals calls
-`_scheduleStateSync()`, which debounces and POSTs the full state +
-mask b64s to `/state`.  The node fetches `/state` on every execute;
-`/version` is cheap for IS_CHANGED.
+State sync goes through `makeStateSync` from pgruntime.  The key
+covers globals + every area field + each mask's content hash, so
+unchanged states skip the POST entirely — same wire behaviour as the
+pre-port version (which never deduped client-side but relied on the
+server's `_compute_version`), with one fewer round-trip per unchanged
+mutation.
 
-`Export graph JSON` downloads the API-format graph the node would
-build from the current state (works with ComfyUI closed).
+The `_kritaStatusAction` is provided by `installKritaStatusCheck`.
+The button listener is installed by the factory; `installPanelBindings`
+does not add it.
 
-`Fetch last run` asks the server to GET ComfyUI's native `/history`
-for the most recent run.  The returned JSON is the *submitted*
-graph, not the expanded one; the diagnostic summary explains this.
-
-The displayed image is the current `@thecanvas` (pulled by
-`pg_autosync.js` from inpaint's daemon registry).  `Refresh
-@thecanvas` bypasses the autosync spec-change gate to force a
-re-read when the pixels behind a constant spec changed.
-
-`Clear all areas` empties the area list (masks + prompts) without
-touching the loaded image.  The action flows through the same
-debounced state sync as every other area mutation, so the daemon's
-saved `/state` becomes empty and the `MultiAreaConditioning` node
-passes `base_positive` through unchanged on the next execute.
-
-PUSH-CHANNEL FIELD REGISTRATION
-===============================
-`installPanelBindings()` registers two hidden fields for the
-canvas-push channels:
-
-  · `canvas.pushed` — routed to `applyPushedCanvas` in
-    `pg_autosync.js`.  Batch-end authoritative push.
-
-  · `paste.applied` — routed to `applyPastedCanvas` in
-    `pg_autosync.js`.  Per-paste incremental optimistic display.
-
-Both fields' `get()` returns a tiny hash (or null) so state-echo
-patches stay small.  `applyPushedCanvas` and `applyPastedCanvas`
-ignore echoes — see their respective docstrings in
-`pg_autosync.js`.  `meta: { kind: "object", visible: false }`
-keeps both fields out of any UI that renders the field list.  No
-UI surfaces either; they are pure push channels.
-
-MANUAL @thecanvas REFRESH
-=========================
-`_refreshCanvasAction` uses `resolveCanvasSpec` +
-`fetchAndSetCanvas` from `pg_autosync.js` so it goes through the
-same registry-first spec resolution as the poller.  Before this
-change, the manual refresh read `state.data.config.resources[
-"@thecanvas"]` only — which is the pre-registration path — and
-warned "@thecanvas not set in daemon config" whenever the workflow
-relied on inpaint's registry slot.  Both bugs are gone; the button
-now behaves identically to an autosync spec-change trigger.
-
-KRITA STATUS MIRRORING
-======================
-`#kritaStatus` is a persistent panel element: "✓ reachable" /
-"✗ not reachable".  The ✗ branch mirrors its reason to
-`console.error`, which pgkit/panel_core.js routes to POST
-./__log.  The persistent DOM write stays visible on the panel; the
-terminal write is the durable record."""
+`_registerCanvasPushedFields` still registers the two push channels —
+those are local to multimask (the handlers live in `pg_autosync.js`,
+which stays local because it owns `_lastPushAt` coordination).
+"""
 
 PANEL_BINDINGS_JS = r"""
 import {
@@ -70,23 +26,48 @@ import {
 import { syncAreaList, setStateChangeHook } from "./pg_panel_lists.js";
 import { syncPanelFields } from "./pg_panel_fields.js";
 import {
-  importKritaMasks, checkKritaStatus, fetchActiveState,
-  fetchResourceImage,
+  makeKritaClient, installKritaStatusCheck,
+} from "./pgruntime/js/daemon_client.js";
+import {
+  importKritaMasks, fetchActiveState,
 } from "./pg_client.js";
 import {
   resolveCanvasSpec, fetchAndSetCanvas,
   applyPushedCanvas, applyPastedCanvas,
 } from "./pg_autosync.js";
+import { makeStateSync } from "./pgruntime/js/state_sync.js";
 import {
   pgkitRegisterAction, pgkitRegisterLevel, pgkitRegisterField,
 } from "./pgkit/remote_client.js";
 import { flashStatus } from "./pgkit/panel_core.js";
+import { SYNC_DEBOUNCE_MS } from "./pg_tuning.js";
 
 /* ============================================================
-   State sync (debounced POST to /state)
+   Krita status check
    ============================================================ */
 
-let _syncTimer = null;
+const _kritaStatusClient = makeKritaClient();
+const _kritaCheck = installKritaStatusCheck({
+  client:   _kritaStatusClient,
+  buttonId: "kritaCheckBtn",
+  statusId: "kritaStatus",
+  labelOk:  "\u2713 reachable",
+  labelBad: "\u2717 not reachable",
+  titleOk:  "Kritomatic daemon at localhost:12346",
+  titleBad: "Start Krita with the Kritomatic Daemon plugin enabled",
+  onStatus: (ok, res) => {
+    if (!ok) {
+      try {
+        console.error("[multimask] krita:",
+                      res.message || "not reachable");
+      } catch (_) {}
+    }
+  },
+});
+
+/* ============================================================
+   State sync — via the factory
+   ============================================================ */
 
 function _maskHash(mask) {
   if (mask._hash) return mask._hash;
@@ -130,59 +111,55 @@ function _buildStatePayload() {
   };
 }
 
-export function _scheduleStateSync() {
-  if (_syncTimer) clearTimeout(_syncTimer);
-  _syncTimer = setTimeout(_doStateSync, 250);
+function _stateKey() {
+  const parts = [JSON.stringify(board.globals)];
+  for (const a of board.areas) {
+    parts.push(
+      a.id, a.name, a.prompt, a.useTagger ? "1" : "0",
+      a.strength ?? "", a.set_cond_area ?? "",
+      a.mask_channel ?? "", a.bbox ?? "", a.resize ?? "",
+      a.tagger_mode ?? "", a.tagger_model ?? "",
+      a.tagger_threshold ?? "", a.tagger_char_threshold ?? "",
+      _maskHash(a.mask),
+    );
+  }
+  return parts.join("|");
 }
 
-async function _doStateSync() {
-  _syncTimer = null;
-  try {
-    const res = await fetch("/state", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(_buildStatePayload()),
-    });
-    const payload = await res.json();
-    if (payload.success) {
-      const v = (payload.version || "").slice(0, 8);
-      const el = document.getElementById("stateVersion");
-      if (el) el.textContent = v || "—";
-      const st = document.getElementById("statusLine");
-      if (st) {
-        st.textContent = "synced \u00b7 v" + v;
-        st.className = "ok";
-      }
-    }
-  } catch (e) {
+const _stateSync = makeStateSync({
+  buildPayload: _buildStatePayload,
+  keyFn:        _stateKey,
+  url:          "/state",
+  debounceMs:   SYNC_DEBOUNCE_MS,
+  onSuccess: (data) => {
+    const v = (data.version || "").slice(0, 8);
+    const el = document.getElementById("stateVersion");
+    if (el) el.textContent = v || "\u2014";
     const st = document.getElementById("statusLine");
     if (st) {
-      st.textContent = "sync failed: " + e.message;
+      st.textContent = "synced \u00b7 v" + v;
+      st.className = "ok";
+    }
+  },
+  onError: (msg) => {
+    const st = document.getElementById("statusLine");
+    if (st) {
+      st.textContent = "sync failed: " + msg;
       st.className = "bad";
     }
-    // Mirror the failure to the terminal — the persistent
-    // #statusLine write above shows it in the panel; console.error
-    // routes it through pgkit/panel_core.js's mirror.
-    try { console.error("[multimask] state sync:", e.message); } catch (_) {}
-  }
+    try { console.error("[multimask] state sync:", msg); } catch (_) {}
+  },
+});
+
+export function _scheduleStateSync() {
+  _stateSync.schedule();
 }
 
 setStateChangeHook(_scheduleStateSync);
 
 /* ============================================================
-   Image refresh (manual — autosync path covers spec changes)
-   ============================================================
-   The autosync poller reacts only to changes in the @thecanvas
-   *spec* — `active` → `layer X`, `layer X` → `layer Y`.  A paint
-   layer whose content was edited in Krita keeps the same spec, so
-   the poller does not fire and the playground keeps showing the
-   old pixels.  This button bypasses the spec-change gate: read the
-   current spec, resolve it to pixels, applyCanvasImage.
-
-   `applyCanvasImage` preserves the area list.  If the new image's
-   dimensions differ from the old, a console warning is emitted
-   because the area masks are unlikely to line up — the user can
-   re-import them if needed. */
+   Manual image refresh
+   ============================================================ */
 
 async function _refreshCanvasAction() {
   flashStatus("refreshing @thecanvas\u2026", "");
@@ -202,11 +179,6 @@ async function _refreshCanvasAction() {
     return;
   }
 
-  // Use the SAME spec resolution the poller uses (registry first,
-  // config fallback).  The previous version read config.resources
-  // only and warned "@thecanvas not set in daemon config"
-  // whenever inpaint was registered and the panel was filtering
-  // @thecanvas out of the Resources section.
   const spec = resolveCanvasSpec(state.data || null);
   if (!spec) {
     flashStatus(
@@ -216,10 +188,6 @@ async function _refreshCanvasAction() {
     return;
   }
 
-  // `fetchAndSetCanvas` handles the fetch, apply, panel refresh,
-  // and flash.  Same code path the poller runs on spec-change and
-  // batch-end triggers, so the manual button and the automatic
-  // path can never diverge.
   await fetchAndSetCanvas(spec);
 
   syncPanelFields();
@@ -294,18 +262,6 @@ function _addBlankAreaAction() {
   import("./pg_dispatch.js").then(m => m.draw()).catch(() => {});
 }
 
-/* Empty the area list (masks + prompts) without touching the image.
- * Counterpart to `Clear image`, which is now handled by autosync
- * (a hash change from `applyCanvasImage` clears the areas as a side
- * effect).  Kept as its own action so a user who only wants to
- * start over on masks can keep the imported composite in place and
- * re-import masks against it.
- *
- * Every mutation goes through the same debounced state sync the
- * other area operations use, so the daemon's saved state becomes
- * empty and the next `MultiAreaConditioning` execute passes
- * `base_positive` through — matching a running playground with zero
- * areas. */
 function _clearAreasAction() {
   const n = board.areas.length;
   if (n === 0) {
@@ -332,31 +288,6 @@ function _deleteAreaAction(payload) {
   syncAreaList();
   _scheduleStateSync();
   import("./pg_dispatch.js").then(m => m.draw()).catch(() => {});
-}
-
-/* ============================================================
-   Krita status
-   ============================================================ */
-
-async function _kritaStatusAction() {
-  const res = await checkKritaStatus();
-  const el = document.getElementById("kritaStatus");
-  if (!el) return;
-  if (res.reachable) {
-    el.textContent = "\u2713 reachable";
-    el.className = "ok";
-    el.title = "Kritomatic daemon at localhost:12346";
-  } else {
-    el.textContent = "\u2717 not reachable";
-    el.className = "bad";
-    el.title = "Start Krita with the Kritomatic Daemon plugin enabled";
-    // Mirror the reason to the terminal.  #kritaStatus is the
-    // panel's persistent indicator; console.error routes through
-    // pgkit/panel_core.js's mirror to the terminal.
-    try {
-      console.error("[multimask] krita:", res.message || "not reachable");
-    } catch (_) {}
-  }
 }
 
 /* ============================================================
@@ -574,10 +505,7 @@ async function _fetchHistoryAction() {
 
 /* ============================================================
    Push-channel field registration
-   ============================================================
-   Two hidden fields, both routed to handlers in pg_autosync.js.
-   See the module docstring, PUSH-CHANNEL FIELD REGISTRATION, and
-   pg_autosync.js's handler docstrings for the dedup rules. */
+   ============================================================ */
 
 function _registerCanvasPushedFields() {
   pgkitRegisterField("canvas.pushed", {
@@ -601,24 +529,23 @@ export function installPanelBindings() {
 
   const el = {};
   for (const id of [
-    "importMasksBtn", "blankAreaBtn", "clearAreasBtn", "kritaCheckBtn",
+    "importMasksBtn", "blankAreaBtn", "clearAreasBtn",
     "saveStateBtn", "loadStateBtn", "exportGraphBtn",
-    "fetchHistoryBtn",
-    "refreshCanvasBtn",
+    "fetchHistoryBtn", "refreshCanvasBtn",
   ]) {
     el[id] = document.getElementById(id);
   }
-  if (el.importMasksBtn)  el.importMasksBtn.addEventListener("click", _importMasksFromKritaAction);
-  if (el.blankAreaBtn)    el.blankAreaBtn.addEventListener("click", _addBlankAreaAction);
-  if (el.clearAreasBtn)   el.clearAreasBtn.addEventListener("click", _clearAreasAction);
-  if (el.kritaCheckBtn)   el.kritaCheckBtn.addEventListener("click", _kritaStatusAction);
-  if (el.saveStateBtn)    el.saveStateBtn.addEventListener("click", _saveStateAction);
-  if (el.loadStateBtn)    el.loadStateBtn.addEventListener("click", _loadStateAction);
-  if (el.exportGraphBtn)  el.exportGraphBtn.addEventListener("click", _exportGraphAction);
-  if (el.fetchHistoryBtn) el.fetchHistoryBtn.addEventListener("click", _fetchHistoryAction);
+  if (el.importMasksBtn)   el.importMasksBtn.addEventListener("click", _importMasksFromKritaAction);
+  if (el.blankAreaBtn)     el.blankAreaBtn.addEventListener("click", _addBlankAreaAction);
+  if (el.clearAreasBtn)    el.clearAreasBtn.addEventListener("click", _clearAreasAction);
+  if (el.saveStateBtn)     el.saveStateBtn.addEventListener("click", _saveStateAction);
+  if (el.loadStateBtn)     el.loadStateBtn.addEventListener("click", _loadStateAction);
+  if (el.exportGraphBtn)   el.exportGraphBtn.addEventListener("click", _exportGraphAction);
+  if (el.fetchHistoryBtn)  el.fetchHistoryBtn.addEventListener("click", _fetchHistoryAction);
   if (el.refreshCanvasBtn) el.refreshCanvasBtn.addEventListener("click", _refreshCanvasAction);
 
-  // Combine-mode select
+  // Krita status button wired by installKritaStatusCheck().
+
   const cms = document.getElementById("combineModeSelect");
   if (cms) {
     cms.value = board.globals.combine_mode;
@@ -628,7 +555,6 @@ export function installPanelBindings() {
     });
   }
 
-  // Default strength input
   const dsi = document.getElementById("defaultStrengthInput");
   if (dsi) {
     dsi.value = board.globals.default_strength;
@@ -642,7 +568,6 @@ export function installPanelBindings() {
     });
   }
 
-  // Bbox crop checkbox
   const bboxCb = document.getElementById("bboxCheckbox");
   if (bboxCb) {
     bboxCb.checked = !!board.globals.bbox;
@@ -707,7 +632,7 @@ pgkitRegisterAction("action.refreshCanvas", {
 });
 pgkitRegisterAction("action.kritaStatus", {
   label: "Check Krita", scope: "global",
-  run: _kritaStatusAction, meta: { variant: "plain" },
+  run: _kritaCheck, meta: { variant: "plain" },
 });
 pgkitRegisterAction("action.saveState", {
   label: "Save state", scope: "global",
@@ -746,12 +671,7 @@ export function pgkitHandleSelect(level, name) {
 
 /* ============================================================
    Boot-time state restore
-   ============================================================
-   `multimaskBootSync` pulls the server's saved state on page load
-   and rehydrates the area list.  The image is NOT auto-fetched from
-   Krita — the autosync poller (`pg_autosync.js`) does that on the
-   first tick if `@thecanvas` is set.  There is no image poller
-   here. */
+   ============================================================ */
 
 async function _applyServerState(payload) {
   if (payload.globals && typeof payload.globals === "object") {
@@ -798,8 +718,6 @@ export async function multimaskBootSync() {
   syncPanelFields();
   syncAreaList();
 
-  // Pull server state first.  Only push if empty — the previous
-  // session's areas should survive a page reload.
   let pulled = null;
   try {
     const res = await fetch("/state", {
@@ -819,6 +737,6 @@ export async function multimaskBootSync() {
     _scheduleStateSync();
   }
 
-  _kritaStatusAction();
+  _kritaCheck();
 }
 """

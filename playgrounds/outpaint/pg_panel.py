@@ -1,88 +1,24 @@
 """Panel: area size scrub inputs, generated stack, send-to-krita,
 refresh, krita check.
 
-AREA DIM SCRUB INPUTS
-=====================
-`#areaW` and `#areaH` are scrub widgets driven by `_installScrubInput`
-from `pgkit/panel_core.js` — the same primitive the inpaint
-playground uses for view rotation.  Behaviour:
-  · Click to focus and type an exact value (integer pixels).
-  · Drag sideways to scrub.  `rate: 1` means 1 pixel of horizontal
-    drag = 1 pixel of area dimension.
-  · Shift-drag snaps to multiples of 8 (matching the `snapStep: 8`
-    option), which helps land on common power-of-two-ish resolutions
-    without typing.
-  · The `write` callback clamps the requested value to
-    `[8, 16384]`, then hands it to `setAreaDims()`.  `setAreaDims`
-    additionally enforces `area ≥ viewer.px*` and
-    `area ≥ VIEWER_MIN_SIZE_PX`, so the viewer is always fully
-    contained inside the area.  Whatever the clamp chain produces is
-    written back into the other input (only if that input is not
-    focused), so the two widgets stay in sync when `setAreaDims`
-    bumps one dimension to accommodate the viewer's other constraint.
+The Krita status check button is wired by `installKritaStatusCheck`
+from pgruntime; this file no longer installs a local
+`_kritaStatusAction`.
 
-VIEWER ASPECT
-=============
-There is no aspect-ratio dropdown.  The viewer *is* the currently
-displayed image: its aspect is derived from
-`board.areaImageW / board.areaImageH` inside `viewerAspect()`
-(see `pg_state.js`), and `applyCanvasImage()` re-fits the viewer
-whenever a new source image arrives with a different aspect.  The
-contain-fit inside the viewer therefore degenerates to a full fill,
-with no letterboxing.
+Everything else is outpaint-specific and stays local:
 
-GENERATED STACK
-===============
-Thumbnails in the panel's "Generated" section are driven by
-`board.generatedStack`.  The panel rebuilds the strip whenever
-`window` dispatches `pg:stackChanged` (which `pg_state.js` fires
-on push / preview / delete / preview-source).  A `_lastStackKey`
-deduplicates renders so a spurious event from a source refresh does
-not rebuild the DOM.
+  · `_installAreaInputs` — area-dims scrub inputs wired to
+    `setAreaDims` (drag-to-scrub, shift-snap to 8 px)
 
-The strip is a CSS grid (`auto-fill` columns, `max-height` +
-`overflow-y: auto`), so new entries wrap to new rows and overflow
-scrolls vertically instead of running off the right edge of the
-panel.  See `pg_base.py`'s GENERATED SECTION.
+  · `_renderGeneratedStack` — thumbnail grid driven by
+    `board.generatedStack` (wrapping grid with `overflow-y: auto`)
 
-Clicking a thumbnail → `previewGenerated(idx)` in `pg_state.js`,
-which saves the source view and shows the generated item at full
-size.  The active thumbnail gets the `.active` class.
+  · `_sendToKritaAction` — creates a new Krita document from the
+    currently-previewed stack entry
 
-The delete (×) button on each thumbnail → `deleteFromStack(idx)`.
-If the deleted item was the active preview, the panel advances to
-the adjacent item (or back to source if the stack becomes empty).
+  · `_fitAreaIfOverflow` — one-shot boot auto-fit
 
-`Show source` button → `previewSource()`, restoring the saved
-source view.
-
-SEND TO KRITA
-=============
-One button, `_sendToKritaAction`.  Requires
-`getPreviewed() != null` — refuses to run when the source is
-showing.  Reads `entry.b64 / entry.width / entry.height` from the
-currently-previewed stack entry (NOT from `board.areaImageDataUrl`,
-which may not match if the user changed preview between render and
-click).  The server-side flow is unchanged: create a new document
-at the image dims, then paste into it.
-
-The button's `disabled` state and text label are kept in sync by
-`_updateSendBtn`, called after every stack change.
-
-BOOT AUTO-FIT
-=============
-`_fitAreaIfOverflow()` runs once at boot.  If the initial area is
-larger than the window, it sets `view.zoom` so the whole area fits —
-this is the one place where the scale is derived from window size,
-so the boundary that previously re-appeared on every drag is now
-strictly boot-only.  Growth during drag does not re-trigger it; the
-user's wheel zoom owns the scale for the rest of the session.  See
-`pg_state.py`'s module docstring, RENDER SCALE — NO FIT-TO-WINDOW.
-
-Boot → `resetViewerToFit()` once.  When the first source image
-arrives, `applyCanvasImage()` may call `refitViewerAspect()` if the
-initial placeholder aspect differs from the image's, keeping the
-centre.
+None of these generalize across playgrounds.
 """
 
 PANEL_JS = r"""
@@ -95,14 +31,30 @@ PANEL_JS = r"""
  } from "./pg_state.js";
  import { VIEW_ZOOM_MIN } from "./pg_tuning.js";
  import {
-   checkKritaStatus, fetchActiveState, sendToKrita,
+   fetchActiveState, sendToKrita,
  } from "./pg_client.js";
  import { fetchSelectedLayer } from "./pg_autosync.js";
+ import {
+   makeKritaClient, installKritaStatusCheck,
+ } from "./pgruntime/js/daemon_client.js";
  import { flashStatus } from "./pgkit/panel_core.js";
  import { _installScrubInput } from "./pgkit/panel_core.js";
 
  const PLAYGROUND_ID = "outpaint";
  const SLOT_ID       = "@thecanvas";
+
+ /* ============================================================
+    Krita status check
+    ============================================================ */
+
+ const _kritaStatusClient = makeKritaClient();
+ const _kritaCheck = installKritaStatusCheck({
+   client:   _kritaStatusClient,
+   buttonId: "kritaCheckBtn",
+   statusId: "kritaStatus",
+   labelOk:  "\u2713 reachable",
+   labelBad: "\u2717 not reachable",
+ });
 
  let _lastStackKey = "";
 
@@ -151,7 +103,7 @@ PANEL_JS = r"""
    const sx = (cw - 2 * pad) / board.areaWidth;
    const sy = (ch - 2 * pad) / board.areaHeight;
    const fit = Math.min(sx, sy);
-   if (fit >= 1) return;   // area already fits at 1:1 — leave zoom alone
+   if (fit >= 1) return;
    view.zoom = Math.max(VIEW_ZOOM_MIN, fit);
    view.panX = 0;
    view.panY = 0;
@@ -230,13 +182,8 @@ PANEL_JS = r"""
      return;
    }
    empty.style.display = "none";
-   // display: grid — the strip is a wrapping auto-fill grid; new
-   // entries spill into additional rows and overflow scrolls
-   // vertically.  See pg_base.py, #genStrip.
    strip.style.display = "grid";
 
-   // Rebuild strip.  The previous children are discarded; thumbnails
-   // are tiny so this is cheap even for a couple dozen entries.
    strip.innerHTML = "";
    for (let i = 0; i < stack.length; i++) {
      const entry = stack[i];
@@ -305,19 +252,9 @@ PANEL_JS = r"""
     Stack actions
     ============================================================ */
 
- function _previewAction(idx) {
-   previewGenerated(idx);
-   // previewGenerated fires pg:stackChanged, which re-renders the
-   // strip; no explicit call needed here.
- }
-
- function _deleteAction(idx) {
-   deleteFromStack(idx);
- }
-
- function _showSourceAction() {
-   previewSource();
- }
+ function _previewAction(idx) { previewGenerated(idx); }
+ function _deleteAction(idx)  { deleteFromStack(idx); }
+ function _showSourceAction() { previewSource(); }
 
  /* ============================================================
     Buttons
@@ -341,19 +278,6 @@ PANEL_JS = r"""
    const selector = slot.selector
      || { source: "active", layer_name: null };
    await fetchSelectedLayer(selector);
- }
-
- async function _kritaStatusAction() {
-   const res = await checkKritaStatus();
-   const el = document.getElementById("kritaStatus");
-   if (!el) return;
-   if (res.reachable) {
-     el.textContent = "\u2713 reachable";
-     el.className = "ok";
-   } else {
-     el.textContent = "\u2717 not reachable";
-     el.className = "bad";
-   }
  }
 
  async function _sendToKritaAction() {
@@ -405,7 +329,6 @@ PANEL_JS = r"""
  export function installPanelBindings() {
    const ids = {
      refresh:    "refreshCanvasBtn",
-     kritaCheck: "kritaCheckBtn",
      send:       "sendToKritaBtn",
      showSource: "showSourceBtn",
    };
@@ -413,11 +336,11 @@ PANEL_JS = r"""
    for (const k in ids) el[k] = document.getElementById(ids[k]);
 
    if (el.refresh)    el.refresh.addEventListener("click", _refreshCanvasAction);
-   if (el.kritaCheck) el.kritaCheck.addEventListener("click", _kritaStatusAction);
    if (el.send)       el.send.addEventListener("click", _sendToKritaAction);
    if (el.showSource) el.showSource.addEventListener("click", _showSourceAction);
 
-   // Stack re-render on any state change (push / preview / delete).
+   // Krita status check button is wired by installKritaStatusCheck().
+
    window.addEventListener("pg:stackChanged", () => {
      _renderGeneratedStack();
    });
@@ -426,20 +349,13 @@ PANEL_JS = r"""
    _renderGeneratedStack();
    _updateSendBtn();
 
-   // One-time fit: establish sensible viewer bounds for the initial
-   // area.  Never called again on area resize.
    resetViewerToFit();
-
-   // One-shot boot fit for the *area* itself, only if it overflows
-   // the window at 1:1.  Never re-runs, so dragging area corners
-   // past window size can never trigger the "shrink the whole
-   // canvas" boundary.  See module docstring, BOOT AUTO-FIT.
    _fitAreaIfOverflow();
  }
 
  export function layoutBootSync() {
    syncPanelFields();
-   _kritaStatusAction();
+   _kritaCheck();
  }
 
  export function onDrawComplete() {

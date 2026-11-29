@@ -1,7 +1,5 @@
 """Outpaint HTML assembly and module manifest."""
 
-import sys
-
 from .pg_base        import PG_CSS, PG_PANEL_BODY
 from .pg_tuning      import TUNING_JS
 from .pg_state       import STATE_JS
@@ -13,10 +11,10 @@ from .pg_dispatch    import DISPATCH_JS
 from .pg_panel       import PANEL_JS
 from .pg_autosync    import AUTOSYNC_JS
 
-from pgkit.html_shell import page
-from pgkit.js_check   import JsSyntaxError
+from pgkit.html_shell  import page
 from pgkit.modules     import pgkit_modules
 from pgruntime.modules import pgruntime_modules
+from pgruntime.html    import render_or_exit
 
 
 _BOOT_JS = r"""
@@ -30,11 +28,8 @@ import {
   installPanelBindings, layoutBootSync, onDrawComplete,
 } from "./pg_panel.js";
 import { startAutosync } from "./pg_autosync.js";
-// Side-effect import: registers pan / zoom / viewer-drag /
-// viewer-resize listeners on the canvas and window.  Layout pulls
-// this in transitively via pg_view_image.js (it imports the bbox
-// drawing helpers); outpaint has no bbox layer, so we import it
-// explicitly or the listeners never fire.
+// Side-effect import: registers pan / zoom / viewer-drag / area-drag
+// listeners on the canvas and window.
 import "./pg_dispatch.js";
 
 console.log("[outpaint boot] modules loaded");
@@ -88,20 +83,11 @@ def module_sources():
 
 # Single-shot render memo.  `render()` is called twice per spawn —
 # once from outpaint_playground.main() (to write the initial file)
-# and once inside pgkit.server.serve_nonblocking (via the
-# `html_render` callback it was handed).  Both calls have identical
-# inputs (module-level _MODULE_SOURCES, static PG_PANEL_BODY /
-# PG_CSS, constant status_text), so the output is deterministic and
-# the second call is pure waste.  js_check is parallelised now, so
-# the absolute cost per call is small, but it's still ~20-50 ms of
-# browser-idle time saved per spawn — and it removes a cold-cache
-# 2-4 s spike on the very first run of a fresh checkout.
-#
-# _MODULE_SOURCES is never mutated after module load; the page()
-# inputs are all constants.  Safe to memoise for the process
-# lifetime.  If a future change ever makes any input dynamic
-# (per-request status_text, hot-reload, etc.), clear _render_cache
-# in the mutator, or drop the cache entirely.
+# and once inside pgkit.server.serve_nonblocking.  Both calls have
+# identical inputs, so the output is deterministic and the second
+# call is pure waste.  `_MODULE_SOURCES` is never mutated after
+# module load; the page() inputs are all constants.  Safe to
+# memoise for the process lifetime.
 _render_cache = None
 
 
@@ -109,8 +95,8 @@ def render():
     global _render_cache
     if _render_cache is not None:
         return _render_cache
-    try:
-        _render_cache = page(
+    _render_cache = render_or_exit(
+        lambda: page(
             title          = "Outpaint",
             panel_title    = "Outpaint",
             panel_body     = PG_PANEL_BODY,
@@ -118,12 +104,7 @@ def render():
             boot_module    = BOOT_MODULE,
             extra_css      = PG_CSS,
             status_text    = "idle",
-        )
-        return _render_cache
-    except JsSyntaxError as err:
-        print(file=sys.stderr)
-        print("=" * 60, file=sys.stderr)
-        print(f"JS syntax error in {err.label}", file=sys.stderr)
-        print(f"  {err.message}", file=sys.stderr)
-        print("=" * 60, file=sys.stderr)
-        sys.exit(1)
+        ),
+        label = "outpaint_html.py",
+    )
+    return _render_cache

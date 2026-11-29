@@ -2,38 +2,39 @@
 
     python multimask_playground.py
 
-Writes multimask.html
-The playground's state is served at /state for the
-`MultiAreaConditioning` ComfyUI node.
+Writes multimask.html, serves it at http://127.0.0.1:<port>/.  Boot,
+hub wiring, atexit, signals, and the pgkit serve loop are all handled
+by `pgruntime.bootstrap.serve_playground`.
+
+PORT RESOLUTION
+===============
+`PORT` is not hardcoded here.  The whole playground reads its port
+from `pgruntime.ports.port_for("multimask")`, wired through
+`multimask_server.PLAYGROUND_PORT`.
 
 CANVAS-PUSH WIRING
 ==================
-`main()` creates a `pgkit.remote_hub.Hub` instance and passes it to
-both:
+The `pgkit.remote_hub.Hub` and the canvas-push subscriber are wired
+here, before `serve_playground` runs:
 
-  · `kit_serve(hub=_shared_hub)` — so the `/remote` WebSocket
-    endpoint uses this hub instead of creating its own.
+    shared_hub = Hub()
+    multimask_server.set_browser_hub(shared_hub)
+    multimask_server.start_canvas_subscriber()
 
-  · `multimask_server.set_browser_hub(_shared_hub)` — so the canvas
-    subscriber thread (spawned by `start_canvas_subscriber()`) has
-    something to broadcast through.
+Then `serve_playground(hub=shared_hub, ...)` passes the same hub to
+`serve(...)`, so the `/remote` WebSocket endpoint uses it.  After
+inpaint pastes into Krita, multimask's canvas updates within
+~20-90 ms (via `paste.applied` composite) and then swaps to the
+authoritative `canvas.pushed` composite ~200 ms later, without
+polling.
 
-Then `multimask_server.start_canvas_subscriber()` spawns the thread
-that connects to the daemon's event stream (port 12347) and forwards
-`canvas_update` and `paste_applied` events to every connected
-browser over their `/remote` WebSocket.
-
-The net effect: after inpaint pastes into Krita, multimask's canvas
-updates within ~20-90 ms (via `paste.applied` composite) and then
-swaps to the authoritative `canvas.pushed` composite ~200 ms later,
-without the browser polling for either.  See
-`multimask_server.py`'s module docstring, PUSH CHANNELS.
-
-Multimask does NOT register itself with the daemon's playground
+Multimask does not register itself with the daemon's playground
 registry — inpaint is the sole owner of `@thecanvas` and multimask
-is a read-only consumer of inpaint's selector.  Consequently the
-daemon's registry sweep never touches multimask, and multimask does
-not need a `/playground_reregister` route."""
+is a read-only consumer of inpaint's selector.  Consequently no
+`layer_slots` / `param_slots` / `control_params` are passed to
+`serve_playground`, and the daemon's registry sweep never touches
+multimask.
+"""
 
 import os
 import sys
@@ -51,7 +52,7 @@ if _PLAYGROUNDS not in sys.path:
 from multimask import multimask_html, multimask_server
 
 from pgkit.remote_hub import Hub
-from pgkit.server import serve as kit_serve
+from pgruntime.bootstrap import serve_playground
 
 
 HTML_FILE    = "multimask.html"
@@ -60,7 +61,6 @@ OPEN_BROWSER = True
 
 
 def descriptor():
-    """Return the run_all.py descriptor for this playground."""
     return {
         "name":           "multimask",
         "port":           PORT,
@@ -73,31 +73,22 @@ def descriptor():
 
 
 def main():
-    html = multimask_html.render()
-    with open(HTML_FILE, "w", encoding="utf-8") as f:
-        f.write(html)
-    print(f"Wrote {HTML_FILE}")
-    print(f"  routes   : {', '.join(sorted(list(multimask_server.ROUTES) + list(multimask_server.RAW_ROUTES)))}")
-    print(f"  state    : http://127.0.0.1:{PORT}/state")
-
-    # Canvas-push wiring.  Create the hub, register it with the
-    # multimask server so the subscriber thread can broadcast
-    # through it, spawn the subscriber, then pass the same hub to
-    # `kit_serve()` so the `/remote` WebSocket endpoint uses it.
-    # See the module docstring, CANVAS-PUSH WIRING.
+    # Canvas-push wiring — hub must be created before serve_playground
+    # so the subscriber thread and the WS endpoint share it.
     shared_hub = Hub()
     multimask_server.set_browser_hub(shared_hub)
     multimask_server.start_canvas_subscriber()
 
-    kit_serve(
-        port           = PORT,
-        open_browser   = OPEN_BROWSER,
-        html_file      = HTML_FILE,
-        routes         = multimask_server.ROUTES,
-        raw_routes     = multimask_server.RAW_ROUTES,
-        module_sources = multimask_html.module_sources(),
-        hub_name       = "multimask",
-        hub            = shared_hub,
+    serve_playground(
+        playground_id   = "multimask",
+        port            = PORT,
+        html_render     = multimask_html.render,
+        module_sources  = multimask_html.module_sources(),
+        routes          = multimask_server.ROUTES,
+        raw_routes      = multimask_server.RAW_ROUTES,
+        open_browser    = OPEN_BROWSER,
+        html_file       = HTML_FILE,
+        hub             = shared_hub,
     )
 
 

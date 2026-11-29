@@ -34,6 +34,7 @@ export function makeAutosync(opts) {
     applyCanvasImage,
     onWarn = null,
     onImage = null,
+    onPollSuccess = null,
     enableBatchEnd = false,
     enableReregister = true,
     reregisterUrl = "/playground_reregister",
@@ -157,6 +158,17 @@ export function makeAutosync(opts) {
       _daemonDownStreak = 0;
 
       const data = resp.data || null;
+
+      /* Extra per-poll channel.  Fires on every successful poll,
+         before the registry-presence and spec-resolution logic, so
+         a playground's side channel can stack independent updates
+         even when the primary slot is missing.  `resp` is the full
+         `/active_state` envelope; `resp.data` is the comfy_status
+         body, `resp.last_pasted` (outpaint) and other siblings are
+         available as-is. */
+      if (onPollSuccess) {
+        try { onPollSuccess(resp); } catch (_) {}
+      }
 
       const entry = _findRegistryEntry(data);
       const slotPresent = !!entry

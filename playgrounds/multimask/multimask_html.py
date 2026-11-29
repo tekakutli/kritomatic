@@ -1,11 +1,4 @@
-"""Multimask HTML assembly and module manifest.
-
-`_setDrawView` is wired at boot alongside `_setDraw` so that
-`_scheduleDrawView()` (used by `pg_areas.hoverArea`) can repaint the
-canvas without touching the panel.  See `pg_state.py`'s TWO
-SCHEDULERS."""
-
-import sys
+"""Multimask HTML assembly and module manifest."""
 
 from .pg_base           import PG_CSS, PG_PANEL_BODY
 from .pg_tuning         import TUNING_JS
@@ -21,10 +14,10 @@ from .pg_panel_lists    import PANEL_LISTS_JS
 from .pg_panel_bindings import PANEL_BINDINGS_JS
 from .pg_autosync       import AUTOSYNC_JS
 
-from pgkit.html_shell import page
-from pgkit.js_check   import JsSyntaxError
+from pgkit.html_shell  import page
 from pgkit.modules     import pgkit_modules
 from pgruntime.modules import pgruntime_modules
+from pgruntime.html    import render_or_exit
 
 
 _BOOT_JS = r"""
@@ -47,11 +40,11 @@ import { startAutosync } from "./pg_autosync.js";
 (async () => {
   console.log("[boot] modules loaded");
   try {
-    _setDraw(draw);                     console.log("[boot] _setDraw");
-    _setDrawView(drawView);             console.log("[boot] _setDrawView");
-    setPanelDraw(draw);                 console.log("[boot] setPanelDraw");
-    setRemoteDraw(draw);                console.log("[boot] setRemoteDraw");
-    setRemoteSelect(pgkitHandleSelect); console.log("[boot] setRemoteSelect");
+    _setDraw(draw);
+    _setDrawView(drawView);
+    setPanelDraw(draw);
+    setRemoteDraw(draw);
+    setRemoteSelect(pgkitHandleSelect);
     setRemoteDeselect(() => {
       selectArea(null);
       syncAreaList();
@@ -98,8 +91,8 @@ def module_sources():
 
 
 def render():
-    try:
-        return page(
+    return render_or_exit(
+        lambda: page(
             title          = "Multimask",
             panel_title    = "Multimask",
             panel_body     = PG_PANEL_BODY,
@@ -107,11 +100,6 @@ def render():
             boot_module    = BOOT_MODULE,
             extra_css      = PG_CSS,
             status_text    = "idle",
-        )
-    except JsSyntaxError as err:
-        print(file=sys.stderr)
-        print("=" * 60, file=sys.stderr)
-        print(f"JS syntax error in {err.label}", file=sys.stderr)
-        print(f"  {err.message}", file=sys.stderr)
-        print("=" * 60, file=sys.stderr)
-        sys.exit(1)
+        ),
+        label = "multimask_html.py",
+    )

@@ -47,7 +47,7 @@ def _sigterm(signum, frame):
 def serve_playground(
     *,
     playground_id: str,
-    playground_name: str,
+    playground_name: str = None,
     port: int,
     html_render,
     module_sources: dict,
@@ -62,6 +62,7 @@ def serve_playground(
     html_file: str = None,
     log_prefix: str = None,
     port_error_extra: str = "",
+    hub=None,
     on_ready=None,
     on_cleanup=None,
 ) -> None:
@@ -71,6 +72,8 @@ def serve_playground(
     Returns only via `sys.exit`.  All cleanup is registered with
     `atexit` and also runs in the `finally` around `serve_forever`.
     """
+    playground_name = playground_name or playground_id
+
     log_prefix = log_prefix or playground_id
     html_file  = html_file or f"{playground_id}_playground.html"
     raw_routes = raw_routes or {}
@@ -93,6 +96,7 @@ def serve_playground(
                 raw_routes     = raw_routes,
                 module_sources = module_sources,
                 hub_name       = playground_id,
+                hub            = hub,
                 open_browser   = open_browser,
             )
         else:
@@ -104,6 +108,7 @@ def serve_playground(
                 raw_routes     = raw_routes,
                 module_sources = module_sources,
                 hub_name       = playground_id,
+                hub            = hub,
             )
             return
 

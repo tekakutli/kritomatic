@@ -21,8 +21,8 @@ WB_CLIENT_JS = r"""
    rendering logic live in pgruntime/hub_manage_ui.py
    (createHubManageUI).  This file constructs one instance, wires
    the ⚙ button to `_hubManageModal.open()`, and refreshes the modal
-   whenever `playgrounds` changes (via `_hubManageModal.render()` in
-   the onPlaygrounds callback).
+   whenever `playgrounds` changes — but only while the modal is
+   visible (see OPTIMIZATIONS below).
 
    HUB-STATE BANNER
    ================
@@ -158,7 +158,58 @@ WB_CLIENT_JS = r"""
 
    POLL INTERVAL — WHY 80 MS
    =========================
-   See the module docstring, RECOVERY / wbStartAndOpen.  Unchanged. */
+   See the module docstring, RECOVERY / wbStartAndOpen.  Unchanged.
+
+   OPTIMIZATIONS
+   =============
+   Five changes, all behaviour-preserving.  They target the hot
+   paths that fire on every hub `playgrounds` broadcast — which the
+   hub sends on every registration, deregistration, kill result,
+   and launcher result — and on every tab click.
+
+     · `_hubManageModal.render()` is only called when the modal is
+       actually visible (`#hubManageModal[hidden]` is false).  The
+       shared render() tears down and rebuilds its entire DOM tree
+       on every call: `innerHTML = ""` on the list container,
+       fresh createElement() for each row, style strings on each
+       button.  For a session with 10 running playgrounds and a
+       handful of launchers, that's ~50 DOM nodes destroyed and
+       recreated per broadcast.  When the modal is closed this is
+       entirely invisible.  `_hubManageModal.open()` calls
+       `render()` itself, so opening always sees fresh data — the
+       gate only removes *background* rebuilds.  Gated at both
+       workbench call sites (`onPlaygrounds`, `onDisconnected`).
+
+     · `wbRenderHubState()` skips the DOM writes when
+       `_wb.hubState` matches `_lastRenderedHubState`.  Called from
+       `onConnected`, `onDisconnected`, `onShutdownAck`, and two
+       setTimeout timers; every call rewrites `el.hidden`,
+       `el.className`, `el.textContent`.  Most calls come from
+       repeat broadcasts that didn't change state.
+
+     · `wbRefreshStartButton()` writes `btn.title` only when the
+       computed title actually differs from the current one.
+       Called on every broadcast; the title string only changes on
+       hubState transitions.
+
+     · `wbActivateTab()` is O(1): it toggles only the previously
+       active tab and the new one, instead of iterating every tab
+       and re-writing `style.display` on tabs that are already
+       "none".  Also early-returns when the target tab is already
+       active — a common case for rapid tab clicks and for
+       `hashchange` events that re-fire on the current tab.
+
+     · `wbRefreshCatalog()` gains a 5 s TTL cache, so rapid
+       open → close → open on the `+` popup does not refetch
+       `/catalog`.  Real catalog changes (adding or removing a
+       playground package on disk) are rare enough that 5 s of
+       staleness is imperceptible.
+
+   No CSS changes were made: iframes are already isolated layout
+   contexts, the only transitions are sub-100 ms on paint-only
+   properties, and there is no continuous animation to hint with
+   `will-change`.  `contain:` / `content-visibility:` would be
+   no-ops on iframes and marginal elsewhere. */
 
 const _wb = {
   playgrounds: [],       // populated from onPlaygrounds
@@ -187,11 +238,34 @@ let _reconnectTimeoutId = null;
    safely call `.render()` even before the IIFE runs. */
 let _hubManageModal = null;
 
+/* See the module docstring, OPTIMIZATIONS:
+     · _lastRenderedHubState — last value of _wb.hubState that
+       actually reached the DOM.  wbRenderHubState() early-returns
+       when the two match.
+     · _lastCatalogFetchMs — wall-clock ms of the last successful
+       /catalog fetch.  wbRefreshCatalog() skips the fetch if it
+       completed within CATALOG_TTL_MS. */
+let _lastRenderedHubState = null;
+let _lastCatalogFetchMs   = 0;
+
+/* 5 s TTL — long enough to make open → close → open a no-op, short
+   enough that a package added on disk gets picked up on the next
+   popup open in ordinary usage.  See wbRefreshCatalog(). */
+const CATALOG_TTL_MS = 5000;
+
 /* ============ HUB-STATE BANNER ============ */
 
 function wbRenderHubState() {
   const el = document.getElementById("wbHubBanner");
   if (!el) return;
+
+  /* Skip if the state hasn't changed since the last render.  See
+     the module docstring, OPTIMIZATIONS.  This is the very common
+     case: onConnected fires with "connected" on every reconnect
+     attempt, onPlaygrounds fires on every broadcast, and neither
+     changes the banner from what it already shows. */
+  if (_wb.hubState === _lastRenderedHubState) return;
+  _lastRenderedHubState = _wb.hubState;
 
   if (_wb.hubState === "connected") {
     el.hidden = true;
@@ -225,7 +299,15 @@ const hubCtrl = createHubControl({
     _wb.playgrounds = list;
     wbSyncTabs();
     wbRefreshStartButton();
-    if (_hubManageModal) _hubManageModal.render();
+    /* Only re-render the manage modal when it's visible.  See the
+       module docstring, OPTIMIZATIONS — _hubManageModal.render()
+       rebuilds the entire modal DOM tree on every call, and
+       `playgrounds` fires on every hub event.  `open()` calls
+       `render()` itself, so opening always sees fresh data. */
+    const modal = document.getElementById("hubManageModal");
+    if (_hubManageModal && modal && !modal.hidden) {
+      _hubManageModal.render();
+    }
   },
   onConnected: function () {
     wbRefreshStartButton();
@@ -241,7 +323,10 @@ const hubCtrl = createHubControl({
     wbRefreshStartButton();
     const pop = document.getElementById("wbStartPopup");
     if (pop) pop.hidden = true;
-    if (_hubManageModal) _hubManageModal.render();
+    const modal = document.getElementById("hubManageModal");
+    if (_hubManageModal && modal && !modal.hidden) {
+      _hubManageModal.render();
+    }
     /* If we are already in "shutting_down", this is the expected
        transition (our own shutdown_ack caused the close).  Don't
        downgrade to "reconnecting" — the hub is not coming back on
@@ -426,12 +511,27 @@ function wbRemoveTab(name) {
   }
 }
 
+/* Activate a tab.  See the module docstring, OPTIMIZATIONS: this
+   is O(1) — it toggles only the previously active tab and the new
+   one, instead of iterating every tab and re-writing style.display
+   on tabs that are already "none".  The early return when the
+   target is already active is a common case (rapid tab clicks, a
+   hashchange that fires on the current tab). */
 function wbActivateTab(name) {
   if (!_wb.tabs.has(name)) return;
-  for (const [n, t] of _wb.tabs) {
-    t.tabEl.classList.toggle("active", n === name);
-    t.iframeEl.style.display = (n === name) ? "block" : "none";
+  if (_wb.activeTab === name) return;
+
+  const prev = _wb.activeTab;
+  if (prev && _wb.tabs.has(prev)) {
+    const p = _wb.tabs.get(prev);
+    p.tabEl.classList.remove("active");
+    p.iframeEl.style.display = "none";
   }
+
+  const t = _wb.tabs.get(name);
+  t.tabEl.classList.add("active");
+  t.iframeEl.style.display = "block";
+
   _wb.activeTab = name;
   try { history.replaceState(null, "", "#" + name); } catch (e) {}
 }
@@ -490,7 +590,17 @@ function _wbShowBanner(text, cls) {
 
 /* ============ START & OPEN ============ */
 
+/* Fetch the catalog with a 5 s TTL.  See the module docstring,
+   OPTIMIZATIONS.  A second open of the "+" popup within 5 s of the
+   first is a no-op — no HTTP round-trip, no `pkgutil.iter_modules`
+   walk on the workbench's own server.  Failures do NOT update the
+   timestamp, so a failed fetch is retried on the next open. */
 async function wbRefreshCatalog() {
+  const now = Date.now();
+  if (_lastCatalogFetchMs
+      && (now - _lastCatalogFetchMs) < CATALOG_TTL_MS) {
+    return;
+  }
   try {
     const res = await fetch("./catalog", {
       method: "POST",
@@ -501,6 +611,7 @@ async function wbRefreshCatalog() {
     const data = await res.json();
     if (data && data.success) {
       _wb.catalog = data.playgrounds || [];
+      _lastCatalogFetchMs = Date.now();
     }
   } catch (e) {
     try { console.error("[wb catalog]", e); } catch (_) {}
@@ -519,17 +630,22 @@ function wbAvailableNames() {
   return out.sort();
 }
 
+/* Called on every broadcast and every hubState transition; the
+   title write is skipped unless the computed title actually differs
+   from the current one.  See the module docstring, OPTIMIZATIONS. */
 function wbRefreshStartButton() {
   const btn = document.getElementById("wbStartBtn");
   if (!btn) return;
   btn.disabled = false;
+  let title;
   if (_wb.hubState === "connected") {
-    btn.title = "Start a playground and open it here";
+    title = "Start a playground and open it here";
   } else if (_wb.hubState === "shutting_down") {
-    btn.title = "Start a playground \u2014 this will spawn a new hub";
+    title = "Start a playground \u2014 this will spawn a new hub";
   } else {
-    btn.title = "Start a playground \u2014 this will bring the hub back up";
+    title = "Start a playground \u2014 this will bring the hub back up";
   }
+  if (btn.title !== title) btn.title = title;
 }
 
 async function wbOpenStartPopup() {

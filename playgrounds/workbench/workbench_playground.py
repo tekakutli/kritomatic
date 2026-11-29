@@ -74,6 +74,124 @@ serve_forever unwinds and the process exits.
 first handler is running hits the flag and exits immediately, so
 the user can escalate if the graceful shutdown is slow.
 
+REUSING AN EXISTING TAB
+=======================
+A browser tab that already shows the workbench page does not need
+a second tab opened next to it — but because the workbench page's
+backing server is *this process*, a tab left over from a previous
+run is dead.  Two cooperating changes solve this:
+
+  1. **Server side (this file).** A ~/.pgkit/workbench_heartbeat
+     file is refreshed on every request to `/health`, `/catalog`,
+     and `/start`.  On startup, `_recent_tab_detected()` reads its
+     mtime: if a tab was alive within `_RECENT_TAB_WINDOW_S` (30 s)
+     we skip `webbrowser.open()` and print a hint.  The stale tab's
+     own probe (see below) does the rest.
+
+  2. **Client side (workbench_html.py, _FALLBACK_BANNER_JS).**
+     When the liveness probe declares the server dead and
+     `pgkit-self-dead` fires, the fallback banner starts a
+     background poll of `./health`.  The moment a fresh server
+     answers, the tab reloads — "reanimating" itself and
+     reconnecting to the new hub.  No manual refresh.
+
+Together: Ctrl+C, then `python workbench_playground.py`, and the
+existing tab blinks back to life.  No duplicate tab.
+
+DELAYED FALLBACK OPEN — WHY REUSE IS PROBABILISTIC
+==================================================
+The heartbeat file only proves *a tab pinged us recently*.  It
+cannot distinguish "tab is open right now" from "tab was open a
+few seconds ago, then the user closed it, then Ctrl+C'd".  A
+browser does not send any signal when a tab closes, so the
+server-side check has no way to know.
+
+That produced a real, reproducible failure: a tab from a previous
+session was closed manually (no signal reached us), then Ctrl+C'd,
+then restarted within 30 s.  `_recent_tab_detected()` returned
+True, we skipped `webbrowser.open()` — but no tab existed to
+reload, so **no tab appeared at all**.  The user had to Ctrl+C and
+restart after the 30 s window had elapsed.
+
+`_schedule_fallback_open(delay_s, hub_url, hub_port)` closes that
+hole.  When we skip the immediate open, we also spawn a daemon
+thread that:
+
+  · waits `delay_s` seconds (5 s — long enough for any real tab
+    to notice the fresh server via its probe poll, which is on a
+    3 s cadence),
+
+  · checks the heartbeat again.  If it is fresh (< 3 s old), the
+    existing tab reloaded and re-pinged `/health`; the background
+    thread exits with no action,
+
+  · otherwise, waits for the hub's TCP port to accept connections
+    (the hub is spawned inside `kit_serve` on the main thread,
+    concurrently with this daemon — on a slow machine it may not
+    be up yet), then opens `hub_url` in the default browser and
+    prints a one-line note.
+
+The 5 s window is chosen so the *common* case (tab actually open,
+server restart) never sees a delay — the tab reloads within 1–3 s,
+its `/health` ping refreshes the heartbeat, and the fallback thread
+finds a fresh timestamp and no-ops.  Only the stale-heartbeat case
+(tab was closed) waits the full 5 s, and then recovers automatically
+instead of silently doing nothing.
+
+The fallback respects `PGKIT_NO_BROWSER=1`: if pgkit's browser
+suppression is active (e.g. the workbench is being run by
+`run_all.py`), the thread exits immediately rather than opening a
+tab the rest of the stack is deliberately suppressing.
+
+WHY THE HUB URL, NOT THE DIRECT URL  (v2 — this was the bug)
+============================================================
+An earlier version of this fallback opened the direct workbench
+URL (`http://127.0.0.1:{PORT}/{HTML_FILE}`, port 8781).  That loads
+the page fine but breaks its hub connection:
+
+`createHubControl` derives its WS URL from `document.baseURI`:
+
+    new URL("/__hub_ws", "http://127.0.0.1:8781/workbench.html")
+    → ws://127.0.0.1:8781/__hub_ws
+
+…which is the *workbench* server.  The workbench server has
+`/remote` (WS for hub_client) but **no** `__hub_ws` route — pgkit's
+hub does.  The WS is refused, `createHubControl` enters its
+1 s → 2 s → 4 s → 8 s reconnect loop, `onDisconnected` keeps
+firing, and the page loops the banner:
+
+    "Hub disconnected — attempting to reconnect…"
+
+forever.  The liveness probe still succeeds (`./health` resolves to
+`8781/health`, which the workbench *does* serve), so
+`pgkit-self-dead` never fires and the fallback banner never
+triggers — the page just sits there, bugging the user, with a
+"+" button that works but no visible tab.
+
+pgkit's own `open_browser=True` path opens the **hub-proxied** URL
+(`http://127.0.0.1:8780/workbench/workbench.html`), whose origin
+*is* the hub, so `new URL("/__hub_ws", ...)` correctly resolves to
+`ws://127.0.0.1:8780/__hub_ws`.  The fallback now uses the same URL
+pgkit would have opened.
+
+`_wait_for_port(hub_port, timeout_s=10.0)` bridges the one
+remaining ordering hazard: the hub is spawned inside `kit_serve`,
+and the fallback thread can wake before the hub is listening.
+Waiting on a TCP connect (not an HTTP GET) is enough — the
+workbench registers with the hub before `serve_forever` starts, so
+if the hub is accepting TCP connections, `/workbench/workbench.html`
+is already routable.
+
+If the hub never comes up (pgkit failure), the fallback opens the
+direct URL as a last resort and prints a clear warning.  The page
+will show the "Hub disconnected" banner, but `+` still works (it
+hits the workbench server's own `/start`), so the user can spawn a
+playground whose hub_client will bring a fresh hub up — the same
+recovery the banner text already suggests.
+
+The opt-out `PGKIT_WORKBENCH_ALWAYS_NEW_TAB=1` forces a new tab
+regardless (e.g. for users who always want a fresh tab on restart).
+
 SUPPRESSING THE SPAWNED PLAYGROUND'S BROWSER TAB
 ================================================
 Every playground's own `main()` calls `kit_serve(..., open_browser=True)`
@@ -93,14 +211,16 @@ unaffected: nothing sets `PGKIT_NO_BROWSER` in the user's shell, so
 `_browser_enabled()` returns True and `webbrowser.open()` runs the
 real browser.
 
-The workbench's own `main()` keeps `open_browser=True` — the user
-ran `python workbench_playground.py` and wants the workbench tab.
+The workbench's own `main()` keeps `open_browser=True` unless a
+recent tab is detected — see REUSING AN EXISTING TAB above.
 """
 
 import os
 import signal
+import socket
 import subprocess
 import sys
+import threading
 import time
 import pkgutil
 
@@ -130,6 +250,198 @@ _SHUTTING_DOWN = False
 # hub-registered `playgrounds` list is the source of truth for
 # "what's running", and the client filters the catalog against it.
 _spawned: dict = {}
+
+
+# ============================================================================
+#  Reuse-an-existing-tab support
+# ============================================================================
+#
+# See the module docstring, REUSING AN EXISTING TAB.  A small file
+# refreshed on every browser request lets the *next* startup decide
+# whether a tab is likely still open.  This is the only cross-restart
+# channel available: the tab itself is unreachable from Python while
+# the server is down.
+
+_HEARTBEAT_FILE = os.path.join(
+    os.path.expanduser("~"), ".pgkit", "workbench_heartbeat"
+)
+
+# How recently a tab must have pinged us for the *next* startup to
+# assume it is still open.  30 s covers a Ctrl+C → restart loop with
+# margin (the tab's own probe gives up after ~3 s and stale heartbeats
+# age from there), while not leaving a dead tab silently assumed-alive
+# for minutes at a time.
+_RECENT_TAB_WINDOW_S = 30.0
+
+# How long the delayed fallback open waits before deciding "no tab
+# reanimated, open a fresh one".  See the module docstring, DELAYED
+# FALLBACK OPEN.  Must be longer than the page's own reconnect poll
+# interval (3 s) so the *normal* reuse case wins the race cleanly;
+# 5 s gives one full poll cycle plus margin for a loaded machine.
+_FALLBACK_OPEN_DELAY_S = 5.0
+
+
+def _hub_port():
+    """Port of the pgkit hub, as understood by the workbench.
+
+    Used by the delayed fallback open to construct the hub-proxied
+    URL.  `port_for("hub")` is the canonical source; the 8780
+    fallback matches pgkit's default hub port and is only used if an
+    older pgruntime has no `hub` entry in its registry.
+
+    See the module docstring, WHY THE HUB URL, NOT THE DIRECT URL
+    (v2 — this was the bug), for why the fallback must go through
+    the hub rather than hitting the workbench server directly.
+    """
+    try:
+        return port_for("hub")
+    except Exception:
+        return 8780
+
+
+def _record_heartbeat():
+    """Refresh the heartbeat timestamp.  Called on every browser
+    request to `/health`, `/catalog`, `/start`.
+
+    Best-effort.  Failure is non-fatal — `_recent_tab_detected()` just
+    returns False and we fall back to "open a fresh browser tab",
+    which is the safe default.
+    """
+    try:
+        os.makedirs(os.path.dirname(_HEARTBEAT_FILE), exist_ok=True)
+        with open(_HEARTBEAT_FILE, "w") as f:
+            f.write(str(time.time()))
+    except Exception:
+        pass
+
+
+def _recent_tab_detected():
+    """True iff a browser tab contacted us within the recent window.
+
+    See the module docstring, REUSING AN EXISTING TAB.  The
+    `PGKIT_WORKBENCH_ALWAYS_NEW_TAB=1` env var short-circuits to
+    False, forcing `webbrowser.open()` on every startup.
+    """
+    if os.environ.get("PGKIT_WORKBENCH_ALWAYS_NEW_TAB") == "1":
+        return False
+    try:
+        with open(_HEARTBEAT_FILE) as f:
+            ts = float(f.read().strip())
+        return (time.time() - ts) < _RECENT_TAB_WINDOW_S
+    except Exception:
+        return False
+
+
+def _wait_for_port(port, timeout_s):
+    """Block until a TCP connect to 127.0.0.1:port succeeds.
+
+    Used by the fallback open to ensure the hub is listening before
+    we open the hub-proxied URL.  A TCP-level check is enough: the
+    workbench registers with the hub before `serve_forever` starts,
+    so an accepting hub is a *routing-ready* hub for
+    `/workbench/workbench.html`.
+
+    Returns True on success, False on timeout.
+    """
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.3):
+                return True
+        except Exception:
+            time.sleep(0.2)
+    return False
+
+
+def _schedule_fallback_open(delay_s, hub_url, hub_port):
+    """Open `hub_url` if no tab reanimated within `delay_s` seconds.
+
+    See the module docstring, DELAYED FALLBACK OPEN and WHY THE HUB
+    URL, NOT THE DIRECT URL (v2 — this was the bug).  The 5 s window
+    gives any live tab enough time to notice the fresh server via its
+    own reconnect poll (3 s cadence) and refresh the heartbeat; if
+    the heartbeat is still stale at the end of the window, no tab
+    exists and we open one.
+
+    The hub-proxied URL is used, NOT the direct workbench URL: the
+    direct URL breaks the page's WS derivation (it resolves
+    `/__hub_ws` to the workbench server, which does not proxy it),
+    producing an endless "Hub disconnected — attempting to
+    reconnect…" loop in the opened tab.
+
+    Runs in a daemon thread so the 5 s wait does not block
+    `kit_serve()` (which needs to bind and start serving so the
+    reanimation poll can succeed in the normal case).
+
+    Respects `PGKIT_NO_BROWSER=1` — same env var pgkit's own
+    `_browser_enabled()` checks.  If the workbench is being run as
+    a subprocess of something that has suppressed browser opening
+    (e.g. `run_all.py`), we should not open one either.
+    """
+    if os.environ.get("PGKIT_NO_BROWSER") == "1":
+        return
+
+    def _run():
+        time.sleep(delay_s)
+
+        # Did a tab reanimate while we waited?  If the heartbeat was
+        # refreshed within the last few seconds, yes — the existing
+        # tab reloaded and re-pinged `/health`.  Nothing to do.
+        try:
+            mtime = os.path.getmtime(_HEARTBEAT_FILE)
+            age = time.time() - mtime
+            if age < 3.0:
+                print(
+                    "[workbench] existing tab reconnected; "
+                    "not opening a new one",
+                    flush=True,
+                )
+                return
+        except FileNotFoundError:
+            pass
+        except Exception:
+            pass
+
+        # Wait for the hub to accept connections.  It is spawned
+        # by `kit_serve` on the *main* thread, concurrently with
+        # this daemon — on a slow machine it may not be up the
+        # instant we wake.  See the module docstring, WHY THE HUB
+        # URL, NOT THE DIRECT URL.
+        if _wait_for_port(hub_port, timeout_s=10.0):
+            url = hub_url
+            print(
+                f"[workbench] no tab reconnected within "
+                f"{delay_s:.0f}s; opening a new one",
+                flush=True,
+            )
+        else:
+            # Hub never came up.  Fall back to the direct URL as a
+            # last resort: the page loads and `+` still works
+            # (`/start` is served by the workbench server, not the
+            # hub), so the user can spawn a playground whose
+            # hub_client will bring a fresh hub up.  The banner
+            # text already tells them this.
+            url = f"http://127.0.0.1:{PORT}/{HTML_FILE}"
+            print(
+                f"[workbench] hub port {hub_port} did not come up "
+                f"within 10s; opening direct URL as fallback. "
+                f"Hub WS will be broken until a playground spawns "
+                f"a fresh hub.",
+                flush=True,
+            )
+
+        try:
+            import webbrowser
+            webbrowser.open(url)
+        except Exception as e:
+            print(
+                f"[workbench] fallback browser open failed: {e}",
+                flush=True,
+            )
+
+    threading.Thread(
+        target=_run, daemon=True, name="wb-fallback-open",
+    ).start()
 
 
 def _discover_playgrounds():
@@ -170,6 +482,7 @@ def _prune_dead():
 
 
 def _handle_catalog(_payload):
+    _record_heartbeat()
     return {"success": True, "playgrounds": _discover_playgrounds()}
 
 
@@ -178,10 +491,11 @@ def _handle_health(_payload):
 
     See this module's docstring, POST /health, and
     pgruntime/hub_control.py, SERVER LIVENESS PROBE.  Must not
-    touch the filesystem, spawn work, or depend on _spawned — a
-    healthy server answers this even when nothing else has ever
-    been called.
+    touch the filesystem beyond the heartbeat timestamp, spawn work,
+    or depend on _spawned — a healthy server answers this even when
+    nothing else has ever been called.
     """
+    _record_heartbeat()
     return {"success": True, "healthy": True, "role": "workbench"}
 
 
@@ -204,6 +518,8 @@ _FAST_CRASH_WINDOW_S = 0.3
 
 
 def _handle_start(payload):
+    _record_heartbeat()
+
     if not isinstance(payload, dict):
         return {"success": False, "message": "expected a JSON object"}
     name = (payload.get("name") or "").strip()
@@ -446,9 +762,41 @@ def main():
         f.write(workbench_html.render())
     print(f"Wrote {HTML_FILE}")
     print(f"  open : http://127.0.0.1:{PORT}/{HTML_FILE}")
+
+    # Reuse an existing tab if one recently pinged us.  See the
+    # module docstring, REUSING AN EXISTING TAB.  A recent heartbeat
+    # means a browser tab was on this page just before we (re)started;
+    # opening another tab would spam duplicates, and the existing
+    # tab's reconnect poll (in workbench_html.py's fallback banner)
+    # reloads the page itself the moment /health succeeds.
+    reuse_existing = _recent_tab_detected()
+    if reuse_existing:
+        print(
+            "  reusing existing workbench tab — it will reload "
+            "automatically once the server is up.",
+            flush=True,
+        )
+        # A stale heartbeat (tab closed manually before Ctrl+C) is
+        # indistinguishable from a live one until the tab either
+        # reloads or doesn't.  Wait 5 s for it to re-ping /health;
+        # if it hasn't, open a browser.  See the module docstring,
+        # DELAYED FALLBACK OPEN and WHY THE HUB URL, NOT THE DIRECT
+        # URL (v2 — this was the bug).
+        print(
+            "  if no tab reconnects within 5s, a new one will open "
+            "automatically.",
+            flush=True,
+        )
+        hub_port = _hub_port()
+        _schedule_fallback_open(
+            _FALLBACK_OPEN_DELAY_S,
+            f"http://127.0.0.1:{hub_port}/workbench/{HTML_FILE}",
+            hub_port,
+        )
+
     kit_serve(
         port         = PORT,
-        open_browser = True,
+        open_browser = not reuse_existing,
         html_file    = HTML_FILE,
         routes       = ROUTES,
         hub_name     = "workbench",

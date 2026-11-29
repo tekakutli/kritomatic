@@ -127,6 +127,45 @@ reconnect attempt; a dead backing server is not recoverable without
 a page reload, so firing it would only mislead any UI that renders
 "reconnecting…" on that callback.
 
+REANIMATION AFTER A USER-TRIGGERED SHUTDOWN-HUB
+===============================================
+`markSelfDead` is idempotent for the `onShutdownAck` and
+`onSelfDead` callbacks, but ALWAYS dispatches
+`window.pgkit-self-dead`.  This second dispatch matters for the
+"shut down hub from Manage, then restart the workbench CLI"
+sequence:
+
+  1. User clicks "Shut down hub" in the workbench's ⚙ Manage
+     modal.  The hub acknowledges (`shutdown_ack`), the ctrl
+     transitions to `state.shuttingDown = true`, the workbench
+     page shows "⚠ Hub is not running…".  All correct — the hub
+     is gone.
+  2. User Ctrl+C's `workbench_playground.py`.  The workbench
+     server dies.  The tab's liveness probe polls `./health`
+     (hub-proxied, so `8780/workbench/health`) — already failing
+     since step 1, since the hub is what proxies the URL.  After
+     `failuresToDie` consecutive failures the probe calls
+     `ctrl.markSelfDead(...)`.  This is the SECOND call —
+     `state.shuttingDown` was already true from step 1.
+  3. Without the re-dispatch below, this second `markSelfDead`
+     would early-return, the `pgkit-self-dead` event would never
+     fire, the fallback banner's reconnect poll would never start,
+     and the tab would never reanimate.  The tab would sit on
+     "⚠ Hub is not running…" forever, even after the workbench
+     came back up with a fresh hub.
+  4. With the re-dispatch, the reconnect poll runs.  User restarts
+     `workbench_playground.py`.  New hub on 8780, new workbench
+     server on 8781.  Poll's next `./health` succeeds (hub proxies
+     to the fresh workbench server) → `location.reload()` → the
+     tab "reanimates" and connects to the new hub.
+
+The reconnect poll's own idempotency guard
+(`window.__pgkitReconnectPollStarted`) and the fallback banner's
+installer guard (`window.__pgkitSelfDeadBannerInstalled`) make
+repeat dispatches harmless — the event listener attaches once and
+the poll starts once, regardless of how many `markSelfDead` calls
+precede them.
+
 THE PROBE URL — WHY `./health`, NOT `/health`
 =============================================
 The workbench's HTML is served through the pgkit hub: the console
@@ -520,19 +559,33 @@ function createHubControl(opts) {
 
        Does NOT fire onDisconnected — see SELF-DEAD STATE for why.
 
-       Idempotent: a second call while already shutting down is a no-op. */
+       Idempotent for state transitions and for the onShutdownAck /
+       onSelfDead callbacks — a second call after state.shuttingDown
+       is already true skips them.  But pgkit-self-dead is ALWAYS
+       dispatched, because the workbench's reanimation poll needs it
+       even when the ctrl is already shutting down from a prior
+       user-triggered shutdown_hub.  See SELF-DEAD STATE /
+       REANIMATION AFTER A USER-TRIGGERED SHUTDOWN-HUB. */
     markSelfDead: function (reason) {
-      if (state.shuttingDown) return;
       reason = reason || "self-dead";
+      var firstCall = !state.shuttingDown;
       try {
-        console.warn("[hub_control] markSelfDead: " + reason);
+        console.warn("[hub_control] markSelfDead: " + reason
+                     + (firstCall ? "" : " (already shutting down)"));
       } catch (_) {}
-      if (typeof opts.onShutdownAck === "function") {
-        try { opts.onShutdownAck(); } catch (_) {}
+      if (firstCall) {
+        if (typeof opts.onShutdownAck === "function") {
+          try { opts.onShutdownAck(); } catch (_) {}
+        }
+        if (typeof opts.onSelfDead === "function") {
+          try { opts.onSelfDead(reason); } catch (_) {}
+        }
       }
-      if (typeof opts.onSelfDead === "function") {
-        try { opts.onSelfDead(reason); } catch (_) {}
-      }
+      // Always dispatch — see SELF-DEAD STATE / REANIMATION AFTER A
+      // USER-TRIGGERED SHUTDOWN-HUB.  The workbench's reconnect poll
+      // (workbench_html.py, _FALLBACK_BANNER_JS) is subscribed to
+      // this event and must fire even when state.shuttingDown is
+      // already true.
       try {
         window.dispatchEvent(new Event("pgkit-self-dead"));
       } catch (_) {}

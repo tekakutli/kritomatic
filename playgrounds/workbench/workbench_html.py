@@ -71,6 +71,27 @@ off `isConnected()` / `onShutdownAck`, the user sees that banner
 too; if not, the fallback ensures the user sees *something*.  Both
 surfaces say the same thing, so having both is not confusing.
 
+REANIMATION — RELOAD WHEN THE SERVER COMES BACK
+===============================================
+`workbench_playground.py` (see its REUSING AN EXISTING TAB
+docstring) skips `webbrowser.open()` on startup if a browser tab
+recently pinged us, so a Ctrl+C → restart loop does not spawn a
+duplicate tab.  For that to be useful, the *existing* tab has to
+bring itself back to life when the workbench server responds again.
+
+The fallback-banner installer below attaches a background
+reconnect poll on `pgkit-self-dead`: every 3 s it POSTs to
+`./health`, and on a 2xx it calls `location.reload()`.  The
+reloaded page connects a fresh WS to whatever hub is up at that
+point and renders the live tab list.  The poll stops itself after
+about 5 minutes of no response, so an abandoned tab does not poll
+the port forever.
+
+The poll reuses the same `./health` URL as the liveness probe, and
+uses the mirror installed in `<head>` (LOG MIRRORING below) to
+report "server back; reloading" to the terminal — so the user can
+see in the terminal that the reanimation actually fired.
+
 LOG MIRRORING — INLINE, NOT VIA pgkit/panel_core.js
 ===================================================
 The workbench's own server (port 8781) is a pgkit server —
@@ -121,7 +142,8 @@ essential when debugging why a probe does or does not fire — if the
 1/2" appears but "failure 2/2" does not, the server recovered; if
 both appear but no banner shows, the banner UI is not wired to
 `onShutdownAck` / `isConnected()` and the fallback banner is what
-the user sees.
+the user sees.  The reanimation poll's "server back; reloading" line
+uses the same channel for the same reason.
 
 Opt-out parity with pgkit/panel_core.js:
 
@@ -324,6 +346,21 @@ _WIRE_LIVENESS_PROBE_JS = r"""
 # The event `pgkit-self-dead` is dispatched by markSelfDead in
 # hub_control.py; the listener is page-scoped and additive so it
 # cannot conflict with any existing wb_client banner.
+#
+# REANIMATION
+# ===========
+# `show()` also starts a background reconnect poll.  See this
+# module's docstring, REANIMATION — RELOAD WHEN THE SERVER COMES
+# BACK.  The poll POSTs `./health` every 3 s; on the first 2xx it
+# reloads the page, which reconnects a fresh WS to whatever hub is
+# currently up.  Stops itself after ~5 minutes (100 attempts) so an
+# abandoned tab does not poll forever.
+#
+# The `pgkit_self_dead_reconnect` guard is deliberately separate
+# from `__pgkitSelfDeadBannerInstalled` so the poll cannot be
+# restarted by a second `pgkit-self-dead` event even if the banner
+# installer somehow ran twice — the poll's own recursion is the
+# only thing that ever schedules itself after the first call.
 _FALLBACK_BANNER_JS = r"""
 (function installFallbackBanner() {
   if (window.__pgkitSelfDeadBannerInstalled) return;
@@ -342,18 +379,72 @@ _FALLBACK_BANNER_JS = r"""
     );
     b.textContent = (
       "This workbench's server has stopped.  "
-      + "The page cannot update.  Restart the workbench process "
-      + "and reload this tab."
+      + "The page will reload automatically when the server "
+      + "returns.  If you closed the workbench process, restart "
+      + "it with `python workbench_playground.py`."
     );
     return b;
   }
 
+  function startReconnectPoll() {
+    if (window.__pgkitReconnectPollStarted) return;
+    window.__pgkitReconnectPollStarted = true;
+
+    // 100 * 3 s = 5 min.  Long enough to survive a slow restart,
+    // short enough that an abandoned tab does not keep polling.
+    var attempts = 0;
+    var MAX_ATTEMPTS = 100;
+
+    async function poll() {
+      attempts++;
+      if (attempts > MAX_ATTEMPTS) {
+        try {
+          console.warn(
+            "[liveness probe] reconnect poll exhausted after "
+            + MAX_ATTEMPTS + " attempts; giving up"
+          );
+        } catch (_) {}
+        return;
+      }
+      try {
+        var res = await fetch("./health", {
+          method:  "POST",
+          headers: { "Content-Type": "application/json" },
+          body:    "{}",
+          cache:   "no-store",
+        });
+        if (res.ok) {
+          try {
+            console.warn(
+              "[liveness probe] server back; reloading to reconnect"
+            );
+          } catch (_) {}
+          // Give the mirror one microtask to POST the log line
+          // before navigation tears the page down.  A 100 ms
+          // delay is invisible to the user and reliably flushes
+          // the fetch on every browser we've tested.
+          setTimeout(function () { location.reload(); }, 100);
+          return;
+        }
+      } catch (_) { /* still down */ }
+      setTimeout(poll, 3000);
+    }
+
+    // First attempt 3 s after the banner shows — the server is
+    // already known dead, so no point probing immediately.
+    setTimeout(poll, 3000);
+  }
+
   function show() {
     var existing = document.getElementById("__pgkitSelfDeadBanner");
-    if (existing) { existing.style.display = "block"; return; }
-    var b = makeBanner();
-    (document.body || document.documentElement).appendChild(b);
-    b.style.display = "block";
+    if (existing) {
+      existing.style.display = "block";
+    } else {
+      var b = makeBanner();
+      (document.body || document.documentElement).appendChild(b);
+      b.style.display = "block";
+    }
+    startReconnectPoll();
   }
 
   // Attach as soon as <body> exists.  A no-op if markSelfDead never

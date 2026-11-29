@@ -30,10 +30,16 @@ event bus).  pgkit stays lean by contract.
 
 WHAT IS EXPORTED
 ================
-    createHubControl(opts)      — live control object
-    openInWorkbench(pg, ctx)    — pure helper, returns Window|null
-    openInNewTab(pg, ctx)       — pure helper, returns Window|null
-    openPlayground(pg, ctx)     — try workbench first, then new tab
+    createHubControl(opts)          — live control object
+    installServerLivenessProbe(ctrl, opts)
+                                    — tab-side self-probe; detects
+                                      that the page's own backing
+                                      server has died and puts the
+                                      ctrl into the same "down"
+                                      state `shutdown_hub` produces
+    openInWorkbench(pg, ctx)        — pure helper, returns Window|null
+    openInNewTab(pg, ctx)           — pure helper, returns Window|null
+    openPlayground(pg, ctx)         — try workbench first, then new tab
     launchAndOpen(name, ctrl, opts) — start (if needed), then open
 
 The control object returned by `createHubControl` opens a listener-
@@ -53,7 +59,11 @@ reconnect logic, and exposes:
     killPlayground(name, hard)              Promise<{success, message}>
     shutdownHub()                           Promise<{success, message}>
 
-    close()                                 stop WS, disable reconnect
+    markSelfDead(reason)  puts the ctrl into the "down" state that
+                          shutdown_ack produces.  See
+                          SELF-DEAD STATE below.  Idempotent; safe
+                          to call more than once.
+    close()               stop WS, disable reconnect
 
 `startPlayground` awaits both the launcher_result and the resulting
 `playgrounds` broadcast, so callers can immediately use the returned
@@ -86,6 +96,55 @@ the ack is processed; the Manage modal shows "not connected" on its
 next render, the workbench's `+` button tooltip switches to the
 "hub not up yet" text, and the workbench banner shows the hub-down
 message immediately.
+
+SELF-DEAD STATE
+===============
+The browser tab lives inside a page served by the workbench's *own*
+Python process, not by the hub.  When you `kill` the workbench
+process from a terminal:
+
+  · the hub stays up (different process),
+  · the hub's WS to this tab stays open (same tab, same socket —
+    the TCP stack has no idea the process behind the page's HTTP
+    server is gone),
+  · the hub never removes `workbench` from its `playgrounds` list,
+  · no `shutdown_ack`, no `onDisconnected`, no state change.
+
+So the only observer that can tell the workbench server has died is
+the tab itself.  `installServerLivenessProbe` fixes this by polling
+a cheap endpoint on the tab's own origin; on sustained failure it
+calls `ctrl.markSelfDead(reason)`, which performs the same state
+transition `shutdown_ack` performs AND fires the same callbacks
+(`opts.onShutdownAck` and `opts.onSelfDead`), so every existing UI
+that reacts to "hub went away" — the Manage modal's disconnected
+row, the workbench banner keyed off `isConnected()`, the `+` button
+tooltip, any `onShutdownAck` handler — reacts to this identically.
+Nothing else needs to change on the page.
+
+`markSelfDead` does NOT fire `opts.onDisconnected`.  `onDisconnected`
+is reserved for the transient-WS-close case that will trigger a
+reconnect attempt; a dead backing server is not recoverable without
+a page reload, so firing it would only mislead any UI that renders
+"reconnecting…" on that callback.
+
+THE PROBE URL — WHY `./health`, NOT `/health`
+=============================================
+The workbench's HTML is served through the pgkit hub: the console
+prints `open http://127.0.0.1:8780/workbench/workbench.html`.  The
+page's origin is therefore `127.0.0.1:8780` (the hub), not
+`127.0.0.1:8781` (the workbench process).  A fetch to `/health`
+resolves to `http://127.0.0.1:8780/health` — the hub's own health
+endpoint — which stays up when the workbench dies.  The default
+`./health` is page-relative, so it resolves to:
+
+    page at /workbench/workbench.html → /workbench/health
+                                       → hub proxy → 8781/health
+    page at /workbench.html           → /health
+                                       → 8781/health
+
+In both cases the fetch actually reaches the workbench process (via
+hub proxy, or directly), so its failure genuinely means the workbench
+process is gone.
 """
 
 HUB_CONTROL_JS = r"""
@@ -448,6 +507,48 @@ function createHubControl(opts) {
       });
     },
 
+    /* Put the control into the same "down" state shutdown_ack puts it
+       into, AND fire the same callbacks shutdown_ack fires.  Used by
+       installServerLivenessProbe when the page's own backing server
+       has gone away.  See pgruntime/hub_control.py's SELF-DEAD STATE.
+
+       Firing onShutdownAck (not just the state change) is essential:
+       the workbench page's banner UI is keyed off that callback, not
+       just off polling isConnected().  Firing it here makes a dead
+       backing server trigger the same banner a user-triggered
+       "Shut down hub" produces.
+
+       Does NOT fire onDisconnected — see SELF-DEAD STATE for why.
+
+       Idempotent: a second call while already shutting down is a no-op. */
+    markSelfDead: function (reason) {
+      if (state.shuttingDown) return;
+      reason = reason || "self-dead";
+      try {
+        console.warn("[hub_control] markSelfDead: " + reason);
+      } catch (_) {}
+      if (typeof opts.onShutdownAck === "function") {
+        try { opts.onShutdownAck(); } catch (_) {}
+      }
+      if (typeof opts.onSelfDead === "function") {
+        try { opts.onSelfDead(reason); } catch (_) {}
+      }
+      try {
+        window.dispatchEvent(new Event("pgkit-self-dead"));
+      } catch (_) {}
+      state.connected = false;
+      state.shuttingDown = true;
+      state.playgrounds = [];
+      if (state.reconnectTimer) {
+        clearTimeout(state.reconnectTimer);
+        state.reconnectTimer = null;
+      }
+      if (state.socket) {
+        try { state.socket.close(); } catch (_) {}
+        state.socket = null;
+      }
+    },
+
     close: function () {
       state.shuttingDown = true;
       if (state.reconnectTimer) {
@@ -463,6 +564,170 @@ function createHubControl(opts) {
 
   connect();
   return api;
+}
+
+/* ==========================================================================
+   SERVER LIVENESS PROBE — detect a dead backing process from the tab.
+
+   The tab is served by the workbench's own Python process.  The WS to
+   the hub lives in a *different* process, so a CLI kill of the
+   workbench does not surface as a WS close and the page has no idea
+   anything happened until its next HTTP call to its own origin fails.
+
+   This helper polls a cheap endpoint on the tab's own origin.  On
+   `failuresToDie` consecutive failures it calls
+   `ctrl.markSelfDead(reason)`, which puts the ctrl into the same
+   state `shutdown_ack` puts it into AND fires the same callbacks
+   (`onShutdownAck`, `onSelfDead`).  Every existing UI keyed off
+   `isConnected()` or off those callbacks reacts identically to a
+   user-triggered "shut down hub".
+
+   Usage (one line, immediately after createHubControl):
+
+       var hubCtrl = createHubControl({ ... });
+       installServerLivenessProbe(hubCtrl);
+
+   Default url is `./health` — page-relative so it correctly resolves
+   to the workbench's own `/health` whether the page is served through
+   the hub proxy (`/workbench/health`) or directly (`/health`).  A
+   bare `/health` would resolve to the hub's own endpoint, which stays
+   up when the workbench dies and defeats the probe.
+
+   Options:
+     url            probe URL (default "./health")
+     intervalMs     between probes (default 1500)
+     failuresToDie  consecutive failures to declare dead (default 2)
+     timeoutMs      per-probe timeout (default 1000)
+
+   Returns { stop, probeNow, isAlive }.
+   ========================================================================== */
+
+function installServerLivenessProbe(ctrl, opts) {
+  opts = opts || {};
+
+  if (!ctrl || typeof ctrl.markSelfDead !== "function") {
+    throw new Error(
+      "installServerLivenessProbe: ctrl.markSelfDead required"
+    );
+  }
+
+  var url           = opts.url           || "./health";
+  var intervalMs    = opts.intervalMs    || 1500;
+  var failuresToDie = opts.failuresToDie || 2;
+  var timeoutMs     = opts.timeoutMs     || 1000;
+
+  var failures = 0;
+  var dead     = false;
+  var timer    = null;
+  var hasAbort = (typeof AbortController === "function");
+
+  try {
+    console.warn(
+      "[liveness probe] starting: POST " + url
+      + " every " + intervalMs + "ms, "
+      + failuresToDie + " failure(s) to declare dead"
+    );
+  } catch (_) {}
+
+  function schedule() {
+    if (dead) return;
+    timer = setTimeout(probe, intervalMs);
+  }
+
+  async function probe() {
+    timer = null;
+    if (dead) return;
+
+    var abortCtrl  = null;
+    var abortTimer = null;
+
+    try {
+      if (hasAbort) {
+        abortCtrl  = new AbortController();
+        abortTimer = setTimeout(function () {
+          try { abortCtrl.abort(); } catch (_) {}
+        }, timeoutMs);
+      }
+
+      var res = await fetch(url, {
+        method:  "POST",
+        headers: { "Content-Type": "application/json" },
+        body:    "{}",
+        cache:   "no-store",
+        signal:  abortCtrl ? abortCtrl.signal : undefined,
+      });
+
+      if (!res.ok) {
+        throw new Error("HTTP " + res.status);
+      }
+
+      // The endpoint returns JSON {success:true, healthy:true,
+      // role:"workbench"}.  Verifying the shape catches the
+      // pathological case where the hub serves some 200 fallback page
+      // instead of the workbench's real /health — a raw body read
+      // that fails JSON.parse is the same signal as a transport
+      // failure: not us, treat as down.
+      var data;
+      try {
+        data = await res.json();
+      } catch (e) {
+        throw new Error("non-JSON response from " + url);
+      }
+      if (!data || data.success !== true) {
+        throw new Error(
+          "unexpected /health body: " + JSON.stringify(data)
+        );
+      }
+
+      if (failures > 0) {
+        try {
+          console.log(
+            "[liveness probe] recovered after "
+            + failures + " failure(s)"
+          );
+        } catch (_) {}
+      }
+      failures = 0;
+    } catch (e) {
+      failures += 1;
+      try {
+        console.warn(
+          "[liveness probe] failure "
+          + failures + "/" + failuresToDie + ": "
+          + (e && e.message ? e.message : String(e))
+        );
+      } catch (_) {}
+      if (failures >= failuresToDie) {
+        dead = true;
+        try {
+          ctrl.markSelfDead(
+            "server liveness probe failed " + failures + "x: "
+            + (e && e.message ? e.message : String(e))
+          );
+        } catch (_) {}
+        return;
+      }
+    } finally {
+      if (abortTimer) clearTimeout(abortTimer);
+    }
+
+    schedule();
+  }
+
+  /* Do not probe immediately: give the page a paint cycle and a
+     chance for the server to settle before the first check.  A dead
+     server on page load is not the scenario this probe is for — the
+     server must have been alive long enough to serve the page. */
+  schedule();
+
+  return {
+    stop: function () {
+      dead = true;
+      if (timer) { clearTimeout(timer); timer = null; }
+    },
+    probeNow: probe,
+    isAlive: function () { return !dead; },
+  };
 }
 
 /* ==========================================================================
@@ -510,7 +775,7 @@ async function launchAndOpen(name, ctrl, opts) {
   }
   var ctx = {
     playgrounds:  ctrl.getPlaygrounds(),
-    hubBase:      ctrl.hubHttpBase(),
+    hubBase:      ctrl.httpBase ? ctrl.httpBase() : ctrl.hubHttpBase(),
     targetWindow: opts.targetWindow,
   };
   var win = null;

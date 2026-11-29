@@ -5,23 +5,71 @@ The workbench is not a playground.  It has no canvas, no sidebar, and
 no pgkit shell.  This module writes its own page: WB_CSS from
 wb_base.py, WB_BODY from wb_base.py, the shared Manage-playgrounds
 modal CSS + body from pgruntime/hub_manage_ui.py, and the
-concatenation of three JS strings in this order:
+concatenation of four JS strings in this order:
 
-    HUB_CONTROL_JS     (pgruntime/hub_control)   — shared with remote_panel
-    HUB_MANAGE_UI_JS   (pgruntime/hub_manage_ui) — shared with remote_panel
-    WB_CLIENT_JS       (wb_client)               — workbench-specific
+    HUB_CONTROL_JS         (pgruntime/hub_control)   — shared with remote_panel
+    HUB_MANAGE_UI_JS       (pgruntime/hub_manage_ui) — shared with remote_panel
+    _WIRE_LIVENESS_PROBE_JS (this module)            — workbench-only wiring
+    WB_CLIENT_JS           (wb_client)               — workbench-specific
 
-The three are concatenated into one classic `<script>` block.  All
-top-level function declarations across the three are hoisted, so
+The four are concatenated into one classic `<script>` block.  All
+top-level function declarations across the four are hoisted, so
 `createHubControl` (from the first) is callable from the second's
-`createHubManageUI` calls, and `createHubManageUI` (from the second)
-is callable from the third's top-level `_hubManageModal = ...`
-assignment.
+`createHubManageUI` calls, `createHubManageUI` (from the second) is
+callable from the fourth's top-level `_hubManageModal = ...`
+assignment, and the third can wrap `createHubControl` before the
+fourth calls it.
 
 Ordering matters: HUB_CONTROL_JS must precede HUB_MANAGE_UI_JS
 (which references `openPlayground` / `launchAndOpen` from
 hub_control).  HUB_MANAGE_UI_JS must precede WB_CLIENT_JS (which
 calls `createHubManageUI(hubCtrl, ...)` at its bottom IIFE).
+_WIRE_LIVENESS_PROBE_JS must sit between HUB_CONTROL_JS (which
+defines both `createHubControl` and `installServerLivenessProbe`) and
+WB_CLIENT_JS (which calls `createHubControl`) — see LIVENESS PROBE
+WIRING below.
+
+LIVENESS PROBE WIRING
+=====================
+The workbench tab is served by the workbench's own Python process on
+port 8781, but typically *through the pgkit hub's proxy on port
+8780*: the console prints `open http://127.0.0.1:8780/workbench/...`.
+When the workbench process is killed from a terminal, the tab's WS
+to the *hub* (a different process) stays open, the hub never removes
+`workbench` from its `playgrounds` list, and no `shutdown_ack` or
+`onDisconnected` fires — the tab just stops being able to reach its
+own origin and nothing user-visible happens until the next fetch
+fails.
+
+`installServerLivenessProbe` (defined in pgruntime/hub_control.py,
+SERVER LIVENESS PROBE) fixes this by polling `./health` on the tab's
+own origin.  On sustained failure it calls `ctrl.markSelfDead(...)`,
+which puts `hubCtrl` into the same "down" state the "Shut down hub"
+button produces — including firing `onShutdownAck`, so whatever
+banner/handler the workbench page wires to that callback fires
+immediately.
+
+`./health` is deliberately page-relative.  A bare `/health` from a
+page served at `/workbench/workbench.html` would hit the hub's own
+`/health`, which stays up when the workbench dies and defeats the
+probe.  `./health` resolves to `/workbench/health` (via hub) or
+`/health` (direct), both of which reach the workbench's actual
+`/health` handler.
+
+WB_CLIENT_JS creates its `hubCtrl` inside a bottom IIFE and does not
+expose it globally, so the probe has to be attached at ctrl
+construction time.  `_WIRE_LIVENESS_PROBE_JS` does this by wrapping
+`createHubControl`: every ctrl this page builds gets a probe, and no
+call site in WB_CLIENT_JS needs to know the probe exists.  The
+wrapper preserves `createHubControl`'s contract (same args, same
+return value) and is a no-op if either function is missing.
+
+A fallback banner is injected at page load and shown on the
+`pgkit-self-dead` window event (dispatched by markSelfDead).  It is
+a last-resort visual: if wb_client already renders a banner keyed
+off `isConnected()` / `onShutdownAck`, the user sees that banner
+too; if not, the fallback ensures the user sees *something*.  Both
+surfaces say the same thing, so having both is not confusing.
 
 LOG MIRRORING — INLINE, NOT VIA pgkit/panel_core.js
 ===================================================
@@ -62,6 +110,18 @@ prints:
 inside `hub_control.js`'s `logError` (which surfaces `onPlaygrounds`
 callback exceptions) and inside `hub_manage_ui.js`'s `statusBad`
 (which surfaces hub-command failures).
+
+The liveness probe uses the mirror as its primary diagnostic
+channel: its `console.warn` at install ("liveness probe starting:
+POST ./health …") and on each probe failure show up in the terminal
+that ran the workbench, so you can see exactly what URL the probe is
+polling and whether it is failing for the right reason.  This is
+essential when debugging why a probe does or does not fire — if the
+"starting" line never appears, the wrapper did not run; if "failure
+1/2" appears but "failure 2/2" does not, the server recovered; if
+both appear but no banner shows, the banner UI is not wired to
+`onShutdownAck` / `isConnected()` and the fallback banner is what
+the user sees.
 
 Opt-out parity with pgkit/panel_core.js:
 
@@ -207,6 +267,108 @@ _MIRROR_JS = r"""
 """
 
 
+# Wires the server liveness probe onto every hubCtrl this page builds,
+# using the correct relative URL.  See this module's docstring,
+# LIVENESS PROBE WIRING.
+#
+# Why a wrapper and not an explicit `installServerLivenessProbe(hubCtrl)`
+# at WB_CLIENT_JS's call site: WB_CLIENT_JS builds its hubCtrl inside
+# a bottom IIFE and does not expose it globally, and WB_CLIENT_JS is
+# out of this module's edit scope.  Wrapping `createHubControl` is
+# the cleanest way to attach the probe without that edit and without
+# assuming anything about WB_CLIENT_JS's internal structure — every
+# ctrl the page makes gets a probe, from any call site, forever.
+#
+# `url: "./health"` is passed explicitly (matching hub_control.py's
+# default) so the probe is correct regardless of whether a future
+# edit changes the default.  A bare "/health" would hit the hub's
+# own endpoint (page origin is the hub, not the workbench) and never
+# fail — that was the bug the previous attempt shipped.
+#
+# The try/catch around installServerLivenessProbe is defence in
+# depth: installServerLivenessProbe itself throws only on a missing
+# markSelfDead, which cannot happen on a ctrl this page just
+# created.  But if a future refactor makes it stricter, a probe-
+# installation failure must not break the workbench UI — hence the
+# console.error fallback so the failure still reaches the mirror
+# and the terminal.
+_WIRE_LIVENESS_PROBE_JS = r"""
+(function wireWorkbenchLivenessProbe() {
+  if (typeof createHubControl !== "function") return;
+  if (typeof installServerLivenessProbe !== "function") return;
+  var _origCreateHubControl = createHubControl;
+  createHubControl = function (opts) {
+    var ctrl = _origCreateHubControl(opts);
+    try {
+      installServerLivenessProbe(ctrl, { url: "./health" });
+    } catch (e) {
+      try {
+        console.error(
+          "[workbench] liveness probe install failed:", e
+        );
+      } catch (_) {}
+    }
+    return ctrl;
+  };
+})();
+"""
+
+
+# Fallback banner shown when the liveness probe declares the
+# workbench's backing server dead.  Belt-and-suspenders: if
+# wb_client already renders a banner keyed off isConnected() /
+# onShutdownAck, the user sees that too; if not, this ensures the
+# user sees *something*.  Both say the same thing, so having both is
+# not confusing.
+#
+# The event `pgkit-self-dead` is dispatched by markSelfDead in
+# hub_control.py; the listener is page-scoped and additive so it
+# cannot conflict with any existing wb_client banner.
+_FALLBACK_BANNER_JS = r"""
+(function installFallbackBanner() {
+  if (window.__pgkitSelfDeadBannerInstalled) return;
+  window.__pgkitSelfDeadBannerInstalled = true;
+
+  function makeBanner() {
+    var b = document.createElement("div");
+    b.id = "__pgkitSelfDeadBanner";
+    b.style.cssText = (
+      "display:none;position:fixed;top:0;left:0;right:0;" +
+      "z-index:2147483647;background:#3a1212;color:#ffb0bc;" +
+      "padding:10px 16px;text-align:center;" +
+      "font:700 12px/1.4 'JetBrains Mono','Fira Code',monospace;" +
+      "letter-spacing:0.04em;border-bottom:2px solid #ff5a69;" +
+      "box-shadow:0 2px 12px rgba(0,0,0,0.6);"
+    );
+    b.textContent = (
+      "This workbench's server has stopped.  "
+      + "The page cannot update.  Restart the workbench process "
+      + "and reload this tab."
+    );
+    return b;
+  }
+
+  function show() {
+    var existing = document.getElementById("__pgkitSelfDeadBanner");
+    if (existing) { existing.style.display = "block"; return; }
+    var b = makeBanner();
+    (document.body || document.documentElement).appendChild(b);
+    b.style.display = "block";
+  }
+
+  // Attach as soon as <body> exists.  A no-op if markSelfDead never
+  // fires; a visible banner the moment it does.
+  if (document.body) {
+    window.addEventListener("pgkit-self-dead", show);
+  } else {
+    document.addEventListener("DOMContentLoaded", function () {
+      window.addEventListener("pgkit-self-dead", show);
+    });
+  }
+})();
+"""
+
+
 def render():
     return (
         "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n"
@@ -222,8 +384,11 @@ def render():
         + WB_BODY
         + HUB_MANAGE_UI_BODY
         + "<script>\n\"use strict\";\n"
-        + HUB_CONTROL_JS   + "\n"
-        + HUB_MANAGE_UI_JS + "\n"
-        + WB_CLIENT_JS + "\n</script>\n"
+        + HUB_CONTROL_JS            + "\n"
+        + HUB_MANAGE_UI_JS          + "\n"
+        + _WIRE_LIVENESS_PROBE_JS   + "\n"
+        + WB_CLIENT_JS              + "\n"
+        + _FALLBACK_BANNER_JS       + "\n"
+        + "</script>\n"
         "</body>\n</html>\n"
     )

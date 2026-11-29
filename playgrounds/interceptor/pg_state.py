@@ -69,15 +69,21 @@ Two independent server-owned flags mirrored on `board`:
     immediately (matching the old paste path) and outpaint runs
     defer to the daemon's publish.
 
-  · `board.autoRun` — when true, incoming tasks are processed
-    immediately on intake by a background thread instead of sitting
-    queued.  Auto-run respects `_CAPTURE_MODE` (so auto-run +
-    capture = auto-capture; auto-run + no-capture = auto-paste).
+  · `board.autoRun` — when true (default), incoming tasks are
+    processed immediately on intake by a background thread instead
+    of sitting queued.  Auto-run respects `_CAPTURE_MODE` (so
+    auto-run + capture = auto-capture; auto-run + no-capture =
+    auto-paste).  The default-on reflects the interceptor's core
+    use case: review the prepared canvas, then let the run happen
+    without a second click.  Users who want to edit before running
+    uncheck it.
 
 Both are synced to the server via `/intercept/set_modes` on toggle
 and mirrored back via the poll loop.  Server is authoritative; the
-client is display+control.  See `interceptor_server.py`'s
-"AUTO-RUN" and "Capture mode" docstrings.
+client is display+control.  `board.autoRun` starts `true` so the
+checkbox renders checked immediately at boot; the server's value
+takes over on the first poll (~200 ms).  See
+`interceptor_server.py`'s "AUTO-RUN" and "Capture mode" docstrings.
 
 CAPTURE MODE / CANVAS PREVIEW
 =============================
@@ -222,8 +228,15 @@ export const board = {
   pendingLocalRuns:    new Set(),
   // Server-owned mode flags, mirrored here for the panel.  See this
   // module's docstring, "MODES".
+  //
+  // `autoRun` starts `true` to match the server default
+  // (`interceptor_server._AUTO_RUN = True`), so the checkbox renders
+  // checked immediately at boot — before the first poll (~200 ms)
+  // arrives to confirm.  If a user (or another tab) has changed the
+  // server-side value between restarts, the first poll corrects the
+  // checkbox within one tick.
   captureMode:         false,
-  autoRun:             false,
+  autoRun:             true,
   // Canvas preview state for captures.  `previewedCaptureIdx` is -1
   // while showing the input canvas, or an index into
   // selectedItem.captured while previewing a captured image at full

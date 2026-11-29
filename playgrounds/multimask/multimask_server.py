@@ -1,15 +1,16 @@
 """HTTP routes for the multimask playground.
 
-  POST /state               set (from browser) or get (from node)
-  POST /version             version only (for IS_CHANGED)
-  POST /mask                fetch a mask by hash; transformed by
-                            inpaint's crop frame if available
-  POST /export_graph        build the API-format JSON
-  POST /fetch_history       fetch the last ComfyUI run
-  POST /import_masks        fetch selected mask or paint layer(s)
-  POST /krita_status        daemon reachable?
-  POST /active_state        daemon comfy_status
-  POST /resource_image      resolve a spec to a PNG data URL
+  POST /state                  set (from browser) or get (from node)
+  POST /version                version only (for IS_CHANGED)
+  POST /mask                   fetch a mask by hash; transformed by
+                               inpaint's crop frame if available
+  POST /export_graph           build the API-format JSON
+  POST /fetch_history          fetch the last ComfyUI run
+  POST /import_masks           fetch selected mask or paint layer(s)
+  POST /krita_status           daemon reachable?
+  POST /active_state           daemon comfy_status
+  POST /resource_image         resolve a spec to a PNG data URL
+  POST /playground_reregister  single-shot re-register with the daemon
 
 The image enters the browser exclusively via `/resource_image`
 (called by autosync and the panel's `Refresh @thecanvas` button).
@@ -21,6 +22,26 @@ manual refresh cover every install path those buttons provided.
 The shared daemon_route_handlers() factory's import_image handler —
 used internally by resource_image for source="active" — covers the
 composite-fetch path.
+
+REGISTRATION
+============
+Multimask registers with the daemon as `multimask` with one layer
+slot `@thecanvas`, exactly like outpaint and inpaint do.  This gives
+the user a Playgrounds row in the docker where a source can be
+picked for multimask independently of inpaint.  See
+`pg_autosync.py`'s module docstring for the resolved SLOT_ID used by
+the poller.
+
+Earlier versions of this playground did not register and instead
+read inpaint's `@thecanvas` selector directly.  That made multimask
+impossible to configure from the docker — no widget row existed for
+it — and stopped working whenever inpaint was not running.  The
+current form gives each playground its own independent `@thecanvas`
+slot, matching the pre-existing inpaint/outpaint precedent.
+
+The push channels (`paste.applied`, `canvas.pushed`) are daemon-level
+events that fire regardless of which playground owns which
+`@thecanvas` slot — see PUSH CHANNELS below.
 
 MASK TRANSFORM
 ==============
@@ -70,8 +91,8 @@ poll cadence instead of via push.
 `set_browser_hub(hub)` must be called once, before
 `start_canvas_subscriber()`, so the subscriber has somewhere to
 forward to.  `multimask_playground.py` does both — it creates a
-`pgkit.remote_hub.Hub`, passes it to `kit_serve(hub=...)` so the
-`/remote` WebSocket endpoint uses it, and calls `set_browser_hub`
+`pgkit.remote_hub.Hub`, passes it to `serve_playground(hub=...)` so
+the `/remote` WebSocket endpoint uses it, and calls `set_browser_hub`
 with the same instance.  This is the same wiring shape inpaint
 uses; see `playgrounds/inpaint/inpaint_server.py`'s module
 docstring, CANVAS_PUSH SUBSCRIBER.
@@ -92,20 +113,33 @@ from PIL import Image
 
 from pgruntime import event_bus
 from pgruntime.daemon_routes import daemon_route_handlers
+from pgruntime.daemon_registry import reregister_handler
 from pgruntime.ports import port_for, base_url_for
+
+
+PLAYGROUND_ID   = "multimask"
+PLAYGROUND_NAME = "Multimask"
+PLAYGROUND_PORT = port_for(PLAYGROUND_ID)
+
+LAYER_SLOTS = [
+    {
+        "id": "@thecanvas",
+    },
+]
+
+SLOT_ID = "@thecanvas"
+
+COMFY_URL = os.environ.get("COMFYUI_URL", "http://127.0.0.1:8188").rstrip("/")
+
+INPAINT_URL = os.environ.get(
+    "MULTIMASK_INPAINT_URL", base_url_for("inpaint"),
+).rstrip("/")
 
 
 _state_lock = threading.Lock()
 _state     = None
 _masks     = {}
 _version   = ""
-
-PLAYGROUND_PORT = port_for("multimask")
-COMFY_URL = os.environ.get("COMFYUI_URL", "http://127.0.0.1:8188").rstrip("/")
-
-INPAINT_URL = os.environ.get(
-    "MULTIMASK_INPAINT_URL", base_url_for("inpaint"),
-).rstrip("/")
 
 
 # Crop-frame cache — one query per second at most.
@@ -132,9 +166,9 @@ def set_browser_hub(hub) -> None:
     through.  Must be called once, before `start_canvas_subscriber()`.
 
     `multimask_playground.py` creates a `Hub()` instance, passes it
-    to `kit_serve(hub=...)` (so the `/remote` WS endpoint uses it),
-    and calls this with the same instance.  See the module docstring,
-    PUSH CHANNELS.
+    to `serve_playground(hub=...)` (so the `/remote` WS endpoint uses
+    it), and calls this with the same instance.  See the module
+    docstring, PUSH CHANNELS.
     """
     global _browser_hub
     _browser_hub = hub
@@ -305,6 +339,12 @@ def handle_state(payload):
 def handle_version(_payload):
     with _state_lock:
         return {"success": True, "version": _version}
+
+
+handle_playground_reregister = reregister_handler(
+    PLAYGROUND_ID, PLAYGROUND_NAME, PLAYGROUND_PORT,
+    layer_slots=LAYER_SLOTS,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -852,15 +892,16 @@ _h = daemon_route_handlers()
 
 
 ROUTES = {
-    "/state":              handle_state,
-    "/version":            handle_version,
-    "/mask":               handle_mask,
-    "/export_graph":       handle_export_graph,
-    "/fetch_history":      handle_fetch_history,
-    "/import_masks":       _h["import_masks"],
-    "/krita_status":       _h["krita_status"],
-    "/active_state":       _h["active_state"],
-    "/resource_image":     _h["resource_image"],
+    "/state":                  handle_state,
+    "/version":                handle_version,
+    "/mask":                   handle_mask,
+    "/export_graph":           handle_export_graph,
+    "/fetch_history":          handle_fetch_history,
+    "/import_masks":           _h["import_masks"],
+    "/krita_status":           _h["krita_status"],
+    "/active_state":           _h["active_state"],
+    "/resource_image":         _h["resource_image"],
+    "/playground_reregister":  handle_playground_reregister,
 }
 
 RAW_ROUTES = {}

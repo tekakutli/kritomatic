@@ -4,7 +4,36 @@ otherwise updates existing cards in place, skipping the focused
 input so the user's typing is never stomped.
 
 State-change callbacks are routed through a small hook the bindings
-module installs, to avoid a circular import."""
+module installs, to avoid a circular import.
+
+SYNC DEDUP
+==========
+`syncAreaList` is called from `draw()` in `pg_dispatch.js` on every
+click, keyboard selection, and action button — which is a lot of
+no-op invocations when the area model hasn't changed (e.g. a
+canvas click that only changes `selectedAreaId`, which the panel
+does NOT reflect: `.areaCard` has no `.selected` class).  A content
+signature gates both `_rebuild` and `_updateInPlace` — if nothing
+the panel actually displays has changed, the DOM is left untouched.
+
+The signature covers everything any card's DOM depends on:
+
+    · `board.imageHash`       — empty-state message
+    · `area.id`               — `card.dataset.id` + swatch colour
+    · `area.name`             — nameInput.value
+    · `area.prompt`           — prompt.value
+    · `area.useTagger`        — tagger.checked
+    · `area.mask.w`, `area.mask.h` — dims label
+
+`areaColorById(area.id)` is a pure function of the id, so it does not
+need its own slot.  Order changes require an id change (ids are
+unique), so the id sequence captures reordering too.
+
+`pgkitNotifyEntities()` fires unconditionally — selection propagates
+through the `areas` level's `selected()` callback even when the panel
+DOM is unchanged.  See `pg_panel_bindings.js`'s
+`pgkitRegisterLevel("areas", ...)`.
+"""
 
 PANEL_LISTS_JS = r"""
 import { board, areaColorById } from "./pg_state.js";
@@ -17,6 +46,10 @@ import { pgkitNotifyEntities } from "./pgkit/remote_client.js";
 let _focusedAreaId = null;
 let _focusedField  = null;
 
+// Content signature — see module docstring, SYNC DEDUP.
+// `null` on first call so the initial build always runs.
+let _lastAreaListSig = null;
+
 // Debounced state-sync hook, installed by pg_panel_bindings
 let _stateChangeHook = null;
 export function setStateChangeHook(fn) { _stateChangeHook = fn; }
@@ -25,9 +58,31 @@ function _onChange() {
   pgkitNotifyEntities();
 }
 
+function _listSig() {
+  const parts = [board.imageHash || ""];
+  for (const a of board.areas) {
+    parts.push(
+      a.id,
+      a.name,
+      a.prompt,
+      a.useTagger ? "1" : "0",
+      a.mask.w || 0,
+      a.mask.h || 0,
+    );
+  }
+  return parts.join("|");
+}
+
 export function syncAreaList() {
   const list = document.getElementById("areaList");
   if (!list) return;
+
+  const sig = _listSig();
+  if (_lastAreaListSig !== null && sig === _lastAreaListSig) {
+    pgkitNotifyEntities();
+    return;
+  }
+  _lastAreaListSig = sig;
 
   if (_focusedAreaId) _updateInPlace(list);
   else                _rebuild(list);

@@ -16,7 +16,7 @@ space is active.
 
 DISPATCH_JS = r"""
 import {
-  canvas, board,
+  canvas, board, view,
   screenToImage, fittedImageRect,
   clampPan, zoomAt, resetView,
   _scheduleDrawView,

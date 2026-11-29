@@ -1,5 +1,6 @@
 """Panel handlers: task selection, prompt textarea, overlay toggles,
-poll loop, Run / Discard, capture-mode toggle, captured-image actions.
+poll loop, Run / Discard, mode toggles (capture, auto-run),
+captured-image actions.
 
 Run sends `comfy_resume_intercepted` to the daemon.  In capture mode,
 the daemon returns raw images which the panel stores for manual Send.
@@ -7,8 +8,7 @@ In normal mode, the server auto-Sends each captured entry immediately
 (daemon pastes into the active Krita document) and the Captured
 section also populates so the user can preview or re-Send.  Outpaint
 workflows in normal mode keep the old behavior (daemon publishes to
-the outpaint playground) and do NOT populate the Captured section —
-see `interceptor_server.handle_run` for the mode detection.
+the outpaint playground) and do NOT populate the Captured section.
 
 Discard sends `comfy_discard_intercepted`, which just drops the
 pending record from the daemon's `_intercepted_batches`.
@@ -17,9 +17,7 @@ Capture-related actions:
 
   · `_previewCapturedAction(idx)` — fetch b64, load Image, set
     `board.previewedCaptureIdx` / `board.previewedCaptureImg`,
-    `fitView()`, `_scheduleDraw()`.  The canvas shows the captured
-    image at full size; overlays are suppressed (see
-    pg_state.py's CANVAS PREVIEW).
+    `fitView()`, `_scheduleDraw()`.
 
   · `_showSourceAction()` — clear preview state, re-fit, redraw.
 
@@ -29,16 +27,35 @@ Capture-related actions:
 
   · `_deleteCapturedAction(idx)` — POST /intercept/delete_captured;
     the entry is removed from the interceptor's list (no daemon
-    call).  Preview state is adjusted (cleared if the deleted entry
-    was previewed, decremented if it was before the previewed one).
+    call).  Preview state is adjusted.
 
-  · The `captureMode` checkbox toggles `board.captureMode`; the mode
-    is read at Run time.
+MODE TOGGLES
+============
+Both the capture-mode and auto-run checkboxes are server-owned.  On
+toggle, the client:
+  1. Updates `board.captureMode` / `board.autoRun` optimistically.
+  2. Fires `interceptSetModes(newAutoRun, newCaptureMode)` — one
+     request carries both, so a rapid double-toggle still ends up in
+     a coherent state.
+  3. Trusts the poll to reconcile any drift (the server response on
+     the next list refresh updates `board` again).
+
+The poll loop's `_refreshList` reads `res.auto_run` and
+`res.capture_mode` from the response and updates `board`; the next
+`syncPanelFields` call mirrors it onto the checkboxes (skipping the
+focused one).  This handles multi-tab sync and server-side state
+changes.
+
+`captureMode` is ALSO passed to `/intercept/run` in `_runAction`, so
+a toggle-then-Run race resolves in the client's favour — the client
+sends whatever state the checkbox was in when the user clicked.
+Auto-run doesn't have this option (no client input at intake), so
+it uses the server-side value, which the toggle handler keeps in
+sync via `interceptSetModes`.
 
 The poll loop refreshes the task list every 2 s while the tab is
 visible.  The `_consecutivePollFailures` counter is the same
-warn-streak pattern used by the old interceptor: silence the first
-two failures, warn on the third, and re-warn every ten after that.
+warn-streak pattern used by the old interceptor.
 
 PROMPT OVERRIDES PER TASK
 =========================
@@ -48,84 +65,32 @@ task's user-typed multimask area prompts.  Both are restored on
 task selection so switching back to a task after editing another
 one preserves the edits.
 
+For auto-run tasks, `promptOverrides` is empty (no user edits were
+possible) — the run used the workflow's original prompt.
+
 OVERLAY TOGGLES
 ===============
 Three checkboxes in the Canvas section: selection, context,
 multimask.  Selection and context default OFF; multimask defaults ON
-when a snapshot exists.  See `pg_base.py`'s module docstring.
+when a snapshot exists.
 
 Toggle flips use `_scheduleDrawView` — canvas-only.  The panel state
-does not react to overlay toggles: the checkboxes are DOM-driven,
-the tint layers are canvas-driven, and no field in
-`syncPanelFields` reads `showSelection` / `showContext` /
-`showMultimask`.  Using `_scheduleDraw` there would schedule a
-guaranteed-no-op panel sync per click for zero benefit.
+does not react to overlay toggles.
 
 Task selection, task list refresh, and Run/Discard remain on
-`_scheduleDraw` — those changes actually touch panel state (task
-list highlight, task info text, payload / result lines, multimask
-area cards, controlnets list, captured grid).
+`_scheduleDraw`.
 
-IMAGE PRELOADING
-================
-`_selectTask` warms the browser's image cache for every blob the
-canvas or the panel will show:
-
-  · canvas, selection, context    — decoded via `getCachedImage` so
-                                    the initial `fitView()` and the
-                                    first overlay paint don't stall
-                                    on decode.
-  · multimask masks               — same `getCachedImage` path;
-                                    they're drawn as tint overlays on
-                                    `#overlayCanvas`.
-  · controlnets thumbnails        — loaded as bare `new Image()`
-                                    instances with the same data URL
-                                    the panel's `<img>` tags will use.
-                                    The `new Image()` is discarded;
-                                    the load fires the browser's URL
-                                    cache so the `<img>` tag paints
-                                    instantly when the panel renders
-                                    the row.
-  · captured-image thumbnails     — fetched on-demand by
-                                    `_syncCapturedSection` when the
-                                    panel renders the grid; the same
-                                    URL is cached by the browser so
-                                    the first click-preview is a
-                                    cache hit if the user has looked
-                                    at the thumbnail.
-
-PENDING LOCAL RUNS — SEE ALSO `pg_state.py`'s "PENDING LOCAL RUNS"
-==================================================================
+PENDING LOCAL RUNS
+==================
 `_runAction` and `_discardAction` add the selected task's id to
 `board.pendingLocalRuns` *before* firing their fetch, and remove it
-after the post-fetch refresh completes.  `effectiveStatus(task)`
-(exported from `pg_state.js`) reports any tracked task as
-`"running"`, so the buttons disable immediately and stay disabled
-even if the user re-selects the task before the next poll confirms
-the server's status flip.
+after the post-fetch refresh completes.  See `pg_state.py`'s
+"PENDING LOCAL RUNS" and "MODES" sections.
 
-The task id is removed from `pendingLocalRuns` only *after* the
-post-fetch refresh completes, not before.  That ordering closes the
-otherwise-possible window where the refresh has not yet updated
-`board.tasks[tid].status` and a `_scheduleDraw` triggered by some
-other event (a hover, a selection change) would re-enable the
-buttons against the stale `"queued"` state.
-
-CAPTURE MODE TOGGLE
-===================
-`#captureMode` is a plain checkbox.  `board.captureMode` mirrors its
-state; user toggles write `board.captureMode = checked` and stop.
-The panel is NOT re-rendered on toggle — capture mode affects what
-happens on the NEXT Run, not the current panel state.  A remote
-setter via `pgkitRegisterField("intercept.capture_mode", ...)`
-updates `board.captureMode` and the DOM checkbox (unless focused).
-
-Captured images and their preview state are cleared on task switch
-by `_selectTask`, because `board.previewedCaptureIdx` indexes into
-`selectedItem.captured` — a stale index from a previous task would
-point at an unrelated entry (or out-of-range).  Clearing is
-unconditional on task switch; the user can always re-click a
-thumbnail on the new task.
+Auto-run is NOT gated by `pendingLocalRuns` — the server sets status
+to `running` synchronously before spawning the background thread, so
+the next poll sees the correct status.  `effectiveStatus` falls
+through to `task.status` for auto-run tasks.
 """
 
 PANEL_BINDINGS_JS = r"""
@@ -135,6 +100,7 @@ import {
 import { syncPanelFields } from "./pg_panel_fields.js";
 import {
   interceptList, interceptItem, interceptRun, interceptDiscard,
+  interceptSetModes,
   interceptSendCaptured, interceptDeleteCaptured, interceptCapturedImage,
 } from "./pg_client.js";
 import { fitView } from "./pg_view.js";
@@ -166,6 +132,20 @@ async function _refreshList() {
     return;
   }
   _consecutivePollFailures = 0;
+
+  // Server-owned mode flags — mirror them.  See the module docstring,
+  // MODE TOGGLES.  If the user is actively toggling, the checkbox
+  // change handler already updated board.* optimistically, and the
+  // pending POST will land shortly; the next poll will reflect
+  // whatever the server decided.  Brief transient disagreement is
+  // fine — the checkbox only shows the newest state when not focused
+  // (see syncPanelFields).
+  if (typeof res.auto_run === "boolean") {
+    board.autoRun = res.auto_run;
+  }
+  if (typeof res.capture_mode === "boolean") {
+    board.captureMode = res.capture_mode;
+  }
 
   const prevStatus = {};
   for (const [tid, t] of Object.entries(board.tasks)) {
@@ -241,12 +221,7 @@ export async function _selectTask(taskId) {
     fitView();
   }
 
-  // Preload controlnet thumbnails.  These are drawn by DOM <img>
-  // tags in the panel, not by the canvas, so they don't go through
-  // getCachedImage.  Fire one bare `new Image()` per b64 with the
-  // same data URL the <img> tag will use; the load warms the
-  // browser's decoded-image cache so the panel's first paint of the
-  // row doesn't flash blank.  The Image() instance is discarded.
+  // Preload controlnet thumbnails.
   if (item.controlnets && item.controlnets.images) {
     for (const b64 of Object.values(item.controlnets.images)) {
       if (typeof b64 !== "string" || !b64) continue;
@@ -262,10 +237,7 @@ export async function _selectTask(taskId) {
 
 /* ============================================================
    Run / Discard
-   ============================================================
-   See this module's "PENDING LOCAL RUNS" docstring section and
-   pg_state.py's corresponding section for the full rationale of
-   the `board.pendingLocalRuns` add/remove ordering. */
+   ============================================================ */
 
 async function _runAction() {
   const tid = board.selectedTaskId;
@@ -287,7 +259,7 @@ async function _runAction() {
   flashStatus(
     board.captureMode
       ? "Interceptor: capturing\u2026"
-      : "inpainting\u2026",
+      : "Interceptor: running\u2026",
     ""
   );
 
@@ -313,7 +285,7 @@ async function _runAction() {
     flashStatus((res.message || "done") + timing, "ok");
   } else {
     flashStatus(
-      "inpaint failed: " + (res.message || "unknown"), "bad",
+      "run failed: " + (res.message || "unknown"), "bad",
     );
   }
 
@@ -362,6 +334,20 @@ async function _discardAction() {
     board.pendingLocalRuns.delete(tid);
     _scheduleDraw();
   }
+}
+
+/* ============================================================
+   Mode toggle handlers
+   ============================================================
+   Both checkboxes trigger a single interceptSetModes call carrying
+   both flags, so a rapid double-toggle ends up coherent.  Server is
+   authoritative; the poll reconciles any drift.  See the module
+   docstring, MODE TOGGLES. */
+
+function _syncModesToServer() {
+  // Fire-and-forget.  `board` already reflects the new state; the
+  // poll (or the response, if we awaited it) would confirm.
+  interceptSetModes(board.autoRun, board.captureMode).catch(() => {});
 }
 
 /* ============================================================
@@ -460,8 +446,6 @@ export async function _deleteCapturedAction(idx) {
     board.previewedCaptureIdx -= 1;
   }
 
-  // Refresh item — the server has a fresh `captured` list without
-  // the deleted entry.  `_scheduleDraw` re-renders the panel.
   await _refreshItem(tid);
   _scheduleDraw();
 }
@@ -478,6 +462,7 @@ export function installPanelBindings() {
   const showCtxCb     = document.getElementById("showContext");
   const showMmCb      = document.getElementById("showMultimask");
   const captureModeCb = document.getElementById("captureMode");
+  const autoRunCb     = document.getElementById("autoRun");
   const showSourceBtn = document.getElementById("showSourceBtn");
 
   if (runBtn)     runBtn.addEventListener("click", _runAction);
@@ -493,7 +478,7 @@ export function installPanelBindings() {
     });
   }
 
-  // Overlay toggles: canvas-only.  See the module docstring.
+  // Overlay toggles: canvas-only.
   if (showSelCb) {
     showSelCb.checked = !!board.showSelection;
     showSelCb.addEventListener("change", () => {
@@ -516,12 +501,19 @@ export function installPanelBindings() {
     });
   }
 
-  // Capture-mode toggle: affects what the NEXT Run does, not the
-  // current panel state.  No re-render needed on toggle.
+  // Mode toggles: server-owned state, sync on change.
   if (captureModeCb) {
     captureModeCb.checked = !!board.captureMode;
     captureModeCb.addEventListener("change", () => {
       board.captureMode = !!captureModeCb.checked;
+      _syncModesToServer();
+    });
+  }
+  if (autoRunCb) {
+    autoRunCb.checked = !!board.autoRun;
+    autoRunCb.addEventListener("change", () => {
+      board.autoRun = !!autoRunCb.checked;
+      _syncModesToServer();
     });
   }
 
@@ -579,6 +571,7 @@ pgkitRegisterField("intercept.capture_mode", {
     if (el && document.activeElement !== el) {
       el.checked = board.captureMode;
     }
+    _syncModesToServer();
   },
   meta: {
     kind: "bool",
@@ -587,8 +580,25 @@ pgkitRegisterField("intercept.capture_mode", {
   },
 });
 
+pgkitRegisterField("intercept.auto_run", {
+  get: () => !!board.autoRun,
+  set: (v) => {
+    board.autoRun = !!v;
+    const el = document.getElementById("autoRun");
+    if (el && document.activeElement !== el) {
+      el.checked = board.autoRun;
+    }
+    _syncModesToServer();
+  },
+  meta: {
+    kind: "bool",
+    label: "Auto-run mode",
+    visible: false,
+  },
+});
+
 pgkitRegisterAction("action.run", {
-  label: "Inpaint", scope: "global", run: _runAction,
+  label: "Run", scope: "global", run: _runAction,
   meta: { variant: "primary" },
 });
 pgkitRegisterAction("action.discard", {

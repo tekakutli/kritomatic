@@ -11,55 +11,49 @@ multimask) the per-area prompts, and clicks Run.  This playground
 calls `comfy_resume_intercepted` on the daemon, which submits the
 prepared graph, polls to completion, and downloads the result.
 
-Two modes determine what happens to the downloaded images:
+Two independent modes determine what happens to the downloaded
+images AND when the generation is triggered:
 
-  · **Normal mode** (capture_mode=False).  For **inpaint** workflows,
-    the interceptor always requests the daemon's capture path
-    (capture_mode=True on `comfy_resume_intercepted`), stores the raw
-    images as captured entries, then immediately auto-Sends each
-    captured entry — resulting in the same visible outcome as the
-    old (pre-capture) paste path: layers pasted into the active Krita
-    document, result line "pasted N layer(s)".  The Captured section
-    also populates, so the user can preview or re-Send at will.  For
-    **outpaint** workflows (DESTINATION=playground or legacy
-    OUTPAINT=True), the interceptor passes capture_mode=False to the
-    daemon, which publishes the raw output to the outpaint playground
-    via `outpaint_result` events — preserving the old outpaint
-    behavior.  Outpaint workflows therefore do NOT populate the
-    Captured section in normal mode.
+  · **Auto-run** (`_AUTO_RUN`).  When enabled, incoming tasks are
+    processed immediately on intake by a background thread — no
+    manual Run click needed.  When disabled (default), tasks sit
+    queued until the user clicks Run.
 
-  · **Capture mode** (capture_mode=True).  Regardless of workflow
-    type, the interceptor requests capture from the daemon and does
-    NOT auto-Send.  The user reviews the captures in the Captured
-    section and Sends individually (repeatable, each Send creates a
-    new layer).  Captures the user never sends simply live in the
-    interceptor's task state until the 30-min GC sweeps the task.
+  · **Capture mode** (`_CAPTURE_MODE`).  When enabled, the daemon
+    returns raw images to be stored in the Captured section, and the
+    user Sends them individually (repeatable).  When disabled, the
+    server auto-Sends every capture immediately (visible outcome
+    matches the old paste path).  Outpaint workflows ignore capture
+    mode and always publish to the outpaint playground in normal
+    mode — see "Capture mode" below.
 
-The `paste_config` used for Sends (both auto and manual) comes from
-the interceptor's task payload (snapshotted at intake time via
-`_post_intake`'s `paste_config` field).  A change to the workflow's
-paste settings between intake and Send does not retroactively affect
-an existing capture — same "what you reviewed is what runs" contract
-that applies to the prompt override.
+Both modes are server-owned.  The client mirrors them via the poll
+loop and toggles them via `/intercept/set_modes`.  This is required
+for auto-run (the server needs to know the mode without any client
+input at intake time) and simplifies capture-mode state to a single
+source of truth.
 
 Routes
 ======
     POST /intercept/intake            daemon → here: new intercepted task
-    POST /intercept/list              browser poll: summary of all tasks.
+                                      (auto-runs immediately if enabled)
+    POST /intercept/list              browser poll: summary of all tasks,
+                                      plus current mode state
+                                      (`auto_run`, `capture_mode`).
                                       Also cross-references the daemon's
                                       live `intercepted_batches` registry
                                       to mark locally-queued tasks as
                                       `expired` when the daemon's 15-min
                                       intercept timeout has swept them.
-                                      See "Task expiry" below.
     POST /intercept/item              browser: full task body incl. payload
     POST /intercept/run               browser → daemon: push multimask state,
-                                      then resume generation (capture or
-                                      capture-and-auto-send per mode)
+                                      then resume generation
     POST /intercept/discard           browser → daemon: drop the batch
     POST /intercept/cancel            daemon → here (best-effort): user
                                       clicked Cancel-All in the docker;
                                       drop the task
+    POST /intercept/set_modes         browser: toggle auto_run and/or
+                                      capture_mode (server state)
     POST /intercept/send_captured     browser → daemon: paste a single
                                       captured image into the active doc
     POST /intercept/delete_captured   browser: remove one entry from the
@@ -170,8 +164,8 @@ playground's per-hash route, which auto-transforms to the prepared
 crop.  Overlaying them on `canvas_b64` at 1:1 is aligned.
 
 `payload.params` includes `DESTINATION` (and/or `OUTPAINT`) when the
-originating workflow declared them, which is how `handle_run`
-detects an outpaint workflow at Run time.
+originating workflow declared them, which is how the run path
+detects an outpaint workflow.
 
 `paste_config` is used by the capture-mode Send path and by the
 normal-mode auto-send path; it snapshots the workflow's `[paste]`
@@ -181,10 +175,11 @@ reviewer saw.
 Multimask push-on-run
 =====================
 The only piece of state the interceptor pushes to a service OTHER
-than the daemon is the multimask area prompts.  On `/intercept/run`:
+than the daemon is the multimask area prompts.  On every run
+(manual or auto), the flow is:
 
-    1. Build an updated state from the snapshot with the browser's
-       per-area prompt edits applied.
+    1. Build an updated state from the snapshot with any per-area
+       prompt edits applied.
     2. POST `{"op": "set", "state": <updated>}` to `<multimask_url>/state`.
        **No `masks` field** — multimask's `_masks` dict keeps its
        originals, so `/mask` re-transforms correctly at ComfyUI
@@ -197,19 +192,35 @@ the user (or another tab) changed multimask between intercept and
 Run, the snapshot still wins, matching "what you reviewed is what
 runs".
 
+For auto-run, there ARE no per-area prompt edits (the user never got
+a chance to review), so `area_prompts` is empty and step 2 pushes
+the snapshot back unchanged.  Same rationale — the snapshot is
+authoritative.
+
 If step 2 fails (multimask unreachable, `/state` rejected), the run
 aborts before the daemon is called.  The local task flips to `error`
-so the user can retry.  This is safer than submitting a run whose
-multimask state disagrees with what was displayed.
+so the user can retry.
 
 Capture mode
 ============
-When `/intercept/run` carries `capture_mode: true`, the interceptor
-always asks the daemon for captures and does NOT auto-Send.  When
-`capture_mode: false`, it asks the daemon for captures (for inpaint
-workflows) or lets the daemon handle outpaint publishes (for
-outpaint workflows), and — for inpaint — auto-Sends every captured
-entry immediately.
+When capture mode is on, the daemon returns the raw images as
+`data.captured`.  The interceptor stores them on the task and does
+NOT auto-Send.  The user Sends from the Captured section.
+
+When capture mode is off:
+  · For inpaint workflows, the interceptor still requests captures
+    from the daemon, then auto-Sends every captured entry
+    immediately (visible outcome matches the old paste path).
+  · For outpaint workflows, the interceptor passes capture_mode=False
+    to the daemon and lets it publish to the outpaint playground
+    via `outpaint_result` events.  No captures stored; the Captured
+    section stays empty.
+
+The inpaint/outpaint distinction is read from the task's
+`payload.params` (`DESTINATION` wins if present; else `OUTPAINT`).
+Mirroring the daemon's routing logic here keeps the two in sync
+without the interceptor needing to know more about the workflow
+than the intake payload tells it.
 
 Captured entries are stored on the task (`_TASKS[tid]["captured"]`)
 as a list of `{hash, b64, width, height, name, node_id}`.  Only the
@@ -218,13 +229,6 @@ the b64s are fetched lazily via `/intercept/captured_image`.  This
 avoids shipping several megabytes of base64 on every 2-second poll
 and every task switch.
 
-The user's captured entries are property of the interceptor, NOT the
-daemon: the daemon has already popped the batch at resume time, so
-`comfy_cancel` cannot touch them, and the 15-minute daemon sweep is
-irrelevant.  The interceptor's own `_gc` removes them after 30 min
-of terminal status, which is the only way a captured image is lost
-(other than the user clicking ×).
-
 Controlnets — DISPLAY ONLY
 ==========================
 Unlike multimask, the controlnets snapshot is **read-only**.  The
@@ -232,46 +236,65 @@ interceptor does NOT push any state back to the controlnets
 playground before resume: controlnet chain configuration (which
 ControlNets, strength, start, end) and enable flags live in the
 workflow file plus `/state.apply_enabled`, and are treated as
-workflow authority, not per-run intent.  A user who wants to change
-them does so in the controlnets playground before intercepting.
+workflow authority, not per-run intent.
 
 The `controlnets` sibling is stored on intake and returned as part of
 `/intercept/item`, so the panel can display the list of preprocessed
-images with their titles, dimensions, and thumbnail previews.  This
-is the "what will the workflow consume" review that makes intercept
-mode useful for controlnet workflows.
+images with their titles, dimensions, and thumbnail previews.
+
+Auto-run
+========
+`_AUTO_RUN` is a server-owned boolean toggled by the client's
+auto-run checkbox via `/intercept/set_modes`.  When true, every
+`handle_intake` spawns a background thread calling `_do_run` with
+default parameters (no prompt override, no area-prompt edits, and
+capture_mode = current `_CAPTURE_MODE`).
+
+The thread is daemon-scoped and joined to the pgkit server's
+lifetime (module-level, dies with the process).  It logs at start
+and finish; failures are caught and reflected in the task status
+(the same failure modes as manual Run).
+
+Only NEW intakes auto-run.  Existing queued tasks stay queued — the
+user must Run or Discard them manually.  This is intentional: the
+toggle's effect is per-intake, and the user can flip it off without
+stranding in-flight batches.
 
 Timeouts
 ========
-`handle_run` blocks for the full generation duration — the daemon's
-`comfy_resume_intercepted` internally polls the proxy to completion,
-typically 20–60 s but potentially up to the poll timeout (180 s).
-The browser's fetch long-polls against this handler, so the pgkit
-server's socket stays open the whole time.  In normal mode, the
-auto-send loop adds one `comfy_paste_captured` call per captured
-image (each a fast localhost round-trip, ~10–50 ms); the total for a
-4-image run is well under a second.
+The manual `/intercept/run` handler blocks for the full generation
+duration — the daemon's `comfy_resume_intercepted` internally polls
+the proxy to completion, typically 20–60 s but potentially up to the
+poll timeout (180 s).  The browser's fetch long-polls against this
+handler.
+
+Auto-run does not long-poll: `handle_intake` returns immediately
+after queueing the task and spawning the thread.  The client's
+2-second poll sees the status flip queued → running → done as the
+thread progresses.
+
+In normal mode, the auto-send loop adds one `comfy_paste_captured`
+call per captured image (each a fast localhost round-trip, ~10–50 ms);
+the total for a 4-image run is well under a second.
 
 Failure modes
 =============
-- Daemon unreachable at resume: `handle_run` returns `{success:
-  false, message: "<error>"}`; the local task flips to `error`.
-- Daemon says "batch expired or unknown" (swept between intake and
-  resume): same — local task flips to `error`.
+- Daemon unreachable at resume: local task flips to `error`.
+- Daemon says "batch expired or unknown": same — local task flips
+  to `error`.
 - Multimask push fails: same — local task flips to `error` with the
   push error as the message.  The daemon is not called.
-- Individual auto-send failure in normal mode: the captures are
-  stored, so the task is `done` with a partial-success message
-  ("Pasted M/N"); the user can re-Send the failed captures from the
-  Captured section.
-- All auto-sends fail in normal mode: the task is `done` (captures
-  are safe) with the message "Captured N but none pasted — check
-  Captured section".
+- Individual auto-send failure in normal mode: captures are stored,
+  task is `done` with "Pasted M/N"; user can re-Send the failed
+  ones.
+- All auto-sends fail: task is `done` (captures are safe) with
+  "Captured N but none pasted".
 - Capture-mode Send fails (`comfy_paste_captured` raises, active
   document is None): `handle_send_captured` returns
-  `{success: false, message: "<error>"}`.  The captured entry is
-  NOT removed — the user can retry, or fix the active document and
-  retry.
+  `{success: false, message}`.  The captured entry is NOT removed
+  — the user can retry.
+- Auto-run thread crashes unexpectedly: caught in `_run_async`'s
+  try/except, task flips to `error` with a diagnostic message.
 """
 
 from __future__ import annotations
@@ -292,6 +315,11 @@ _TASKS: dict = {}
 _LOCK = threading.Lock()
 _GC_MAX_AGE_SEC = 1800   # 30 min
 
+# Server-owned mode state.  Client mirrors both via the poll loop and
+# toggles them via /intercept/set_modes.  Read/written under _LOCK.
+_AUTO_RUN = False
+_CAPTURE_MODE = False
+
 
 def _log(msg):
     print(f"[interceptor] {msg}", flush=True)
@@ -303,9 +331,7 @@ def _gc():
     Terminal states are `done`, `error`, `cancelled`, and `expired`.
     `expired` was added when `handle_list` started cross-referencing
     the daemon's live `intercepted_batches` registry (see the module
-    docstring, "Task expiry") — a task that the daemon has swept gets
-    flipped to `expired` locally and is then eligible for the same
-    time-based collection the other terminal states use.
+    docstring, "Task expiry").
 
     `queued` and `running` are never collected here: the only path to
     a terminal state for a queued task is Run, Discard, Cancel, or
@@ -316,8 +342,7 @@ def _gc():
     `done` tasks that still have captured entries are collected like
     any other `done` task — the captures live on the task itself, so
     they go with it.  The interceptor's UI never promises permanence
-    for captures; the user's opportunity window is 30 min after Run,
-    matching the normal intercept task lifetime.
+    for captures; the user's opportunity window is 30 min after Run.
     """
     now = time.time()
     with _LOCK:
@@ -354,29 +379,23 @@ def handle_intake(payload):
     daemon's batch_id; storing it verbatim here means the two task
     lists are the same set of keys and reconciliation is trivial.
 
-    The `multimask` sibling (when present) carries the snapshot the
-    daemon captured at intercept time: URL, state metadata, and the
-    transformed mask b64s per area.  Stored as-is so `/intercept/item`
-    can return it to the browser and `/intercept/run` can push edited
-    prompts back to `<url>/state`.
+    If `_AUTO_RUN` is on, this handler spawns a background thread to
+    process the task immediately, and returns without waiting.  The
+    client's poll sees status flip queued → running → done.  Otherwise
+    the task sits `queued` until the user clicks Run.
 
-    The `controlnets` sibling (when present) carries the same shape
-    for controlnet workflows: URL, state metadata, and transformed
-    image b64s per entry.  Stored as-is so `/intercept/item` can
-    return it to the browser.  Unlike multimask, no push-back happens
-    on Run — controlnet config is workflow authority.
+    The `multimask` and `controlnets` siblings (when present) are
+    stored verbatim so `/intercept/item` can return them to the
+    browser and `/intercept/run` can push edited multimask prompts
+    back to `<url>/state`.
 
     `payload.params` includes `DESTINATION` / `OUTPAINT` when the
-    workflow declared them; `handle_run` reads these to decide
-    whether an inpaint run should auto-send captures or an outpaint
-    run should defer to the daemon's publish path.
+    workflow declared them; `_do_run` reads these to decide whether
+    to auto-send captures or defer to the daemon's outpaint publish.
 
     `payload.paste_config` is stored verbatim so the capture-mode
     Send path and the normal-mode auto-send path can pass it to
     `comfy_paste_captured` later without any daemon round-trip.
-
-    `captured` starts empty for every new task; capture mode appends
-    to it on a successful `/intercept/run`.
     """
     payload = payload or {}
     task_id = payload.get("task_id")
@@ -460,13 +479,29 @@ def handle_intake(payload):
             "captured": [],
             "result":  None,
             "message": "",
+            "auto_run": False,
         }
+        auto_run_now = _AUTO_RUN
+        auto_capture = _CAPTURE_MODE
+        if auto_run_now:
+            _TASKS[task_id]["auto_run"] = True
+
     _gc()
     _log(f"intake {task_id[:8]} from {source_label!r}"
          + (f" (multimask: {len((mm_state or {}).get('areas') or [])} area(s))"
             if mm_state is not None else "")
          + (f" (controlnets: {len((cn_state or {}).get('controlnets') or [])} entr(ies))"
-            if cn_state is not None else ""))
+            if cn_state is not None else "")
+         + (" [auto-run]" if auto_run_now else ""))
+
+    if auto_run_now:
+        threading.Thread(
+            target=_run_async,
+            args=(task_id, None, {}, auto_capture),
+            name=f"interceptor-autorun-{task_id[:8]}",
+            daemon=True,
+        ).start()
+
     return {"success": True, "task_id": task_id}
 
 
@@ -475,37 +510,24 @@ def handle_intake(payload):
 # ---------------------------------------------------------------------------
 
 def handle_list(_payload):
-    """Return a summary of every tracked task.
+    """Return a summary of every tracked task plus the current mode
+    state.
 
     Cross-references the daemon's live `intercepted_batches` registry
     to detect tasks the daemon has swept (15-minute intercept timeout)
-    and marks them `expired` locally.  Without this, the panel would
-    show a stale `queued` status for a task the daemon has forgotten,
-    and the user would only discover the expiry when clicking Run
-    failed with `"batch expired or unknown"` — accurate but 15-minutes-
-    late and confusing.
+    and marks them `expired` locally.  Only `queued` tasks are
+    flipped — `done` tasks with captured entries are NEVER flipped to
+    `expired` (captures belong to the interceptor).
 
-    Only `queued` tasks are flipped.  `done` tasks with captured
-    entries are NEVER flipped to `expired`, even though the daemon
-    has already forgotten them by design (the batch was popped at
-    resume time).  Captures belong to the interceptor; the daemon's
-    registry has never known about them.
-
-    `comfy_status` internally calls the daemon's
-    `_sweep_expired_intercepts`, so each interceptor poll also keeps
-    the daemon's own sweep current within the interceptor's 2-second
-    poll cadence, much tighter than the daemon's 300-second sweep
-    thread.
+    `auto_run` / `capture_mode` are the server-owned mode flags.  The
+    client mirrors them via the poll loop; toggles go through
+    `/intercept/set_modes`.
 
     A daemon-unreachable response is treated as "unknown" and does
     NOT mass-expire tasks — a transient blip must not falsely retire
-    every queued task.  The next poll after the daemon comes back
-    will detect real expiry.
+    every queued task.
     """
     # Ask the daemon which intercept batches it still considers alive.
-    # The daemon's `intercepted_batches` field is the authoritative
-    # list; any local `queued` task whose `task_id` is not in it has
-    # been swept.
     daemon_responded = False
     daemon_ids: set = set()
     try:
@@ -545,11 +567,17 @@ def handle_list(_payload):
                 "has_multimask": t.get("multimask_state") is not None,
                 "has_controlnets": t.get("controlnets_state") is not None,
                 "captured_count": len(t.get("captured") or []),
+                "auto_run":      bool(t.get("auto_run")),
             }
             for t in sorted(_TASKS.values(),
                             key=lambda x: -x["received_at"])
         ]
-    return {"success": True, "tasks": tasks}
+        return {
+            "success": True,
+            "tasks": tasks,
+            "auto_run": _AUTO_RUN,
+            "capture_mode": _CAPTURE_MODE,
+        }
 
 
 def handle_item(payload):
@@ -566,6 +594,7 @@ def handle_item(payload):
             "payload":      t["payload"],
             "result":       t["result"],
             "message":      t["message"],
+            "auto_run":     bool(t.get("auto_run")),
         }
         # Multimask snapshot is a sibling, mirroring the intake shape.
         if t.get("multimask_state") is not None:
@@ -576,8 +605,7 @@ def handle_item(payload):
             }
         else:
             item["multimask"] = None
-        # Controlnets snapshot, same pattern.  Display-only —
-        # interceptor never pushes state back to controlnets.
+        # Controlnets snapshot, same pattern.  Display-only.
         if t.get("controlnets_state") is not None:
             item["controlnets"] = {
                 "url":    t.get("controlnets_url"),
@@ -587,10 +615,7 @@ def handle_item(payload):
         else:
             item["controlnets"] = None
         # Captured images — strip b64s from the response.  The client
-        # fetches b64s one at a time via /intercept/captured_image
-        # when rendering thumbnails, and only when the user previews
-        # one.  This keeps /intercept/item lightweight even for
-        # tasks with many captures.
+        # fetches b64s one at a time via /intercept/captured_image.
         captured_public = []
         for entry in (t.get("captured") or []):
             captured_public.append({
@@ -605,7 +630,35 @@ def handle_item(payload):
 
 
 # ---------------------------------------------------------------------------
-#  Paste-captured helper (shared by handle_run's auto-send and
+#  Mode toggle
+# ---------------------------------------------------------------------------
+
+def handle_set_modes(payload):
+    """Toggle auto_run and/or capture_mode (server-owned state).
+
+    Both fields are optional; omitted fields leave the current value
+    unchanged.  The response echoes the resulting state so the client
+    can update its mirror without waiting for the next poll (though
+    the poll also returns the state, so a missed echo self-heals).
+
+    No side effects on existing tasks.  Auto-run only affects future
+    intakes; existing queued tasks stay queued.  Capture mode affects
+    future runs (manual or auto).
+    """
+    global _AUTO_RUN, _CAPTURE_MODE
+    payload = payload or {}
+    with _LOCK:
+        if "auto_run" in payload:
+            _AUTO_RUN = bool(payload["auto_run"])
+        if "capture_mode" in payload:
+            _CAPTURE_MODE = bool(payload["capture_mode"])
+        state = {"auto_run": _AUTO_RUN, "capture_mode": _CAPTURE_MODE}
+    _log(f"set_modes: {state}")
+    return {"success": True, **state}
+
+
+# ---------------------------------------------------------------------------
+#  Paste-captured helper (shared by _do_run's auto-send and
 #  handle_send_captured)
 # ---------------------------------------------------------------------------
 
@@ -613,26 +666,14 @@ def _do_paste_captured(task, entry):
     """Call the daemon's comfy_paste_captured for one captured entry.
 
     Used by both `handle_send_captured` (explicit user Send) and
-    `handle_run`'s auto-send path (normal mode).  Takes the task dict
-    and one captured entry directly, so it works without holding the
-    task lock and without an index.
+    `_do_run`'s auto-send path.  Takes the task dict and one captured
+    entry directly, so it works without holding the task lock and
+    without an index.
 
-    The layer name is set to `"{paste_config.name or 'Interceptor'}
+    The layer name is `"{paste_config.name or 'Interceptor'}
     ({hash[:8]})"` — the hash suffix disambiguates different captures
     from the same task while keeping multiple sends of the same
     capture identifiably related in the layer tree.
-
-    Failure modes:
-      · No `crop_bounds` on the task (should never happen — the
-        daemon's intake payload always carries them).  Returns
-        `success: false` with a clear message.
-      · Daemon rejects the paste (no active doc, bad b64, paste
-        raises inside `paste_result`).  Returns `success: false`
-        with the daemon's message.
-
-    Returns `{success, message, layer_names, output_count}` — same
-    shape as the daemon's `comfy_paste_captured` response, plus
-    nothing extra.
     """
     paste_config = dict(task["payload"].get("paste_config") or {})
     base_name = paste_config.get("name") or "Interceptor"
@@ -673,67 +714,39 @@ def _do_paste_captured(task, entry):
 
 
 # ---------------------------------------------------------------------------
-#  Run — push multimask state, then resume daemon (capture + optional
-#  auto-send)
+#  Core run logic (shared by manual Run and auto-run)
 # ---------------------------------------------------------------------------
 
-def handle_run(payload):
-    """Push updated multimask state (if any), then resume the daemon.
+def _do_run(task_id, prompt_override, area_prompts, capture_mode):
+    """Execute one intercepted task end-to-end.
 
-    Blocks for the full generation duration.  The browser's fetch is a
-    long-poll against this handler.
+    Called from two places:
+      · `handle_run` — the browser's manual Run (blocking; the fetch
+        long-polls until this returns).
+      · `_run_async` — the auto-run background thread (fire-and-forget;
+        the intake handler already returned).
 
-    Multimask state push happens FIRST and is FATAL on failure: if the
-    workflow uses `MultiAreaConditioning`, its node pulls from
-    multimask at ComfyUI execution time.  If we cannot make multimask's
-    state match the snapshot the user reviewed, we must not submit
-    anything — the alternative is a run with mismatched masks or
-    prompts.
+    `prompt_override`, `area_prompts`, and `capture_mode` are explicit
+    parameters (not read from a payload) so the two callers can supply
+    them however they want — manual Run reads them from the browser's
+    request, auto-run uses defaults (`None`, `{}`, and `_CAPTURE_MODE`
+    respectively).
 
-    `area_prompts` in the request payload is `{area_id: prompt}`.  If
-    an area's prompt is not present, the snapshot's original is used.
-    The updated state is always pushed (even with no edits) so that
-    drift between intake and Run does not silently override the
-    reviewer's intent.
+    Pushes multimask state (FATAL on failure), calls the daemon's
+    `comfy_resume_intercepted`, handles the response per mode (capture
+    vs normal vs outpaint), and stores the task's terminal state.
 
-    `capture_mode` (the user's global toggle) determines what happens
-    to the downloaded images:
+    Returns a `{success, data, message}` dict — same shape as the
+    daemon's response (with `captured` stripped, `sent` and
+    `auto_sent` added for normal-mode runs, and `capture_mode` stripped
+    for capture-mode runs).
 
-      · capture_mode=True  — always capture from the daemon, store
-                             the captures, do NOT auto-Send.  The
-                             user Sends from the Captured section.
-
-      · capture_mode=False, inpaint workflow
-                           — also capture from the daemon, then
-                             auto-Send every captured entry
-                             immediately.  Visible outcome matches
-                             the old paste path; the Captured section
-                             also populates so the user can preview
-                             or re-Send.
-
-      · capture_mode=False, outpaint workflow
-                           — do NOT capture; let the daemon publish
-                             to the outpaint playground (old
-                             behavior).  No captures stored; the
-                             Captured section stays empty.
-
-    The inpaint/outpaint distinction is read from the task's
-    `payload.params` (`DESTINATION` wins if present; else `OUTPAINT`).
-    This is the same routing logic the daemon uses for its paste-vs-
-    outpaint branch; mirroring it here means the two stay in sync
-    without the interceptor having to know more about the workflow
-    than the intake payload tells it.
-
-    The `expired` status is rejected here just like `done` and
-    `error`: the daemon has already dropped the batch, so calling
+    The `expired` status is rejected just like `done` and `error`: the
+    daemon has already dropped the batch, so calling
     `comfy_resume_intercepted` would fail with the same message.
-    Surfacing the rejection at `handle_run` keeps the panel's status
-    consistent with the daemon's state without a round trip.
+    Surfacing the rejection here keeps the panel's status consistent
+    with the daemon's state without a round trip.
     """
-    payload = payload or {}
-    task_id = payload.get("task_id")
-    area_prompts = payload.get("area_prompts") or {}
-    capture_mode = bool(payload.get("capture_mode", False))
     if not isinstance(area_prompts, dict):
         area_prompts = {}
 
@@ -767,8 +780,6 @@ def handle_run(payload):
                 "globals": dict(mm_state.get("globals") or {}),
                 "areas": [dict(a) for a in (mm_state.get("areas") or [])],
             }
-
-    prompt_override = payload.get("prompt")
 
     # ---- Multimask push (before resume) ----
     if mm_url and mm_state is not None:
@@ -808,7 +819,7 @@ def handle_run(payload):
              f"({len(areas)} area(s))")
 
     # ---- Resume daemon ----
-    _log(f"run {task_id[:8]} user_capture={capture_mode} "
+    _log(f"run {task_id[:8]} capture={capture_mode} "
          f"is_outpaint={is_outpaint} "
          f"daemon_capture={should_capture_in_daemon} "
          f"prompt={(prompt_override or '')[:40]!r}")
@@ -915,6 +926,58 @@ def handle_run(payload):
 
 
 # ---------------------------------------------------------------------------
+#  Manual Run — blocking wrapper around _do_run
+# ---------------------------------------------------------------------------
+
+def handle_run(payload):
+    """Browser's manual Run — long-polls `_do_run`.
+
+    `capture_mode` is still read from the request (not from
+    `_CAPTURE_MODE`) so that a toggle-then-Run race resolves in the
+    client's favour: the client sends whatever state the checkbox was
+    in when the user clicked.  Auto-run uses the server-side
+    `_CAPTURE_MODE` (see `_run_async`) because there is no client
+    input at intake time.
+    """
+    payload = payload or {}
+    task_id = payload.get("task_id")
+    area_prompts = payload.get("area_prompts") or {}
+    capture_mode = bool(payload.get("capture_mode", False))
+    if not isinstance(area_prompts, dict):
+        area_prompts = {}
+    prompt_override = payload.get("prompt")
+    return _do_run(task_id, prompt_override, area_prompts, capture_mode)
+
+
+# ---------------------------------------------------------------------------
+#  Auto-run thread
+# ---------------------------------------------------------------------------
+
+def _run_async(task_id, prompt_override, area_prompts, capture_mode):
+    """Auto-run thread target — fire-and-forget wrapper around _do_run.
+
+    Catches any exception so a bug in `_do_run` cannot crash the
+    thread silently; on exception, the task flips to error with a
+    diagnostic message.  (Normally `_do_run` handles its own failures
+    and sets status appropriately — this is defense in depth.)
+    """
+    try:
+        res = _do_run(task_id, prompt_override, area_prompts, capture_mode)
+        _log(f"auto-run {task_id[:8]} finished: "
+             f"{res.get('message', '') or '(no message)'}")
+    except Exception as e:
+        import traceback
+        print("[interceptor] auto-run raised:", flush=True)
+        traceback.print_exc()
+        _log(f"auto-run {task_id[:8]} raised: {e}")
+        with _LOCK:
+            t = _TASKS.get(task_id)
+            if t is not None:
+                t["status"] = "error"
+                t["message"] = f"auto-run raised: {e}"
+
+
+# ---------------------------------------------------------------------------
 #  Discard
 # ---------------------------------------------------------------------------
 
@@ -926,6 +989,10 @@ def handle_discard(payload):
     handler can always call it without checking.  No multimask or
     controlnets interaction — discard means "do not run", so no state
     is pushed.
+
+    Auto-run tasks are typically not discardable (they flip from
+    queued to running almost instantly), but the guard is the same
+    as before — status must be exactly `queued`.
     """
     task_id = (payload or {}).get("task_id")
     with _LOCK:
@@ -962,8 +1029,7 @@ def handle_cancel(payload):
     Note: `done` tasks with captured entries are NOT affected by
     cancel.  The daemon has already popped the batch at resume time,
     so `comfy_cancel` never finds it and never invokes this handler
-    for such a task.  Captures are the interceptor's property; the
-    user must delete them via the panel.
+    for such a task.
     """
     task_id = (payload or {}).get("task_id")
 
@@ -1001,10 +1067,8 @@ def handle_send_captured(payload):
     permits duplicate layer names).  The captured entry is NOT
     popped after the send: repeat-sending is a design goal.
 
-    Thin wrapper over `_do_paste_captured`, which is also used by
-    `handle_run`'s auto-send path.  The wrapper exists to do the
-    index lookup and logging under the lock; the actual daemon call
-    happens outside the lock.
+    Thin wrapper over `_do_paste_captured`.  The index lookup happens
+    under the lock; the actual daemon call happens outside the lock.
     """
     payload = payload or {}
     task_id = payload.get("task_id")
@@ -1037,8 +1101,7 @@ def handle_delete_captured(payload):
     """Remove one captured entry from the interceptor's local list.
 
     No daemon call — the daemon has no record of captured entries;
-    they are entirely interceptor-side state (created by
-    `handle_run` when captures are returned).  The deletion is
+    they are entirely interceptor-side state.  The deletion is
     immediate and irreversible; the user gets no undo.
     """
     payload = payload or {}
@@ -1097,6 +1160,7 @@ ROUTES = {
     "/intercept/run":              handle_run,
     "/intercept/discard":          handle_discard,
     "/intercept/cancel":           handle_cancel,
+    "/intercept/set_modes":        handle_set_modes,
     "/intercept/send_captured":    handle_send_captured,
     "/intercept/delete_captured":  handle_delete_captured,
     "/intercept/captured_image":   handle_captured_image,

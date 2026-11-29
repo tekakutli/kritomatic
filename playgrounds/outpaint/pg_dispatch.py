@@ -23,7 +23,7 @@ values.  Pan is not synced (it doesn't affect `/params`).
 
 DISPATCH_JS = r"""
 import {
-  canvas, board,
+  canvas, board, view,
   screenToImage, fittedImageRect,
   clampPan, zoomAt, resetView,
   beginAreaDrag, updateAreaDrag, endAreaDrag,

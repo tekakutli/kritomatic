@@ -1,48 +1,59 @@
 """Interceptor's panel body and CSS.
 
-Sections: Tasks, Selected task (with Mode toggle), Captured, Multimask
-areas, Controlnets, Canvas.
+Sections: Tasks, Selected task (with Mode toggles), Captured,
+Multimask areas, Controlnets, Canvas.
 
 The Selected task section shows the workflow name, params, crop
 bounds, and (if present) warnings from the daemon, plus the prompt
-textarea and the Run / Discard buttons.  After Run returns, the
-result line (pasted layers, timing) appears below the buttons.
+textarea, the Run / Discard buttons, and the Mode toggles (capture
+and auto-run).  After Run returns, the result line (pasted layers,
+timing, capture count) appears below the buttons.
 
-The Mode subsection toggles **capture mode**.  When capture mode is
-on, Run stores the raw results in the Captured section instead of
-pasting them into Krita or publishing to the outpaint playground.
-Send and Delete in that section act on individual entries.
+The Mode row carries two independent checkboxes:
 
-The Captured section is populated when capture mode returns images.
-Each card is a thumbnail with two actions below it: → (Send to the
-active Krita document; repeatable — each press creates a new layer
-with a hash-suffixed name) and × (delete from the captured list).
-Clicking the thumbnail body previews the capture at full size in the
-canvas; a "Show source" button appears at the bottom of the section
-so the user can return to the input canvas.  The section itself is
-hidden when `captured` is empty, so users who don't use capture mode
-never see it.
+  · **capture** — Run stores the raw results in the Captured section
+    instead of pasting them into Krita (or publishing to outpaint).
+    Send and Delete in that section act on individual entries.
+
+  · **auto-run** — incoming tasks are processed immediately on
+    intake instead of sitting queued.  Auto-run respects the current
+    capture setting: auto-run + capture = auto-capture (waits for
+    manual Send); auto-run + no-capture = auto-paste (inpaint) or
+    auto-publish (outpaint).  See `interceptor_server.py`'s
+    "Auto-run" docstring.
+
+The button is labeled "Run" (was "Inpaint").  The old name was a
+misnomer once DESTINATION / capture were added: the button fires
+inpaint *or* outpaint *or* capture depending on workflow and mode.
+"Run" matches the docker's terminology for the same conceptual
+action — the user clicked Run there to prepare-and-enqueue; here they
+click Run to review-and-generate.
+
+The Captured section is populated whenever captures exist (capture
+mode always; normal mode for inpaint workflows, since those are
+captured-then-auto-sent and the user might want to preview or
+re-Send).  Each card is a thumbnail with two actions below it: →
+(Send to the active Krita document; repeatable) and × (delete from
+the captured list).  Clicking the thumbnail body previews the capture
+at full size in the canvas; a "Show source" button appears at the
+bottom of the section so the user can return to the input canvas.
+The section is hidden when `captured` is empty, so users who don't
+use capture mode never see it.
 
 The Multimask areas section is populated when the daemon sends a
 multimask snapshot (i.e. the intercepted workflow uses a
 `MultiAreaConditioning` node).  Each area gets a card with a tinted
 swatch (same per-area colour scheme multimask itself uses), the
 area's name and dimensions, and an editable prompt textarea.  The
-edited prompts are pushed to multimask's `/state` by
-`interceptor_server.handle_run` before the daemon resumes, so
-`MultiAreaConditioning` sees exactly what the user reviewed.
+edited prompts are pushed to multimask's `/state` by the run path
+before the daemon resumes, so `MultiAreaConditioning` sees exactly
+what the user reviewed.
 
 The Controlnets section is populated when the daemon sends a
 controlnets snapshot (i.e. the intercepted workflow uses a
 `ControlNetsConditioning` node).  It is DISPLAY-ONLY — a read-only
 list of the preprocessed images with their titles, dimensions,
-enable state, and a small thumbnail preview of each.  Unlike
-multimask, nothing here is editable and nothing is pushed back to
-the controlnets playground: controlnet chain configuration and
-enable flags live in the workflow file plus
-`/state.apply_enabled` and are treated as workflow authority, not
-per-run intent.  A user who wants to change them does so in the
-controlnets playground before intercepting.
+enable state, and a small thumbnail preview of each.
 
 Overlay defaults
 ================
@@ -57,17 +68,12 @@ Three toggles live in the Canvas section:
 
 Selection and context default OFF: the canvas shows the raw
 prepared image unless the user opts in.  Multimask defaults ON when
-a snapshot is present, because seeing the area masks is the whole
-point of reviewing a multimask workflow.
+a snapshot is present.
 
-Overlays are suppressed while previewing a captured image — see
-the Captured section notes above.
+Overlays are suppressed while previewing a captured image.
 
 Controlnet thumbnails live in the panel, not on the canvas.  They
-are RGB images (depth maps, canny edges, pose skeletons), not masks
-— tint-overlay semantics do not apply.  The user gets a thumbnail
-per entry to confirm "these are the images the workflow will
-consume".
+are RGB images, not masks — tint-overlay semantics do not apply.
 
 CANVAS INTERACTION (hinted in the panel, implemented in
 `pg_dispatch.js`):
@@ -86,34 +92,22 @@ background so the image shows through, and `pointer-events: none`
 so all mouse input still lands on `#c` where the event handlers
 are attached.
 
-The `#overlayCanvas` selector has higher specificity than the
-shared `canvas { … }` rule in `pgkit/styles.py`, so
-`background: transparent` wins over the shared
-`background: #0a0e14`.  Without that override the overlay would be
-opaque dark and hide the image layer entirely.
-
 TASK STATUS COLOURS
 ===================
 Six statuses are rendered in `.taskStatus`:
 
     queued     #ffe600 (yellow)  waiting for the user
-    running    #ffc966 (orange)  Run in flight
-    done       #00e5ff (cyan)    pasted successfully
-    error      #d48590 (pink)    run failed (paste, multimask,
-                                 daemon, etc.)
+    running    #ffc966 (orange)  Run in flight (manual or auto)
+    done       #00e5ff (cyan)    completed successfully
+    error      #d48590 (pink)    run failed
     cancelled  #5a6774 (grey)    user chose not to run
     expired    #c8a878 (tan)     daemon swept the batch (15 min
-                                 intercept timeout).  Visible but
-                                 not alarming: the user did nothing
-                                 wrong, they just missed the window.
+                                 intercept timeout)
 
 `expired` was added when `handle_list` started cross-referencing
-the daemon's live `intercepted_batches` registry — see
-`interceptor_server.py`'s "Task expiry" docstring.  Without the
-dedicated colour the status falls through to the default grey,
-indistinguishable from `cancelled`.  Note that `done` tasks with
-captured entries are NEVER flipped to `expired`: captures belong
-to the interceptor, not the daemon.
+the daemon's live `intercepted_batches` registry.  `done` tasks with
+captured entries are NEVER flipped to `expired`: captures belong to
+the interceptor, not the daemon.
 """
 
 PG_CSS = r"""
@@ -268,7 +262,7 @@ PG_CSS = r"""
     cursor: pointer;
   }
 
-  /* ---- Captured (capture mode) ---- */
+  /* ---- Captured (capture mode / auto-sent) ---- */
   #capturedInfo {
     font-size:10px; color:#5a6774;
     line-height:1.5; margin-bottom:6px;
@@ -560,15 +554,18 @@ PG_PANEL_BODY = r"""
             <input type="checkbox" id="captureMode">
             capture
           </label>
+          <label class="check">
+            <input type="checkbox" id="autoRun">
+            auto-run
+          </label>
         </div>
         <div style="font-size:9px;color:#3d4756;margin-bottom:6px;
                     line-height:1.5;">
-          Capture: Run stores results in this panel instead of pasting
-          into Krita.  Use the Captured section below to Send or
-          Delete.
+          capture: Run stores results here instead of pasting into Krita<br>
+          auto-run: incoming tasks are processed immediately instead of queued
         </div>
         <div class="row" style="margin-top:8px;">
-          <button id="runBtn" disabled>Inpaint</button>
+          <button id="runBtn" disabled>Run</button>
           <button id="discardBtn" disabled>Discard</button>
         </div>
         <div id="resultInfo"></div>

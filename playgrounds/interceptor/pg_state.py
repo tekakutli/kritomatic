@@ -34,62 +34,57 @@ buffer regardless of whether the sig would have changed).
 The split exists to exploit disjoint change triggers:
 
   · Pan / zoom move every layer — both repaint (unavoidable).
-  · Overlay toggles (selection / context / multimask) touch only
-    the overlay — the raw image blit is skipped entirely.
-  · Poll refresh or task-status updates touch neither canvas —
-    `syncPanelFields` handles those, both sigs are unchanged, both
-    layers skip.
+  · Overlay toggles touch only the overlay.
+  · Poll refresh or task-status updates touch neither canvas.
   · Task switches change `_itemKey` in both sigs — both repaint once.
-  · Image load (asynchronous, after a task switch) flips
-    `loaded` from 0 to 1 in both sigs — both repaint once, then
-    the overlay's tint layers become drawable.
-  · Capture-mode preview toggles (user clicks a thumbnail) flip
-    `previewedCaptureIdx` in both sigs — both repaint once.  The
-    image sig picks up the new captured-image element; the overlay
-    sig picks up the "suppress overlays" state.
+  · Image load flips `loaded` from 0 to 1 in both sigs.
+  · Capture-mode preview toggles flip `previewedCaptureIdx` in both
+    sigs — both repaint once.
 
 `_scheduleDraw`      → full `draw()` (canvas + panel syncs).
 `_scheduleDrawView`  → `drawView()` only (canvas-only repaint).
-
-A pending `_scheduleDraw` upgrades a queued `_scheduleDrawView`;
-a pending view-only scheduler is a no-op if a full draw is already
-queued (the full draw calls `drawView` internally).
 
 PROMPT OVERRIDES
 ================
 `board.prompt` reflects the current textarea value.
 `board.promptOverrides` is a per-task-id dict of user-typed overrides
-so switching between tasks preserves each task's edit.  `_selectTask`
-in `pg_panel_bindings.js` restores the override (or the payload's
-original prompt if no override yet) on selection.
+so switching between tasks preserves each task's edit.
 
 `board.areaPromptOverrides` is the analogous per-task-id dict for
-per-area multimask prompts:
-`{task_id: {area_id: prompt}}`.  Edits to an area's prompt are
-written here; on Run they're shipped to the server, which pushes them
-to multimask before resuming.  Cleared on task switch.
+per-area multimask prompts.  Cleared on task switch.
 
 RESULTS
 =======
 `board.selectedItem.result` is the daemon's response data from a
-successful resume: `{batch_id, job_id, layer_names, output_count,
-timing, prompt_override_applied}`.  `syncPanelFields` in
-`pg_panel_fields.js` renders it below the Run / Discard buttons.
+successful resume.  `syncPanelFields` in `pg_panel_fields.js`
+renders it below the Run / Discard buttons.
 
-CAPTURE MODE
-============
-`board.captureMode` is the global toggle (per-session, not
-persisted).  When true, Run passes `capture_mode: true` to the
-server; the daemon returns captured entries; the panel renders them
-in the "Captured" section.
+MODES
+=====
+Two independent server-owned flags mirrored on `board`:
 
+  · `board.captureMode` — when true, Run stores raw results in the
+    Captured section instead of pasting; the user Sends manually.
+    When false (default), inpaint runs auto-send every capture
+    immediately (matching the old paste path) and outpaint runs
+    defer to the daemon's publish.
+
+  · `board.autoRun` — when true, incoming tasks are processed
+    immediately on intake by a background thread instead of sitting
+    queued.  Auto-run respects `_CAPTURE_MODE` (so auto-run +
+    capture = auto-capture; auto-run + no-capture = auto-paste).
+
+Both are synced to the server via `/intercept/set_modes` on toggle
+and mirrored back via the poll loop.  Server is authoritative; the
+client is display+control.  See `interceptor_server.py`'s
+"AUTO-RUN" and "Capture mode" docstrings.
+
+CAPTURE MODE / CANVAS PREVIEW
+=============================
 Captured entries are held on `board.selectedItem.captured` as a list
 of `{hash, width, height, name, node_id}` — metadata only, not b64s.
-Thumbnails fetch their b64s lazily via `interceptCapturedImage`.  See
-`pg_panel_fields.py` for the render logic.
+Thumbnails fetch their b64s lazily via `interceptCapturedImage`.
 
-CANVAS PREVIEW
-==============
 `board.previewedCaptureIdx` is `-1` while showing the input canvas,
 or an index into `selectedItem.captured` while previewing a captured
 image at full size.  `board.previewedCaptureImg` is the loaded Image
@@ -99,15 +94,10 @@ element for the previewed capture (set asynchronously by
 `currentFitRect` and `fitView` in `pg_view.js` respect the preview:
 when `previewedCaptureIdx >= 0` and `previewedCaptureImg` is loaded,
 they use the capture's natural dimensions; otherwise the source
-canvas's.  Overlays are suppressed while previewing a capture — the
-capture may be at a different resolution than the source crop frame
-(outpaint workflows), so overlay alignment is not guaranteed, and
-the visual noise is not wanted during preview anyway.  "Show source"
+canvas's.  Overlays are suppressed while previewing.  "Show source"
 clears both fields and re-fits to the source.
 
-The preview state is cleared on task switch by `_selectTask`; it
-survives normal draws (pan, zoom, poll updates) because nothing but
-an explicit "Show source" click or a task switch clears it.
+The preview state is cleared on task switch by `_selectTask`.
 
 MULTIMASK SNAPSHOT
 ==================
@@ -121,15 +111,13 @@ when the workflow has no `MultiAreaConditioning` node:
     }
 
 `board.showMultimask` gates the per-area tinted overlay in
-`pg_view_image.js`.  Default true when the snapshot exists — the
-masks are the whole point of reviewing a multimask workflow.
+`pg_view_image.js`.  Default true when the snapshot exists.
 
 PER-AREA COLOURS
 ================
 `areaColorById(id)` mirrors multimask's own colour logic: hash the
 area id to pick from `MASK_COLORS`.  Duplicated (rather than shared)
-so this playground has no import-time dependency on multimask; the
-list is stable and small.
+so this playground has no import-time dependency on multimask.
 
 PENDING LOCAL RUNS
 ==================
@@ -137,27 +125,19 @@ PENDING LOCAL RUNS
 `_runAction` / `_discardAction` for, and whose terminal status has
 not yet been confirmed by a list refresh.  `effectiveStatus(task)`
 returns `"running"` for any task in that set regardless of the
-task's last-polled status, so:
-
-  · The panel's Run / Discard buttons disable immediately on click
-    and stay disabled across the brief window between the click and
-    the server's status flip.  Without the set, re-selecting the
-    task during that window (against a stale poll cache) would
-    re-enable the buttons and a second click would reach
-    `handle_run`, which correctly returns `"task is running"` — a
-    graceful failure, but a visible flicker.
-
-  · The task-list row does not flip back to `"queued"` on the next
-    poll before the server has processed the request.
+task's last-polled status, so the panel's Run / Discard buttons
+disable immediately on click and stay disabled across the brief
+window between the click and the server's status flip.
 
 The set is in-process state only.  It never reaches the server,
 never mutates `board.tasks`, and is cleared in `_runAction` /
-`_discardAction`'s `finally` block after the post-run refresh.  The
-server side already flips `_TASKS[tid].status` to `"running"` under
-its lock before doing any work, so the local set is just a mirror of
-a fact the server has already committed to; the two cannot disagree
-except in the interval after the click and before the server's flip,
-which is exactly what the set exists to cover.
+`_discardAction`'s `finally` block after the post-run refresh.
+
+Auto-run does NOT add to this set — the server flips status to
+`running` synchronously under its lock before the background thread
+starts, so the next poll sees the correct status.  `effectiveStatus`
+falls through to `task.status` for auto-run tasks, which is exactly
+what we want.
 """
 
 STATE_JS = r"""
@@ -240,15 +220,16 @@ export const board = {
   // whose terminal status has not yet been confirmed by a list
   // refresh.  See this module's docstring, "PENDING LOCAL RUNS".
   pendingLocalRuns:    new Set(),
-  // Global capture-mode toggle.  Per-session; not persisted.  See
-  // this module's docstring, "CAPTURE MODE".
+  // Server-owned mode flags, mirrored here for the panel.  See this
+  // module's docstring, "MODES".
   captureMode:         false,
+  autoRun:             false,
   // Canvas preview state for captures.  `previewedCaptureIdx` is -1
   // while showing the input canvas, or an index into
   // selectedItem.captured while previewing a captured image at full
   // size.  `previewedCaptureImg` is the loaded Image element for the
   // previewed capture (set asynchronously by pg_panel_bindings.js).
-  // See this module's docstring, "CANVAS PREVIEW".
+  // See this module's docstring, "CAPTURE MODE / CANVAS PREVIEW".
   previewedCaptureIdx: -1,
   previewedCaptureImg: null,
 };
@@ -262,11 +243,10 @@ export const board = {
    immediately on click and stay disabled across the brief window
    between the click and the server's status flip.
 
-   Every UI consumer that renders or gates on a task's status reads
-   through this function, not `task.status` directly: the task-list
-   row, the info pane, the result line, and `syncPanelFields`'
-   button gating.  That is what keeps the panel consistent during
-   the window. */
+   Auto-run tasks are NOT added to `pendingLocalRuns` — the server
+   flips status to `running` before the background thread starts,
+   so the next poll sees the correct status and this function falls
+   through to it naturally. */
 
 export function effectiveStatus(task) {
   if (!task) return null;

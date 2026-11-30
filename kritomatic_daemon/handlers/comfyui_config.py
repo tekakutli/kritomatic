@@ -689,10 +689,7 @@ class ConfigCommands(AutoDispatchHandler):
                 )
                 fallback_keys.append(key)
 
-        # Validate against the current slot tables. Do NOT write
-        # _active_config — a concurrent comfy_panel_run must not
-        # overwrite another run's config, and a concurrent
-        # comfy_apply_config must not be visible to this run mid-flight.
+        # Validate against the current slot tables.
         config, err = self._validate_config(
             apply_args["resources"], apply_args["params"],
             apply_args["crop"], apply_args["paste"],
@@ -701,6 +698,39 @@ class ConfigCommands(AutoDispatchHandler):
         )
         if err is not None:
             return {"success": False, "message": err}
+
+        # Publish the validated config as the current active config.
+        #
+        # Why this is needed (this is the fix):
+        #
+        # The docker's Run click *cancels* the pending
+        # `comfy_apply_config_from_widgets` debounce — see
+        # `panel/docker.py::_on_action`, `key == "run"`.  That cancel
+        # is correct: the run command already carries the current
+        # widget values, so a duplicate apply would be redundant.
+        #
+        # But `comfy_generate` publishes state at batch registration
+        # and again in `finally`, and `ComfyUIHandler.execute()`
+        # publishes a third time after this method returns — all three
+        # read `parent._active_config`.  Without this assignment, a
+        # rapid edit-then-Run (debounce not yet fired) leaves
+        # `_active_config` at the pre-edit value.  The three state
+        # publishes then push that stale value through the panel
+        # description, and the docker's `PanelRenderer._sync_values`
+        # dutifully writes it back into every field that isn't
+        # focused — visually reverting the widget to the "save
+        # config" value even though the run itself used the fresh
+        # widget values.
+        #
+        # Safety under concurrency: two concurrent runs may race to
+        # write different configs here, but each run still uses its
+        # own config (passed as a kwarg to `comfy_generate`, never
+        # read from `_active_config`).  `_active_config` therefore
+        # only ever represents "the config the UI currently shows" —
+        # last writer wins, which is exactly what any other
+        # `comfy_apply_config` caller would produce.  The run's own
+        # correctness does not depend on the value written here.
+        parent._active_config = config
 
         gen_params: dict = {
             "timeout": params.get("timeout", 55.0),

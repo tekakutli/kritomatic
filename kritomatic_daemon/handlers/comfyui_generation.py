@@ -255,6 +255,7 @@ from .comfyui_paste import (
     record_used_layers,
     write_history_record,
     _publish_outpaint_result,
+    _explicit_primary_output_node_id,
 )
 from .comfyui_intercept import (
     InterceptCommands,
@@ -748,6 +749,7 @@ class NormalGenerationCommands(AutoDispatchHandler):
         graph = parent._active_workflow_graph
         resource_slots = parent._active_workflow_resource_slots
         param_slots = parent._active_workflow_param_slots
+        output_nodes = parent._active_workflow_output_nodes
         workflow_name = parent._active_workflow_name or "(unnamed)"
         config = params.get("config") or parent._active_config
 
@@ -798,6 +800,12 @@ class NormalGenerationCommands(AutoDispatchHandler):
                 base_seed = int(time.time()) & 0xFFFFFFFF
 
         batch_id = params.get("_batch_id") or str(uuid.uuid4())
+
+        # Primary output node (from the entry-time snapshot, so a
+        # concurrent comfy_load cannot change the filter mid-run).
+        # None when the workflow has no @-titled SaveImage — in that
+        # case every output gets downloaded (backward compat).
+        primary_nid = _explicit_primary_output_node_id(output_nodes)
 
         # ----- fetch playground-owned param + control-param values -----
         #
@@ -1033,7 +1041,10 @@ class NormalGenerationCommands(AutoDispatchHandler):
                     })
                     continue
 
-                downloaded = download_outputs(proxy, terminal)
+                downloaded = download_outputs(
+                    proxy, terminal,
+                    primary_node_id=primary_nid,
+                )
                 if not downloaded:
                     record.run_records.append({
                         "seed": seed_i, "prompt_id": job_id,

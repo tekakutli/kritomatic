@@ -111,19 +111,45 @@ from .comfyui_types import _HISTORY_DIR
 #  Download
 # ---------------------------------------------------------------------------
 
-def download_outputs(proxy: ProxyV2, job: dict) -> list:
+# in comfyui_paste.py, right above download_outputs
+
+def _explicit_primary_output_node_id(output_nodes: dict) -> Optional[str]:
+    """Return the node id of the SaveImage whose `_meta.title` starts
+    with `@`, or None.
+
+    Unlike `get_primary_output_node_id` (from comfyui_inspect), this
+    does NOT fall back to the first SaveImage when none is marked.
+    Callers use the return value to decide whether to *filter* the
+    download set, and the auto-assigned fallback must not trigger
+    that filter — a legacy workflow with multiple SaveImage nodes and
+    no `@theoutput` marker should still download them all.
+    """
+    for nid, info in (output_nodes or {}).items():
+        if (isinstance(info, dict)
+                and str(info.get("title", "")).startswith("@")):
+            return nid
+    return None
+
+
+def download_outputs(proxy: ProxyV2, job: dict, *,
+                     primary_node_id: Optional[str] = None) -> list:
     """Pull every retrievable asset referenced by a terminal `Job` dict.
 
-    `job["outputs"]` is the proxy's list of outputs.  Each entry with a
-    non-`"temp"` type and a non-empty `id` gets its bytes fetched via
-    `proxy.download_asset`.  Failed downloads are silently skipped —
-    a partial download set is strictly better than an all-or-nothing
-    failure here, because the paste stage tolerates missing outputs.
+    When `primary_node_id` is set, only outputs whose `node_id` matches
+    it are downloaded.  The caller derives that id from a `@`-titled
+    SaveImage node (the `@theoutput` convention); it is `None` when the
+    workflow has no `@`-titled node, in which case all outputs are
+    downloaded (backward compat).
     """
     real_outputs = [
         o for o in (job.get("outputs") or [])
         if o.get("type") and o["type"] != "temp" and o.get("id")
     ]
+    if primary_node_id:
+        real_outputs = [
+            o for o in real_outputs
+            if o.get("node_id") == primary_node_id
+        ]
     downloaded = []
     for out in real_outputs:
         try:

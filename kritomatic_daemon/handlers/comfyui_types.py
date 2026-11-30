@@ -338,7 +338,8 @@ class InterceptedBatch:
                  multimask_masks: Optional[dict] = None,
                  controlnets_url: Optional[str] = None,
                  controlnets_state: Optional[dict] = None,
-                 controlnets_images: Optional[dict] = None):
+                 controlnets_images: Optional[dict] = None,
+                 primary_output_node_id: Optional[str] = None):
         self.batch_id = batch_id
         self.workflow_name = workflow_name
         now = time.time()
@@ -366,3 +367,4 @@ class InterceptedBatch:
         self.controlnets_url = controlnets_url
         self.controlnets_state = controlnets_state
         self.controlnets_images = dict(controlnets_images or {})
+        self.primary_output_node_id = primary_output_node_id

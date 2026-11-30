@@ -8,18 +8,31 @@ inpaint's `inpaint_playground.py`.
 
 PLAYGROUND IDENTITY
 ===================
-`PLAYGROUND_ID`, `PLAYGROUND_NAME`, `PLAYGROUND_PORT`, and
-`LAYER_SLOTS` live in `rmbg_server.py` so the server can answer
-`/version` and `/playground_reregister` without importing this
-module (avoids a cycle).  Re-imported here under the same
-names for backward-compat with anything reading them off
-`rmbg_playground`.
+`PLAYGROUND_ID`, `PLAYGROUND_NAME`, `PLAYGROUND_PORT`,
+`LAYER_SLOTS`, and `PARAM_SLOTS` live in `rmbg_server.py` so the
+server can answer `/version`, `/params`, and
+`/playground_reregister` without importing this module (avoids a
+cycle).  Re-imported here under the same names for backward-compat
+with anything reading them off `rmbg_playground`.
+
+PARAMETER INJECTION
+===================
+The registration passes `param_slots=PARAM_SLOTS` — the four
+`rmbg_mask_*` names — so the daemon's `_fetch_playground_params`
+knows to POST `/params` at generation time and merge the returned
+values into the workflow config.  This is the same "stealing"
+mechanism outpaint uses for its `OUTPAINT_*_PAD` / `APIv2` /
+`OUTPAINT` params; see `outpaint_server.py`'s PARAM VALUES
+section for the canonical pattern.  The `@thecontext` and
+`@theselection` layer slots have been retired in favor of these
+params — the workflow now builds its own mask from
+`rmbg_mask_x/y/w/h`.
 
 PUSH-CHANNEL WIRING
 ===================
 Creates a `pgkit.remote_hub.Hub`, passes it to both
 `kit_serve(hub=...)` (so `/remote` WS uses it) and
-`inpaint_server.set_browser_hub` (so the daemon-event subscriber
+`rmbg_server.set_browser_hub` (so the daemon-event subscriber
 can broadcast through it), then spawns the subscriber via
 `start_canvas_subscriber()`."""
 
@@ -51,6 +64,7 @@ PORT            = rmbg_server.PLAYGROUND_PORT
 PLAYGROUND_ID   = rmbg_server.PLAYGROUND_ID
 PLAYGROUND_NAME = rmbg_server.PLAYGROUND_NAME
 LAYER_SLOTS     = rmbg_server.LAYER_SLOTS
+PARAM_SLOTS     = rmbg_server.PARAM_SLOTS
 
 
 def descriptor():
@@ -78,13 +92,15 @@ def main():
     registered = playground_registry.register(
         PLAYGROUND_ID, PLAYGROUND_NAME, state_url, PORT,
         layer_slots=LAYER_SLOTS,
+        param_slots=PARAM_SLOTS,
         retry_s=30.0,
         log_prefix="rmbg",
     )
     if registered:
         print(
             f"  registered with daemon as {PLAYGROUND_ID!r} "
-            f"(slot(s): {[s['id'] for s in LAYER_SLOTS]})",
+            f"(slot(s): {[s['id'] for s in LAYER_SLOTS]}, "
+            f"params: {PARAM_SLOTS})",
             flush=True,
         )
     else:

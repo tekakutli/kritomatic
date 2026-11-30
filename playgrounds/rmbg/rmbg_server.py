@@ -3,19 +3,22 @@
 The playground is a state synchronizer and a pixel source for
 the daemon's rmbg workflow.  No rotation, no inpaint-specific
 logic — just full-canvas pixels, a boundary rect that says
-"where the non-transparent content lives", and a context rect
+"where the non-transparent content lives", and a mask rect
 that says "where to operate within that boundary".
 
 Routes
 ======
 
     POST /sync              update in-memory state
-                            (canvas_b64, selection_b64, boundary_*,
-                            context_*).  No Krita writes.
+                            (canvas_b64, boundary_*, context_*).
+                            No Krita writes.
+    POST /params            current rmbg_mask_* values, stolen by
+                            the daemon's `_fetch_playground_params`
+                            at generation time and merged into the
+                            workflow config before `prepare_workflow`.
     POST /resources         atomic fetch of prepare-time state
-                            `{frame, canvas, selection}`.
+                            `{frame, canvas}`.
     POST /canvas_b64        cached canvas blob
-    POST /selection_b64     cached selection blob
     POST /version           liveness probe for daemon registry sweep
     POST /playground_reregister  re-register with the daemon
     POST /crop_frame        authoritative crop frame the daemon
@@ -28,8 +31,47 @@ Routes
     POST /krita/resource_image resolve a {source, layer_name} spec
     POST /rebind_document   clear pinned target document
 
-CROP FRAME (THE KEY DIFFERENCE FROM INPAINT)
-============================================
+PARAM VALUES — rmbg_mask_*
+==========================
+`/params` is what makes the playground's "stealing" of the
+workflow params work end-to-end.  The daemon's
+`comfyui_generation._fetch_playground_params` POSTs here at
+generation time and merges the returned values into the config's
+`params` dict before calling `prepare_workflow`.  See
+`kritomatic_daemon/handlers/playgrounds.py`'s PARAM SLOTS for
+the registration side, and `outpaint_server.py`'s PARAM VALUES
+section for the canonical pattern this mirrors.
+
+The playground claims four params via PARAM_SLOTS:
+
+    rmbg_mask_x   context rectangle x, in full-image coords
+    rmbg_mask_y   context rectangle y, in full-image coords
+    rmbg_mask_w   context rectangle width
+    rmbg_mask_h   context rectangle height
+
+The client keeps `_context_state` current via `/sync` on every
+context-rectangle change (and on every `enabled` toggle).  When
+the context rectangle is **disabled**, `_context_state` carries
+the sentinel `w=0, h=0` — `handle_params` translates that into
+"the whole image is the mask rectangle":
+
+    rmbg_mask_x = 0
+    rmbg_mask_y = 0
+    rmbg_mask_w = canvas_w
+    rmbg_mask_h = canvas_h
+
+i.e. an imaginary context rectangle of the size of the whole
+image.  This is what lets the same workflow handle both
+"operate on the full canvas" and "operate on a sub-rect" without
+the daemon needing to special-case a null mask.
+
+The corresponding Primitive nodes should be hidden from the
+docker's Parameters section (their names are in PARAM_SLOTS),
+so the user cannot switch them off.  See
+`kritomatic_daemon/handlers/playgrounds.py`'s PARAM SLOTS.
+
+CROP FRAME
+==========
 The frame is `boundary ∩ context_rect` (when context is
 enabled) or `boundary` alone (when disabled).
 
@@ -52,6 +94,14 @@ NO ROTATION
 Frame always has `theta: 0`.  The daemon takes the non-rotated
 path unconditionally.  Inpaint's rotated-prepare code path is
 never exercised by rmbg's requests.
+
+NO @theselection
+================
+The old `@theselection` layer slot is gone.  Mask geometry is
+now expressed purely through the `rmbg_mask_*` params above —
+the workflow builds its own mask from those.  `@thecontext` is
+likewise gone; its role is subsumed by the same params.  The
+only remaining layer slot is `@thecanvas`.
 
 CANVAS_PUSH SUBSCRIBER
 ======================
@@ -94,10 +144,23 @@ PLAYGROUND_ID   = "rmbg"
 PLAYGROUND_NAME = "RMBG"
 PLAYGROUND_PORT = port_for(PLAYGROUND_ID)
 
+# Only `@thecanvas` remains as a layer slot.  `@thecontext` and
+# `@theselection` have been replaced by the `rmbg_mask_*` params
+# below.  See the module docstring, NO @theselection.
 LAYER_SLOTS = [
     {"id": "@thecanvas"},
-    {"id": "@thecontext",   "managed_by_playground": True},
-    {"id": "@theselection", "managed_by_playground": True},
+]
+
+# The parameter names the playground owns in the docker's
+# Parameters section.  The daemon's `_fetch_playground_params`
+# POSTs to `/params` at generation time and merges the returned
+# values into the config's `params` dict.  See the module
+# docstring, PARAM VALUES — rmbg_mask_*.
+PARAM_SLOTS = [
+    "rmbg_mask_x",
+    "rmbg_mask_y",
+    "rmbg_mask_w",
+    "rmbg_mask_h",
 ]
 
 
@@ -114,7 +177,6 @@ _state_lock = threading.Lock()
 _canvas_b64:    str = ""
 _canvas_w:      int = 0
 _canvas_h:      int = 0
-_selection_b64: str = ""
 _boundary_state: dict = {"x": 0, "y": 0, "w": 0, "h": 0}
 _context_state:  dict = {
     "enabled": False, "x": 0, "y": 0, "w": 0, "h": 0,
@@ -266,7 +328,58 @@ def handle_version(_payload) -> dict:
 handle_playground_reregister = reregister_handler(
     PLAYGROUND_ID, PLAYGROUND_NAME, PLAYGROUND_PORT,
     layer_slots=LAYER_SLOTS,
+    param_slots=PARAM_SLOTS,
 )
+
+
+# ---------------------------------------------------------------------------
+#  /params  — the "steal" endpoint
+# ---------------------------------------------------------------------------
+
+def handle_params(_payload) -> dict:
+    """Return the current rmbg_mask_* values.
+
+    See the module docstring, PARAM VALUES — rmbg_mask_*.  Reads
+    `_context_state` / `_canvas_w` / `_canvas_h` under `_state_lock`
+    so it never sees a half-written state.
+
+    When the context rectangle is enabled and valid (w > 0 and h > 0),
+    returns its bounds in full-image coords.  Otherwise — disabled,
+    or never drawn — returns the whole image bounds: the "imaginary
+    context rectangle of the size of the whole image" the workflow
+    treats as "operate on the full canvas".
+
+    The corresponding Primitive nodes in the workflow graph should
+    be named `rmbg_mask_x`, `rmbg_mask_y`, `rmbg_mask_w`,
+    `rmbg_mask_h`.  The daemon's merge filter drops any returned
+    name the graph does not declare, so this is safe for workflows
+    that predate the parameter-injection change.
+    """
+    with _state_lock:
+        canvas_w = _canvas_w
+        canvas_h = _canvas_h
+        ctx = dict(_context_state)
+
+    use_ctx = (
+        bool(ctx.get("enabled"))
+        and int(ctx.get("w", 0)) > 0
+        and int(ctx.get("h", 0)) > 0
+    )
+    if use_ctx:
+        values = {
+            "rmbg_mask_x": int(ctx["x"]),
+            "rmbg_mask_y": int(ctx["y"]),
+            "rmbg_mask_w": int(ctx["w"]),
+            "rmbg_mask_h": int(ctx["h"]),
+        }
+    else:
+        values = {
+            "rmbg_mask_x": 0,
+            "rmbg_mask_y": 0,
+            "rmbg_mask_w": int(canvas_w),
+            "rmbg_mask_h": int(canvas_h),
+        }
+    return {"success": True, "values": values}
 
 
 # ---------------------------------------------------------------------------
@@ -275,13 +388,12 @@ handle_playground_reregister = reregister_handler(
 
 def handle_sync(payload: dict) -> dict:
     global _canvas_b64, _canvas_w, _canvas_h
-    global _selection_b64, _boundary_state, _context_state
+    global _boundary_state, _context_state
 
     if not isinstance(payload, dict):
         return {"success": False, "message": "expected a JSON object"}
 
-    canvas_b64    = payload.get("canvas_b64")
-    selection_b64 = payload.get("selection_b64")
+    canvas_b64 = payload.get("canvas_b64")
 
     try:
         boundary = {
@@ -310,15 +422,12 @@ def handle_sync(payload: dict) -> dict:
         if canvas_b64:
             _canvas_b64 = canvas_b64
             _canvas_w, _canvas_h = _png_dims_from_b64(canvas_b64)
-        if selection_b64:
-            _selection_b64 = selection_b64
 
         _boundary_state = boundary
         _context_state  = context_state
 
     cached = []
-    if canvas_b64:    cached.append("canvas")
-    if selection_b64: cached.append("selection")
+    if canvas_b64: cached.append("canvas")
 
     _log(f"sync: cached {cached} "
          f"boundary={_boundary_state} context={_context_state}")
@@ -341,7 +450,6 @@ def handle_resources(_payload) -> dict:
         canvas_b64 = _canvas_b64 or None
         canvas_w = _canvas_w
         canvas_h = _canvas_h
-        selection_b64 = _selection_b64 or None
 
     canvas = None
     if canvas_b64 is not None:
@@ -351,42 +459,20 @@ def handle_resources(_payload) -> dict:
             "height": canvas_h,
         }
 
-    selection = None
-    if selection_b64 is not None:
-        selection = {
-            "b64": selection_b64,
-            "width": canvas_w,
-            "height": canvas_h,
-        }
-
     return {
         "success": True,
         "frame": frame,
         "canvas": canvas,
-        "selection": selection,
     }
 
 
 # ---------------------------------------------------------------------------
-#  /canvas_b64 and /selection_b64
+#  /canvas_b64
 # ---------------------------------------------------------------------------
 
 def handle_canvas_b64(_payload) -> dict:
     with _state_lock:
         b64 = _canvas_b64 or None
-        w = _canvas_w
-        h = _canvas_h
-    return {
-        "success": True,
-        "b64": b64,
-        "width": w,
-        "height": h,
-    }
-
-
-def handle_selection_b64(_payload) -> dict:
-    with _state_lock:
-        b64 = _selection_b64 or None
         w = _canvas_w
         h = _canvas_h
     return {
@@ -548,20 +634,20 @@ _h = daemon_route_handlers(send=_pinned_send)
 
 
 ROUTES = {
-    "/version":              handle_version,
+    "/version":               handle_version,
     "/playground_reregister": handle_playground_reregister,
-    "/sync":                 handle_sync,
-    "/resources":            handle_resources,
-    "/canvas_b64":           handle_canvas_b64,
-    "/selection_b64":        handle_selection_b64,
-    "/crop_frame":           handle_crop_frame,
-    "/comfy/status":         handle_status,
-    "/comfy/active_state":   _h["active_state"],
-    "/krita/status":         _h["krita_status"],
-    "/krita/import":         _h["import_image"],
-    "/krita/import_masks":   _h["import_masks"],
-    "/krita/resource_image": _h["resource_image"],
-    "/rebind_document":      handle_rebind_document,
+    "/params":                handle_params,
+    "/sync":                  handle_sync,
+    "/resources":             handle_resources,
+    "/canvas_b64":            handle_canvas_b64,
+    "/crop_frame":            handle_crop_frame,
+    "/comfy/status":          handle_status,
+    "/comfy/active_state":    _h["active_state"],
+    "/krita/status":          _h["krita_status"],
+    "/krita/import":          _h["import_image"],
+    "/krita/import_masks":    _h["import_masks"],
+    "/krita/resource_image":  _h["resource_image"],
+    "/rebind_document":       handle_rebind_document,
 }
 
 RAW_ROUTES = {}

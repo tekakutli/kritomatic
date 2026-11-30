@@ -611,8 +611,9 @@ def _make_intercepted_batch(
     graph (for submit), crop bounds + paste config + rotation (for
     paste), the prompt node id (for the override), the three
     `@`-resource blobs (for display in the interceptor's canvas),
-    and — when present — the multimask and controlnets snapshots
-    (for display in the interceptor's panel).
+    the primary-output node id (for the download filter), and —
+    when present — the multimask and controlnets snapshots (for
+    display in the interceptor's panel).
 
     The `paste_config` snapshot is what makes capture-mode Sends
     correct: `comfy_paste_captured` uses it verbatim, so a change to
@@ -640,6 +641,22 @@ def _make_intercepted_batch(
         node = prepared.graph.get(prompt_node_id) or {}
         v = (node.get("inputs") or {}).get("value", "")
         prompt_original = str(v) if v is not None else ""
+
+    # Resolve the primary-output node id from the *prepared* graph so
+    # the snapshot is consistent with what will actually run.  Any
+    # `@`-titled SaveImage node in the graph wins; extraction is
+    # wrapped in try/except because a workflow that failed slot
+    # extraction at `comfy_load` time (duplicate @-titles) is still
+    # interceptable — in that case we simply skip the filter and
+    # fall back to "download every output" (pre-fix behaviour).
+    primary_output_node_id: Optional[str] = None
+    try:
+        prepared_output_nodes = extract_output_nodes(prepared.graph)
+        primary_output_node_id = _explicit_primary_output_node_id(
+            prepared_output_nodes
+        )
+    except ValueError:
+        pass
 
     # Pull the three resource blobs.
     blobs = prepared.blobs or {}
@@ -698,6 +715,7 @@ def _make_intercepted_batch(
         controlnets_url=cn_url,
         controlnets_state=cn_state,
         controlnets_images=cn_images,
+        primary_output_node_id=primary_output_node_id,
     )
 
 
@@ -1083,7 +1101,10 @@ class InterceptCommands(AutoDispatchHandler):
             }
 
         # ---- download ----
-        downloaded = download_outputs(proxy, terminal)
+        downloaded = download_outputs(
+            proxy, terminal,
+            primary_node_id=record.primary_output_node_id,
+        )
         if not downloaded:
             return {
                 "success": False,

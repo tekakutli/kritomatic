@@ -5,15 +5,22 @@ shared shell; `pgruntime_modules()` supplies the browser-side
 daemon client factory; everything else is a Python-side string
 constant imported from its own file.
 
-Single canvas (`#c`) — no overlay canvas."""
+Single canvas (`#c`) — no overlay canvas.
+
+NO MASK STACK
+=============
+`pg_masks.js`, `pg_pixels.js`, and `pg_panel_lists.js` are
+removed from the module manifest.  The boot script no longer
+imports `syncMaskList`, no longer clears `board.selectedMaskIndices`
+on deselect, and relies on a short polling loop in
+`inpaintBootSync` (not a boot gate) to ensure the initial push
+carries the canvas."""
 
 import sys
 
 from  .pg_base import PG_CSS, PG_PANEL_BODY
 from  .pg_tuning import TUNING_JS
 from  .pg_state import STATE_JS
-from  .pg_pixels import PIXELS_JS
-from  .pg_masks import MASKS_JS
 from  .pg_context import CONTEXT_JS
 from  .pg_view import VIEW_JS
 from  .pg_view_image import VIEW_IMAGE_JS
@@ -23,7 +30,6 @@ from  .pg_sync import SYNC_JS
 from  .pg_comfy_client import COMFY_CLIENT_JS
 from  .pg_krita_client import KRITA_CLIENT_JS
 from  .pg_panel_fields import PANEL_FIELDS_JS
-from  .pg_panel_lists import PANEL_LISTS_JS
 from  .pg_panel_bindings import PANEL_BINDINGS_JS
 from  .pg_autosync import AUTOSYNC_JS
 
@@ -36,16 +42,15 @@ from pgruntime.modules import pgruntime_modules
 _BOOT_JS = r"""
 import { installShellControls } from "./pgkit/shell.js";
 import {
-  setRemoteDraw, setRemoteSelect, setRemoteDeselect, pgkitNotifyAll,
+  setRemoteDraw, setRemoteSelect, setRemoteDeselect,
 } from "./pgkit/remote_client.js";
 import { setPanelDraw } from "./pgkit/panel_core.js";
 import {
   installPanelBindings, pgkitHandleSelect, inpaintBootSync,
 } from "./pg_panel_bindings.js";
 import { draw } from "./pg_dispatch.js";
-import { board, resize, _setDraw } from "./pg_state.js";
+import { resize, _setDraw } from "./pg_state.js";
 import { invalidateDrawSig } from "./pg_view.js";
-import { syncMaskList } from "./pg_panel_lists.js";
 import { syncPanelFields } from "./pg_panel_fields.js";
 import { startAutosync } from "./pg_autosync.js";
 
@@ -57,8 +62,6 @@ try {
   setRemoteDraw(draw);
   setRemoteSelect(pgkitHandleSelect);
   setRemoteDeselect(() => {
-    board.selectedMaskIndices = [];
-    syncMaskList();
     syncPanelFields();
   });
 
@@ -93,8 +96,6 @@ _MODULE_SOURCES = {
     **pgruntime_modules(),
     "pg_tuning.js":           TUNING_JS,
     "pg_state.js":            STATE_JS,
-    "pg_pixels.js":           PIXELS_JS,
-    "pg_masks.js":            MASKS_JS,
     "pg_context.js":          CONTEXT_JS,
     "pg_view.js":             VIEW_JS,
     "pg_view_image.js":       VIEW_IMAGE_JS,
@@ -104,7 +105,6 @@ _MODULE_SOURCES = {
     "pg_comfy_client.js":     COMFY_CLIENT_JS,
     "pg_krita_client.js":     KRITA_CLIENT_JS,
     "pg_panel_fields.js":     PANEL_FIELDS_JS,
-    "pg_panel_lists.js":      PANEL_LISTS_JS,
     "pg_panel_bindings.js":   PANEL_BINDINGS_JS,
     "pg_autosync.js":         AUTOSYNC_JS,
     "_boot.js":               _BOOT_JS,

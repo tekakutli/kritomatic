@@ -1,30 +1,50 @@
 """The draw orchestrator and the canvas event listeners.
 
 `draw()` is the panel-wide redraw entry point: `drawView()`,
-then `syncPanelFields()`, then `syncMaskList()`.
+then `syncPanelFields()`.
 
 No rotation transforms anywhere.  `screenToImage` maps screen
 pixels to boundary-cropped image coords (which is what
-`board.imageWidth/Height` are).  `board.context` and mask hit
-testing both live in that same frame."""
+`board.imageWidth/Height` are).  `board.context` hit testing
+lives in that same frame.
+
+NO MASK STACK
+=============
+The alt-click mask selection, mask hover, and keyboard mask
+shortcuts (Ctrl+A, digits, Escape) inherited from inpaint are
+gone — there is no mask stack anymore.  Context-rectangle
+dragging is the only canvas interaction beyond pan / zoom.
+
+VISIBILITY REDRAW
+=================
+When the tab is backgrounded (or another window takes focus),
+browsers can discard the canvas backing buffer.  Worse: when
+the tab returns, they often fire a `resize` (layout reflow,
+scrollbar re-evaluation, GPU context churn) which — because
+`resize()` sets `canvas.width = …` — reallocates the buffer
+and clears it.  A subsequent `drawView()` would then short-
+circuit on an unchanged signature and leave the canvas blank.
+
+We therefore *explicitly* call `resize()` on visibility/focus/
+pageshow returns.  `resize()` (in `pg_state.js`) bumps
+`_forceDrawNonce`, which is part of the draw signature, so the
+follow-up `drawView()` is guaranteed to do a real repaint.  The
+`invalidateDrawSig()` + `draw()` below is a redundant belt-
+and-suspenders on top of that.
+
+`pageshow` (with `persisted === true`) handles the back/forward
+cache case, which the other two events don't cover."""
 
 DISPATCH_JS = r"""
 import {
   canvas, board, screenToImage, fittedImageRect,
-  view, clampPan, zoomAt, resetView,
+  view, clampPan, zoomAt, resetView, resize,
 } from "./pg_state.js";
-import {
-  selectedMask,
-  toggleMaskSelection, addMaskToSelection, replaceMaskSelection,
-  clearMaskSelection, selectAllMasks,
-} from "./pg_masks.js";
-import { hitTestMaskAtPoint } from "./pg_pixels.js";
 import {
   hitContextRect, handleCursor, applyContextDrag,
   ensureDefaultContext,
 } from "./pg_context.js";
 import { drawView, invalidateDrawSig } from "./pg_view.js";
-import { syncMaskList } from "./pg_panel_lists.js";
 import { syncPanelFields } from "./pg_panel_fields.js";
 import { scheduleSync } from "./pg_sync.js";
 import { pgkitNotifyAll } from "./pgkit/remote_client.js";
@@ -32,7 +52,6 @@ import { pgkitNotifyAll } from "./pgkit/remote_client.js";
 export function draw() {
   drawView();
   syncPanelFields();
-  syncMaskList();
 }
 
 /* ============================================================
@@ -85,23 +104,6 @@ canvas.addEventListener("mousedown", (e) => {
   if (!r) return;
 
   const [ix, iy] = screenToImage(sx, sy);
-  const overImage = ix >= 0 && ix <= board.imageWidth
-                 && iy >= 0 && iy <= board.imageHeight;
-
-  if (e.altKey && e.button === 0) {
-    if (overImage) {
-      const idx = hitTestMaskAtPoint(ix, iy);
-      if (idx >= 0) {
-        if (e.shiftKey)                  addMaskToSelection(idx);
-        else if (e.ctrlKey || e.metaKey) toggleMaskSelection(idx);
-        else                             replaceMaskSelection(idx);
-        pgkitNotifyAll();
-        scheduleSync();
-        draw();
-      }
-    }
-    return;
-  }
 
   if (e.button === 0 && board.contextEnabled) {
     ensureDefaultContext();
@@ -190,24 +192,12 @@ canvas.addEventListener("mousemove", (e) => {
       canvas.style.cursor = (hit.kind === 'handle')
         ? handleCursor(hit.handle)
         : handleCursor('move');
-      if (board.hoveredMaskIdx !== -1) board.hoveredMaskIdx = -1;
       drawView();
       return;
     }
   }
 
-  let hoveredMask = -1;
-  if (overImage) {
-    hoveredMask = hitTestMaskAtPoint(ix, iy);
-  }
-
-  if (hoveredMask !== board.hoveredMaskIdx) {
-    board.hoveredMaskIdx = hoveredMask;
-    drawView();
-  }
-
-  if (hoveredMask >= 0) canvas.style.cursor = "pointer";
-  else                  canvas.style.cursor = "crosshair";
+  canvas.style.cursor = "crosshair";
 });
 
 /* ============================================================
@@ -264,9 +254,6 @@ window.addEventListener("keyup", (e) => {
 
 canvas.addEventListener("mouseleave", () => {
   board.mouse.inside = false;
-  if (board.hoveredMaskIdx !== -1) {
-    board.hoveredMaskIdx = -1;
-  }
   draw();
   if (_panActive) {
     canvas.style.cursor = "grabbing";
@@ -302,35 +289,35 @@ window.addEventListener("keydown", (e) => {
     drawView();
     return;
   }
+});
 
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") {
-    e.preventDefault();
-    selectAllMasks();
-    pgkitNotifyAll();
-    scheduleSync();
-    draw();
-    return;
-  }
+/* ============================================================
+   Visibility / focus — redraw on return
+   ============================================================
+   `resize()` is the load-bearing call: it reallocates the
+   canvas backing buffer (clearing any prior content) and bumps
+   `_forceDrawNonce`, which is part of the draw signature.  That
+   combination guarantees `drawView()` cannot short-circuit into
+   a blank canvas — the exact failure mode this handler exists
+   to fix.  `invalidateDrawSig()` + `draw()` below is redundant
+   but harmless. */
 
-  if (e.ctrlKey || e.metaKey) return;
+function _redrawAfterReturn() {
+  resize();
+  invalidateDrawSig();
+  draw();
+}
 
-  const n = parseInt(e.key, 10);
-  if (n >= 1 && n <= 9 && board.masks.length >= n) {
-    e.preventDefault();
-    if (e.shiftKey) addMaskToSelection(n - 1);
-    else            replaceMaskSelection(n - 1);
-    pgkitNotifyAll();
-    scheduleSync();
-    draw();
-    return;
-  }
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") _redrawAfterReturn();
+});
 
-  if (e.key === "Escape") {
-    e.preventDefault();
-    clearMaskSelection();
-    pgkitNotifyAll();
-    scheduleSync();
-    draw();
-  }
+window.addEventListener("focus", _redrawAfterReturn);
+
+/* pageshow fires on back/forward-cache restores, where `focus`
+   and `visibilitychange` may not.  Guard on `e.persisted` so we
+   don't double-fire on initial load. */
+window.addEventListener("pageshow", (e) => {
+  if (e.persisted) _redrawAfterReturn();
 });
 """

@@ -1,12 +1,18 @@
 """rmbg playground's panel body and CSS.
 
-Sections: Image, View, Masks, Context.
+Sections: Image, View, Context.
 
 No rotation scrub field.  No sync-now button (see `pg_sync.py`'s
 TRACKER ADVANCE ON SUCCESS ONLY — the next state change retries
 a failed delta automatically).  No "Pick image" / "Clear" / drop
 overlay — the image is pulled exclusively from the daemon via
 autosync or `Refresh @thecanvas`.
+
+NO MASK STACK
+=============
+The Masks section, the "+ Import masks from Krita" button, the
+"+ As mask" button, the per-mask row styling, and the
+mask-count / mask-from-rect enablement CSS are all removed.
 
 The `#contextEnabled` checkbox ("Context rectangle") is a pure
 "restrict the operating area" toggle: on means "the context is
@@ -58,31 +64,6 @@ PG_CSS = r"""
     background: rgba(255, 200, 90, 0.10);
     color: #ffe6b8;
   }
-  #ui button#kritaImportMasksBtn {
-    border-color: rgba(180, 155, 255, 0.72);
-    color: #d5c8ff;
-  }
-  #ui button#kritaImportMasksBtn:hover:not(:disabled) {
-    border-color: rgba(200, 180, 255, 1.00);
-    background: rgba(180, 155, 255, 0.10);
-    color: #e8e0ff;
-  }
-  #ui button#maskFromRectBtn {
-    border-color: rgba(180, 155, 255, 0.72);
-    color: #d5c8ff;
-    font-size: 9px;
-    padding: 2px 8px;
-    width: auto;
-  }
-  #ui button#maskFromRectBtn:hover:not(:disabled) {
-    border-color: rgba(200, 180, 255, 1.00);
-    background: rgba(180, 155, 255, 0.10);
-    color: #e8e0ff;
-  }
-  #ui button#maskFromRectBtn:disabled {
-    opacity: 0.35;
-    cursor: not-allowed;
-  }
   #ui button#resetViewBtn {
     border-color: rgba(120, 220, 255, 0.55);
     color: #b8ecff;
@@ -98,61 +79,6 @@ PG_CSS = r"""
   #kritaStatus.ok   { color: #00e5ff; }
   #kritaStatus.bad  { color: #d48590; }
   #kritaStatus.warn { color: #ffe600; }
-
-  .maskList {
-    display:flex; flex-direction:column;
-    gap:3px; margin:6px 0 0;
-    max-height:180px; overflow-y:auto;
-  }
-  .maskList::-webkit-scrollbar { width:6px; }
-  .maskList::-webkit-scrollbar-thumb {
-    background:#1e2836; border-radius:3px;
-  }
-  .maskList .empty {
-    font-size:10px; color:#3d4756;
-    font-style:italic; padding:3px 4px;
-  }
-  .maskRow {
-    display:flex; align-items:center; gap:7px;
-    padding:3px 6px;
-    border:1px solid #223040;
-    border-radius:2px;
-    cursor:pointer;
-    font-size:10px;
-    color:#a8b5c4;
-    letter-spacing:0.04em;
-  }
-  .maskRow:hover {
-    border-color:#34445a; color:#dce6f2;
-    background:rgba(220,230,242,0.03);
-  }
-  .maskSwatch {
-    width:18px; height:18px;
-    border-radius:2px;
-    flex:0 0 auto;
-    background:#0e1622;
-    border:1px solid #34445a;
-    image-rendering:pixelated;
-  }
-  .maskLabel {
-    flex:1 1 auto; font-weight:700;
-    font-variant-numeric: tabular-nums;
-    overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
-  }
-  .maskMeta {
-    flex:0 0 auto;
-    color:#5a6774;
-    font-size:9px;
-  }
-  .maskDel {
-    width:auto !important;
-    padding:1px 6px !important;
-    font-size:12px !important;
-    line-height:1 !important;
-    border-color:#4a2830 !important;
-    color:#d48590 !important;
-    letter-spacing:0 !important;
-  }
 
   #imageInfo {
     font-size:10px; color:#5a6774;
@@ -180,12 +106,6 @@ PG_PANEL_BODY = r"""
     <details class="section" open>
       <summary>Image</summary>
       <div class="section-body">
-        <div class="row">
-          <button id="kritaImportMasksBtn"
-                  title="Import the selected mask or paint layer(s) from Krita into the playground's mask stack (cropped to content bounds).">
-            + Import masks from Krita
-          </button>
-        </div>
         <div class="row">
           <button id="refreshCanvasBtn"
                   title="Re-fetch the current @thecanvas from Krita. Use when the canvas changed in Krita but autosync did not pick it up — the poller fires only when the @thecanvas *spec* changes, not when the pixels behind a constant spec change.">
@@ -219,17 +139,6 @@ PG_PANEL_BODY = r"""
     </details>
 
     <details class="section" open>
-      <summary>Masks</summary>
-      <div class="section-body">
-        <div class="field" style="margin-bottom:2px;">
-          <label>Selected</label>
-          <span id="maskCount" style="font-size:10px;color:#5a6774;">0 / 0</span>
-        </div>
-        <div id="maskList" class="maskList"></div>
-      </div>
-    </details>
-
-    <details class="section" open>
       <summary>Context</summary>
       <div class="section-body">
         <div class="field">
@@ -237,9 +146,6 @@ PG_PANEL_BODY = r"""
           <span style="display:flex;gap:6px;align-items:center;">
             <input type="checkbox" id="contextEnabled"
                    title="When checked, the context rectangle defines the operating region, constrained within the alpha-content boundary. When unchecked, the whole alpha-content region is used.">
-            <button id="maskFromRectBtn"
-                    title="Create a new mask from the current context rectangle."
-                    disabled>+ As mask</button>
           </span>
         </div>
         <div id="contextHint" class="runHint"

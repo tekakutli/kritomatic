@@ -6,16 +6,14 @@ but with two important differences:
 
   · **No rotation.**  The rotation field is dropped entirely.
 
-  · **Boundary-aware canvas / mask translation.**  The client
-    works in boundary-cropped display coords; the daemon works in
-    full-image coords.  This module is where the two frames meet:
+  · **Boundary-aware canvas / selection translation.**  The
+    client works in boundary-cropped display coords; the daemon
+    works in full-image coords.  This module is where the two
+    frames meet:
 
         canvas_b64    = the FULL image (not the display crop).
-        selection_b64 = the displayed boundary-sized mask, placed
-                        at (board.boundary.x, board.boundary.y) in
-                        a full-image-sized canvas.  Falls back to
-                        an all-white full-canvas mask when no mask
-                        is selected.
+        selection_b64 = an all-white full-canvas mask — rmbg
+                        processes the whole boundary region.
         boundary_*    = the boundary rect in full-image coords.
         context_*     = the context rect in full-image coords
                         (boundary coords + boundary offset), only
@@ -26,6 +24,12 @@ but with two important differences:
     frame the daemon crops to, and the daemon pastes the result
     back at `(frame.cropX, frame.cropY)`.
 
+NO MASK STACK
+=============
+The playground no longer carries any mask state.  The selection
+pushed to the server is unconditionally a fully-white full-canvas
+PNG.  The trackers and debounce logic are otherwise unchanged.
+
 WHY NO KRITA SCRATCH LAYERS
 ===========================
 Same rationale as inpaint — see that playground's `pg_sync.js`
@@ -34,10 +38,9 @@ prepare time.
 
 `theselection` semantics
 ========================
-White mask = "select all inside the crop".  Black = "select
-nothing".  We send white as the no-mask fallback because the
-"nothing" case made the workflow look successful while doing
-nothing visible.
+White mask = "select all inside the crop".  With no mask stack,
+rmbg always sends white — the daemon processes the whole
+boundary region.
 
 TRACKER ADVANCE ON SUCCESS ONLY
 ===============================
@@ -49,18 +52,15 @@ against the server's actual last-known state and retries.
 Recovery from a mid-session `/sync` failure is thus "make one
 more state change" — no manual retry button needed.
 
-BOOT GATE
-=========
-Autosync's first-canvas-arrival fires `scheduleSync` before
-mask hydration has necessarily settled.  Setting a boot-gate
-promise (`setBootSyncGate`) BEFORE autosync starts means every
-`_doSync` awaits hydration before sending, so the first push
-carries the hydrated (or definitively white-fallback)
-`theselection`.  Same design as inpaint's, same 3s hard cap."""
+NO BOOT GATE
+============
+The mask-hydration boot gate is gone.  First-sync correctness
+is instead ensured by `inpaintBootSync` in `pg_panel_bindings.js`,
+which polls until the image finishes decoding and then issues a
+`syncNow()`."""
 
 SYNC_JS = r"""
 import { board } from "./pg_state.js";
-import { selectedMaskIdx } from "./pg_masks.js";
 import { SYNC_DEBOUNCE_MS } from "./pg_tuning.js";
 import { flashStatus } from "./pgkit/panel_core.js";
 
@@ -70,16 +70,6 @@ let _lastSelectionB64 = "";
 let _lastBoundaryHash = "";
 let _lastContextHash  = "";
 let _warnedSyncFailure = false;
-let _bootGate = null;
-
-export function setBootSyncGate(promise) {
-  if (!promise || typeof promise.then !== "function") return;
-  const gated = promise.finally(() => {
-    if (_bootGate === gated) _bootGate = null;
-  });
-  gated.catch(() => {});
-  _bootGate = gated;
-}
 
 function _stripDataUrl(b64) {
   return String(b64 || "").replace(/^data:image\/png;base64,/, "");
@@ -96,25 +86,11 @@ export function syncNow() {
 }
 
 /* ============================================================
-   Mask helpers — produce FULL-CANVAS-sized selection
+   Full-canvas white selection
    ============================================================
-   The mask in `board.masks[idx]` is boundary-sized.  We pad it
-   to full-image size so the payload dims match `canvas_b64`.
-   Both dimensions use `board.fullImageWidth/Height` and place
-   content at `board.boundary.x/y`. */
-
-function _fullSizeMaskFromBoundaryImg(img) {
-  const W = board.fullImageWidth;
-  const H = board.fullImageHeight;
-  if (!W || !H) return null;
-  const c = document.createElement("canvas");
-  c.width = W; c.height = H;
-  const cx = c.getContext("2d");
-  cx.fillStyle = "#000";
-  cx.fillRect(0, 0, W, H);
-  cx.drawImage(img, board.boundary.x, board.boundary.y);
-  return c.toDataURL("image/png").replace(/^data:image\/png;base64,/, "");
-}
+   rmbg has no mask stack — the selection is always "the whole
+   boundary region", which in full-canvas coords is a fully
+   white W×H PNG. */
 
 function _fullSizeWhiteMask() {
   const W = board.fullImageWidth;
@@ -130,15 +106,6 @@ function _fullSizeWhiteMask() {
 
 async function _doSync() {
   _timer = null;
-
-  if (_bootGate) {
-    try {
-      await Promise.race([
-        _bootGate,
-        new Promise(r => setTimeout(r, 3000)),
-      ]);
-    } catch (_) {}
-  }
 
   const payload = {};
   let changed = false;
@@ -169,19 +136,9 @@ async function _doSync() {
     changed = true;
   }
 
-  /* ---- selection ---- */
+  /* ---- selection (always full white) ---- */
   if (board.fullImageWidth > 0 && board.fullImageHeight > 0) {
-    const idx = selectedMaskIdx();
-    let selB64 = null;
-    if (idx >= 0) {
-      const m = board.masks[idx];
-      if (m && m.loaded && m.img) {
-        selB64 = _fullSizeMaskFromBoundaryImg(m.img);
-      }
-    }
-    if (!selB64) {
-      selB64 = _fullSizeWhiteMask();
-    }
+    const selB64 = _fullSizeWhiteMask();
     if (selB64 && selB64 !== _lastSelectionB64) {
       payload.selection_b64 = selB64;
       pendingSelectionB64 = selB64;

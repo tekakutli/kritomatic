@@ -1,5 +1,5 @@
-"""Mutable state, canvas handles, view transforms, draw hook, mask
-palette, and the alpha-boundary computation.
+"""Mutable state, canvas handles, view transforms, draw hook,
+and the alpha-boundary computation.
 
 Leaf module: imports nothing from the project beyond `pg_tuning.js`.
 
@@ -9,8 +9,8 @@ Unlike inpaint, rmbg keeps TWO image references:
 
   board.imageEl / imageWidth / imageHeight / imageDataUrl
       The DISPLAYED, boundary-cropped image.  Everything the
-      user sees and interacts with (masks, context rectangle,
-      hit testing, drawing) works in this frame.  Dims are
+      user sees and interacts with (context rectangle, hit
+      testing, drawing) works in this frame.  Dims are
       boundary.w × boundary.h.
 
   board.fullImageEl / fullImageWidth / fullImageHeight / fullImageDataUrl
@@ -46,12 +46,31 @@ APPLYING A NEW CANVAS
 `applyCanvasImage` is the sole image-install path.  It:
   * computes the alpha boundary,
   * crops the display image to it,
-  * preserves masks (invalidating their per-mask pixel/tint
-    caches so overlays rebuild),
   * clears the context rectangle if boundary dims changed,
   * preserves `view.zoom/panX/panY` (same rationale as
     inpaint — the user's zoom survives refreshes).
-"""
+
+NO MASK STATE
+=============
+The mask stack inherited from inpaint has been removed.  The
+board carries no `masks` / `selectedMaskIndices` /
+`hoveredMaskIdx`; there is no `_masksVersion` counter.
+
+FORCE-DRAW NONCE
+================
+`resize()` writes `canvas.width = …` (and the same for height),
+which per spec clears the canvas backing buffer and resets the
+2D transform.  If we then call `drawView()` and the draw
+signature happens to match the last one, the redraw is short-
+circuited and the canvas stays blank — that is exactly the
+"canvas clears when the tab loses/regains focus" bug, because
+browsers commonly fire a `resize` around visibility changes
+(layout reflow, scrollbar re-evaluation, GPU-context churn).
+
+To prevent that, `resize()` bumps `_forceDrawNonce` before
+calling the draw function.  `pg_view.js`'s draw signature
+includes the nonce, so a resize is always followed by a real
+repaint — never a short-circuit."""
 
 STATE_JS = r"""
 import {
@@ -68,11 +87,11 @@ export const ctx    = canvas.getContext("2d");
 let _dpr = window.devicePixelRatio || 1;
 
 /* ============================================================
-   Masks version (see `pg_masks.js`'s module docstring)
+   Force-draw nonce (see module docstring, FORCE-DRAW NONCE)
    ============================================================ */
 
-export let _masksVersion = 0;
-export function _bumpMasksVersion() { _masksVersion++; }
+export let _forceDrawNonce = 0;
+export function _bumpForceDrawNonce() { _forceDrawNonce++; }
 
 /* ============================================================
    View
@@ -115,26 +134,6 @@ export function zoomAt(screenX, screenY, newZoom) {
 }
 
 /* ============================================================
-   Mask palette
-   ============================================================ */
-
-export const MASK_COLORS = [
-  { r: 255, g:  90, b: 105 },
-  { r: 120, g: 220, b: 255 },
-  { r: 255, g: 200, b:  90 },
-  { r: 140, g: 225, b: 160 },
-  { r: 180, g: 155, b: 255 },
-  { r: 255, g: 165, b: 105 },
-  { r: 110, g: 220, b: 210 },
-  { r: 220, g: 230, b: 120 },
-];
-
-export function maskColor(idx) {
-  return MASK_COLORS[((idx % MASK_COLORS.length)
-                      + MASK_COLORS.length) % MASK_COLORS.length];
-}
-
-/* ============================================================
    Board
    ============================================================ */
 
@@ -156,10 +155,6 @@ export const board = {
   boundary: { x: 0, y: 0, w: 0, h: 0 },
 
   mouse: { x: 0, y: 0, inside: false },
-
-  masks:               [],
-  selectedMaskIndices: [],
-  hoveredMaskIdx:      -1,
 
   lastSync:  null,
   syncing:   false,
@@ -295,14 +290,6 @@ export function applyCanvasImage(hash, dataUrl, _width, _height) {
       board.imageDataUrl = croppedUrl;
       board.imageHash    = hash;
 
-      for (const m of board.masks) {
-        m._pixels    = null;
-        m._bbox      = null;
-        m._tinted    = null;
-        m._tintedKey = null;
-      }
-      _bumpMasksVersion();
-
       if (oldBW !== boundary.w || oldBH !== boundary.h) {
         board.context = {
           x: 0, y: 0, w: 0, h: 0, activeHandle: null,
@@ -346,7 +333,14 @@ export function _scheduleDraw() {
 
 /* ============================================================
    Resize
-   ============================================================ */
+   ============================================================
+   Setting `canvas.width` / `canvas.height` reallocates the
+   backing buffer (clearing any previous content) and resets the
+   2D transform — this is what makes a resize a reliable "fresh
+   slate".  We follow it with `_bumpForceDrawNonce()` so the
+   draw signature changes and the subsequent `_drawFn()` cannot
+   short-circuit into a blank canvas.  See the module docstring's
+   FORCE-DRAW NONCE section. */
 
 export function resize() {
   _dpr = window.devicePixelRatio || 1;
@@ -357,6 +351,7 @@ export function resize() {
   canvas.style.height = ch + "px";
   ctx.setTransform(_dpr, 0, 0, _dpr, 0, 0);
   clampPan();
+  _bumpForceDrawNonce();
   if (_drawFn) _drawFn();
 }
 window.addEventListener("resize", resize);

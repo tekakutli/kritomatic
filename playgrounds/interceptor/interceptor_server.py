@@ -17,9 +17,10 @@ modules grouped by stability:
                                         STABLE — semantics are frozen.
 
   · interceptor_server_captured.py    — send_captured, delete_captured,
-                                        captured_image, _do_paste_captured.
+                                        captured_image, all_captured,
+                                        _do_paste_captured.
                                         MIXED — Send is likely to grow;
-                                        Delete / Image are stable.
+                                        Delete / Image / All are stable.
 
   · interceptor_server_modes.py       — set_modes.
                                         FLUID — likely to grow new
@@ -41,6 +42,11 @@ modules.  Adding a new route means:
   1. Write the handler in one of the sibling modules.
   2. Import it here.
   3. Add an entry to ROUTES.
+
+`/intercept/all_captured` was added for the `captured_gallery`
+playground — a read-only viewer that groups captures by generation.
+It returns metadata only (b64s stripped); the gallery proxies
+`/intercept/captured_image` for individual b64s.
 
 `RAW_ROUTES` is reserved for binary POST routes (file drops).  The
 interceptor currently uses none — captured images ride as base64
@@ -64,6 +70,7 @@ from .interceptor_server_captured import (
     handle_send_captured,
     handle_delete_captured,
     handle_captured_image,
+    handle_all_captured,
 )
 from .interceptor_server_modes import handle_set_modes
 from .interceptor_server_run import handle_run
@@ -83,6 +90,7 @@ ROUTES = {
     "/intercept/send_captured":    handle_send_captured,
     "/intercept/delete_captured":  handle_delete_captured,
     "/intercept/captured_image":   handle_captured_image,
+    "/intercept/all_captured":     handle_all_captured,
 }
 
 RAW_ROUTES = {}

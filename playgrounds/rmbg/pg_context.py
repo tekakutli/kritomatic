@@ -1,9 +1,8 @@
 """Context rectangle helpers.
 
 Same as inpaint's `pg_inpaint.js` minus rotation, plus a
-boundary clamp on all drags and on the mask-from-rect
-construction — the rectangle is strictly bounded to the
-alpha-content region of the image.
+boundary clamp on all drags — the rectangle is strictly bounded
+to the alpha-content region of the image.
 
 NO ROTATION
 ===========
@@ -40,15 +39,13 @@ moving edge inward to reach MIN_SIZE; if the boundary prevents
 that, accept a smaller-than-MIN rect rather than stretching the
 opposite side (which would break the boundary invariant).
 
-FULL-CANVAS MASK PRODUCERS
-==========================
-`buildWhiteMaskB64()` and `buildMaskFromContextRectB64()` both
-produce FULL-CANVAS-sized PNGs so the sync payload matches
-`canvas_b64`'s dims.  The context rectangle's coords are in
-boundary space; the mask builders translate to full-image
-coords via `board.boundary.x/y` before drawing.  This is what
-lets `pg_sync.js` send a boundary-sized logic in a full-sized
-mask to the daemon."""
+NO MASK PRODUCERS
+=================
+The full-canvas mask producers (`buildWhiteMaskB64`,
+`buildContextMaskB64`) and the boundary-sized "+ As mask"
+producer (`buildMaskFromContextRectB64`) are gone — the mask
+stack that consumed them is removed.  Selection is now always
+sent from `pg_sync.js` as a plain white full-canvas PNG."""
 
 CONTEXT_JS = r"""
 import { board } from "./pg_state.js";
@@ -292,102 +289,5 @@ export function applyContextDrag(startRect, startIx, startIy,
   }
 
   return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
-}
-
-/* ============================================================
-   Full-canvas mask producers
-   ============================================================
-   Both build a W×H PNG where W,H are `board.fullImageWidth/Height`
-   — the daemon needs the mask in the same frame as `canvas_b64`
-   (which is the full image).  Content lands at
-   `board.boundary.x/y` so the daemon's later crop to
-   `boundary ∩ context` picks up the intended pixels.
-
-   For rmbg's typical case, boundary == (0,0,W,H) (fully-opaque
-   image), so these reduce to plain fills.  The offset machinery
-   only matters when the loaded layer has transparency. */
-
-export function buildWhiteMaskB64() {
-  const W = board.fullImageWidth;
-  const H = board.fullImageHeight;
-  if (!W || !H) return null;
-  const c = document.createElement("canvas");
-  c.width = W; c.height = H;
-  const cx = c.getContext("2d");
-  cx.fillStyle = "#fff";
-  cx.fillRect(0, 0, W, H);
-  return c.toDataURL("image/png")
-    .replace(/^data:image\/png;base64,/, "");
-}
-
-export function buildContextMaskB64() {
-  const W = board.fullImageWidth;
-  const H = board.fullImageHeight;
-  if (!W || !H) return null;
-
-  const c = document.createElement("canvas");
-  c.width = W; c.height = H;
-  const cx = c.getContext("2d");
-
-  if (!board.contextEnabled) {
-    cx.fillStyle = "#fff";
-    cx.fillRect(0, 0, W, H);
-    return c.toDataURL("image/png")
-      .replace(/^data:image\/png;base64,/, "");
-  }
-
-  ensureDefaultContext();
-  cx.fillStyle = "#000";
-  cx.fillRect(0, 0, W, H);
-
-  const ctxRect = board.context;
-  const bx = board.boundary.x;
-  const by = board.boundary.y;
-  cx.fillStyle = "#fff";
-  cx.fillRect(bx + ctxRect.x, by + ctxRect.y, ctxRect.w, ctxRect.h);
-
-  return c.toDataURL("image/png")
-    .replace(/^data:image\/png;base64,/, "");
-}
-
-/* ============================================================
-   Mask-from-context-rect for the "+ As mask" button
-   ============================================================
-   Produces a BOUNDARY-SIZED mask (matches `board.imageWidth` ×
-   `board.imageHeight`, the display dims).  This is what lives in
-   `board.masks` — a boundary-frame mask.  `pg_sync.js` later
-   pads it out to full-canvas size for the daemon. */
-
-export function buildMaskFromContextRectB64() {
-  const W = board.imageWidth;
-  const H = board.imageHeight;
-  if (!board.contextEnabled) return null;
-  const c = board.context;
-  if (!c || c.w <= 0 || c.h <= 0) return null;
-
-  const cvs = document.createElement("canvas");
-  cvs.width = W; cvs.height = H;
-  const ccx = cvs.getContext("2d");
-  ccx.fillStyle = "#000";
-  ccx.fillRect(0, 0, W, H);
-  ccx.fillStyle = "#fff";
-  ccx.fillRect(c.x, c.y, c.w, c.h);
-
-  return cvs.toDataURL("image/png")
-    .replace(/^data:image\/png;base64,/, "");
-}
-
-/* ============================================================
-   Mask resize
-   ============================================================ */
-
-export function resizeMaskB64ToCanvas(b64, img) {
-  if (img.width === board.imageWidth && img.height === board.imageHeight) {
-    return b64;
-  }
-  const c = document.createElement("canvas");
-  c.width = board.imageWidth; c.height = board.imageHeight;
-  c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
-  return c.toDataURL("image/png").replace(/^data:image\/png;base64,/, "");
 }
 """

@@ -17,6 +17,15 @@ Capture storage
 The captured entries themselves (`_TASKS[tid]["captured"]`) are
 managed by the run path — see `interceptor_server_run._do_run`.
 This module only reads them.
+
+`handle_all_captured` (added)
+=============================
+Returns metadata for every task that has captured entries — the
+data source for the `captured_gallery` playground.  b64s are
+stripped, same as `handle_item`; the gallery fetches them lazily
+via `/intercept/captured_image` (proxied through the gallery's own
+server).  The gallery is a viewer — mutations (Send, Delete) still
+go through this module's other handlers via proxy.
 """
 
 from __future__ import annotations
@@ -176,3 +185,64 @@ def handle_captured_image(payload):
             "width":  int(entry.get("width") or 0),
             "height": int(entry.get("height") or 0),
         }
+
+
+def handle_all_captured(_payload):
+    """Return metadata for every task that has captured entries.
+
+    Added for the `captured_gallery` playground.  Sorted newest
+    first.  b64s are stripped — the gallery fetches them lazily via
+    `/intercept/captured_image` (which the gallery proxies to on
+    demand).  Same rationale as `handle_item`: keep the poll light
+    when there are many captures.
+
+    Response shape::
+
+        {
+          "success": True,
+          "tasks": [
+            {
+              "task_id":       "<batch_id>",
+              "workflow_name": "<workflow>",
+              "source_label":  "<source>",
+              "received_at":   <float unix seconds>,
+              "status":        "queued|running|done|error|...",
+              "captured": [
+                {"hash","width","height","name","node_id"},
+                ...
+              ]
+            },
+            ...
+          ]
+        }
+
+    Tasks with zero captured entries are omitted; the gallery would
+    render empty borders otherwise.
+    """
+    with _LOCK:
+        tasks = []
+        for tid, t in _TASKS.items():
+            captured = t.get("captured") or []
+            if not captured:
+                continue
+            captured_public = [
+                {
+                    "hash":    e.get("hash", ""),
+                    "width":   int(e.get("width") or 0),
+                    "height":  int(e.get("height") or 0),
+                    "name":    e.get("name", ""),
+                    "node_id": e.get("node_id", ""),
+                }
+                for e in captured
+            ]
+            tasks.append({
+                "task_id":       tid,
+                "workflow_name": t["payload"].get("workflow_name", ""),
+                "source_label":  t.get("source_label", ""),
+                "received_at":   t["received_at"],
+                "status":        t["status"],
+                "captured":      captured_public,
+            })
+        tasks.sort(key=lambda x: -x["received_at"])
+
+    return {"success": True, "tasks": tasks}

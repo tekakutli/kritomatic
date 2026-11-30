@@ -1,16 +1,17 @@
-"""Per-frame panel sync: image info, mask count, mask-from-rect
-enablement, context-rectangle checkbox and hint visibility, sync
-status line.
+"""Per-frame panel sync: image info, context-rectangle checkbox
+and hint visibility, sync status line.
 
-Same pattern as inpaint minus rotation display.
+NO MASK STACK
+=============
+The mask count, `selectedMaskIdx` display, mask-from-rect button
+enablement, and krita-import button enablement are all gone —
+there is no mask stack and no mask-import button any more.
 
-`#statusLine` shows sync state: `Synced HH:MM:SS · mask K/N ·
-context on/off`, or `Syncing…` / `Sync failed: …` / `No mask
-selected · operates on the alpha-content region`."""
+`#statusLine` shows sync state: `Synced HH:MM:SS · context on/off`,
+or `Syncing…` / `Sync failed: …`."""
 
 PANEL_FIELDS_JS = r"""
-import { board, view } from "./pg_state.js";
-import { selectedMaskIdx } from "./pg_masks.js";
+import { board } from "./pg_state.js";
 
 let _els = null;
 
@@ -18,12 +19,9 @@ function _get() {
   if (_els) return _els;
   _els = {
     imageInfo:       document.getElementById("imageInfo"),
-    maskCount:       document.getElementById("maskCount"),
     statusLine:      document.getElementById("statusLine"),
     contextEnabled:  document.getElementById("contextEnabled"),
     contextHint:     document.getElementById("contextHint"),
-    kritaImportMasksBtn: document.getElementById("kritaImportMasksBtn"),
-    maskFromRectBtn: document.getElementById("maskFromRectBtn"),
   };
   return _els;
 }
@@ -55,12 +53,6 @@ export function syncPanelFields() {
     if (e.imageInfo.textContent !== text) e.imageInfo.textContent = text;
   }
 
-  if (e.maskCount) {
-    const t = board.selectedMaskIndices.length
-            + " / " + board.masks.length;
-    if (e.maskCount.textContent !== t) e.maskCount.textContent = t;
-  }
-
   if (e.contextEnabled && document.activeElement !== e.contextEnabled) {
     e.contextEnabled.checked = !!board.contextEnabled;
   }
@@ -78,21 +70,12 @@ export function syncPanelFields() {
     } else if (board.syncError) {
       text = "sync failed: " + board.syncError; cls = "bad";
     } else if (board.lastSync) {
-      const idx = selectedMaskIdx();
-      const maskLabel = idx >= 0
-        ? String(idx + 1)
-        : (board.selectedMaskIndices.length > 1
-           ? board.selectedMaskIndices.length + " selected"
-           : "none");
       const ctxLabel = board.contextEnabled ? "on" : "off";
       text = "synced " + _fmtTime(board.lastSync)
-           + " · mask " + maskLabel
            + " · context " + ctxLabel;
       cls = "ok";
     } else if (!board.imageHash) {
       text = "idle"; cls = "";
-    } else if (board.selectedMaskIndices.length === 0) {
-      text = "No mask selected · operates on the alpha-content region"; cls = "warn";
     } else {
       text = "not yet synced"; cls = "warn";
     }
@@ -100,21 +83,6 @@ export function syncPanelFields() {
     e.statusLine.className = cls;
   }
 
-  const busy = board.syncing;
-
-  const hasRect = !!(board.context
-                     && board.context.w > 0
-                     && board.context.h > 0);
-  if (e.maskFromRectBtn) {
-    e.maskFromRectBtn.disabled =
-      !board.imageHash || !board.contextEnabled || !hasRect || busy;
-    if (!board.imageHash)           e.maskFromRectBtn.title = "Load an image first";
-    else if (!board.contextEnabled) e.maskFromRectBtn.title = "Enable the context rectangle first";
-    else if (!hasRect)              e.maskFromRectBtn.title = "Draw the context rectangle first";
-    else                            e.maskFromRectBtn.title = "Create a new mask from the current context rectangle.";
-  }
-
-  if (e.kritaImportMasksBtn) e.kritaImportMasksBtn.disabled = busy;
-  if (e.contextEnabled)      e.contextEnabled.disabled = busy;
+  if (e.contextEnabled) e.contextEnabled.disabled = board.syncing;
 }
 """

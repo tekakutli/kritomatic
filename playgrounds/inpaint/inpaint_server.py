@@ -223,20 +223,18 @@ docstring, FAILURE MIRRORING."""
 from __future__ import annotations
 
 import base64
-import json
 import math
 import struct
 import threading
-import time
 from io import BytesIO
 from typing import Optional
 
 from PIL import Image
 
-from pg_comfy import ComfyError, get_client, reset_client
-from pg_comfy.image import make_encoded_image
 from pgruntime import daemon_client as krita_client
-from pgruntime import event_bus
+from pgruntime import krita_pin
+from pgruntime import standard_routes
+from pgruntime.canvas_push import make as make_canvas_push
 from pgruntime.daemon_registry import reregister_handler
 from pgruntime.daemon_routes import daemon_route_handlers
 from pgruntime.ports import port_for
@@ -287,203 +285,24 @@ _canvas_h: int = 0
 _canvas_b64: str = ""
 _selection_b64: str = ""
 
-# Pinned target document.  Empty string means "not yet captured".
-# Set on the first daemon response that reports a document name;
-# cleared on "document … not found" (stale pin — doc was closed) so
-# the next call re-captures from activeDocument().
-#
-# Without this, every inpaint → daemon call falls back to Krita's
-# activeDocument(), which controlnets Push-to-Krita steals by calling
-# create_new_with_dimensions → addView.  See the module docstring,
-# PINNED TARGET DOCUMENT.
-_target_document_name: str = ""
-
-
 # ---------------------------------------------------------------------------
 #  Canvas-push subscriber (Slices D + E)
 # ---------------------------------------------------------------------------
 
-_browser_hub = None
-
+_canvas_push = None
 
 def set_browser_hub(hub) -> None:
-    """Register the pgkit `Hub` the canvas/paste subscribers broadcast
-    through.  Must be called once, before `start_canvas_subscriber()`.
-
-    `inpaint_playground.py` creates a `Hub()` instance, passes it to
-    `kit_serve(hub=...)` (so the `/remote` WS endpoint uses it), and
-    calls this with the same instance.  See the module docstring,
-    CANVAS_PUSH SUBSCRIBER.
-    """
-    global _browser_hub
-    _browser_hub = hub
-
+    global _canvas_push
+    _canvas_push = make_canvas_push(hub, log_prefix="inpaint")
 
 def start_canvas_subscriber() -> None:
-    """Spawn the daemon event-bus subscriber that forwards
-    `paste_applied` and `canvas_update` events to browser clients.
-
-    Idempotent — `pgruntime.event_bus.subscribe` reuses the thread
-    when called with the same handler set.  See the module docstring,
-    CANVAS_PUSH SUBSCRIBER.
-    """
-    event_bus.subscribe(
-        {
-            "paste_applied": _forward_paste_applied,
-            "canvas_update": _forward_canvas_update,
-        },
-        log_prefix="inpaint",
-    )
-
-
-def _forward_paste_applied(data: dict) -> None:
-    """Broadcast a `paste_applied` payload to every connected browser
-    client as a `patch` message on the `paste.applied` field.
-
-    The browser's `pgkitRemoteApplyPatch` routes the field update to
-    `paste.applied`'s registered `set` handler, which calls
-    `applyPastedCanvas` in `pg_autosync.js`.  See the module
-    docstring, CANVAS_PUSH SUBSCRIBER.
-    """
-    if _browser_hub is None:
-        return
-    if not isinstance(data, dict):
-        return
-    payload = {
-        "hash":     data.get("hash"),
-        "b64":      data.get("b64"),
-        "paste_x":  int(data.get("paste_x") or 0),
-        "paste_y":  int(data.get("paste_y") or 0),
-        "width":    int(data.get("width") or 0),
-        "height":   int(data.get("height") or 0),
-        "doc_name": data.get("doc_name"),
-    }
-    if not payload["hash"] or not payload["b64"]:
-        return
-    try:
-        _browser_hub.broadcast({
-            "type": "patch",
-            "values": {"paste.applied": payload},
-        })
-        _log(f"paste push forwarded: "
-             f"{payload['width']}x{payload['height']} "
-             f"at ({payload['paste_x']},{payload['paste_y']}) "
-             f"hash={payload['hash']}")
-    except Exception as e:
-        _log(f"paste push forward failed: {e}")
-
-
-def _forward_canvas_update(data: dict) -> None:
-    """Broadcast a `canvas_update` payload to every connected browser
-    client as a `patch` message on the `canvas.pushed` field.
-
-    The browser's `pgkitRemoteApplyPatch` (in
-    `pgkit/remote_client.js`) routes the field update to
-    `canvas.pushed`'s registered `set` handler, which calls
-    `applyPushedCanvas` in `pg_autosync.js`.  See the module
-    docstring, CANVAS_PUSH SUBSCRIBER.
-    """
-    if _browser_hub is None:
-        return
-    if not isinstance(data, dict):
-        return
-    payload = {
-        "hash":     data.get("hash"),
-        "b64":      data.get("b64"),
-        "width":    data.get("width"),
-        "height":   data.get("height"),
-        "doc_name": data.get("doc_name"),
-    }
-    if not payload["hash"] or not payload["b64"]:
-        return
-    try:
-        _browser_hub.broadcast({
-            "type": "patch",
-            "values": {"canvas.pushed": payload},
-        })
-        _log(f"canvas push forwarded: "
-             f"{payload['width']}x{payload['height']} "
-             f"hash={payload['hash']}")
-    except Exception as e:
-        _log(f"canvas push forward failed: {e}")
-
-
-# ---------------------------------------------------------------------------
-#  Pinned-document helpers
-# ---------------------------------------------------------------------------
-
-def _capture_document_from_response(resp) -> None:
-    """Pin `_target_document_name` from a successful daemon response.
-
-    Only fires once — subsequent responses are ignored so a later doc
-    switch (e.g. controlnets Push) does not move the pin.  Reads the
-    unambiguous `data.document` field; every document-targeting
-    daemon command returns it.
-    """
-    global _target_document_name
-    if not isinstance(resp, dict) or not resp.get("success"):
-        return
-    with _state_lock:
-        if _target_document_name:
-            return
-        data = resp.get("data") or {}
-        doc = data.get("document")
-        if isinstance(doc, str) and doc:
-            _target_document_name = doc
-            _log(f"pinned target document: {doc!r}")
-
-
-def _send_with_pin(command: dict, *,
-                   doc_arg: str = "document",
-                   timeout: float = 30.0) -> dict:
-    """Send a daemon command targeting the pinned document.
-
-    - No pin yet: send `command` unchanged (daemon uses activeDocument);
-      capture the pin from the response.
-    - Pin set: inject `command[doc_arg] = pin`; on a "document … not
-      found" / "matching document" error, clear the pin and retry once
-      without the hint.  The retry's response re-pins against
-      activeDocument().
-    """
-    global _target_document_name
-
-    with _state_lock:
-        pin = _target_document_name
-
-    if pin:
-        payload = {**command, doc_arg: pin}
-        resp = krita_client.send(payload, timeout=timeout)
-        msg = (resp.get("message") or "").lower()
-        stale = (not resp.get("success")) and ("document" in msg)
-        if not stale:
-            _capture_document_from_response(resp)
-            return resp
-        with _state_lock:
-            if _target_document_name == pin:
-                _target_document_name = ""
-                _log(f"pin {pin!r} stale; rebinding to active")
-        # Fall through to unpinned retry.
-
-    resp = krita_client.send(command, timeout=timeout)
-    _capture_document_from_response(resp)
-    return resp
+    if _canvas_push is not None:
+        _canvas_push.start()
 
 
 # ---------------------------------------------------------------------------
 #  PNG helpers
 # ---------------------------------------------------------------------------
-
-def _png_dims_from_b64(b64: str) -> tuple[int, int]:
-    """Return (W, H) from a base64 PNG, using only the IHDR header."""
-    try:
-        raw = base64.b64decode(b64[:64] if len(b64) > 64 else b64)
-        if len(raw) < 24 or raw[:8] != b"\x89PNG\r\n\x1a\n":
-            return (0, 0)
-        w, h = struct.unpack(">II", raw[16:24])
-        return (int(w), int(h))
-    except Exception:
-        return (0, 0)
-
 
 def _decode_bbox(b64: str) -> Optional[tuple[int, int, int, int]]:
     """Return the tight bbox of non-zero pixels in a grayscale PNG."""
@@ -497,29 +316,6 @@ def _decode_bbox(b64: str) -> Optional[tuple[int, int, int, int]]:
         return (x0, y0, x1 - x0, y1 - y0)
     except Exception:
         return None
-
-
-# ---------------------------------------------------------------------------
-#  /version — liveness probe for the daemon's registry sweep
-# ---------------------------------------------------------------------------
-
-def handle_version(_payload) -> dict:
-    """Liveness probe answered with no state worth versioning.
-
-    The daemon's sweep thread POSTs `/version` at `_SWEEP_INTERVAL_S`
-    (300 s) intervals to decide whether each registered playground
-    is still alive.  Any 2xx response keeps the registry entry alive.
-    See `kritomatic_daemon/handlers/playgrounds.py`'s SWEEP: WHAT
-    "DEAD" MEANS.
-
-    Inpaint has no version state worth advertising — all mutable
-    state is queried via `/resources`, `/rotation`, `/crop_frame`.
-    Controlnets registers its own `/version` that returns the
-    workflow file's content hash, because its
-    `ControlNetsConditioning` ComfyUI node uses that hash as an
-    `IS_CHANGED` value.  Inpaint does not need anything equivalent.
-    """
-    return {"success": True, "version": ""}
 
 
 # ---------------------------------------------------------------------------
@@ -674,56 +470,6 @@ def handle_resources(_payload) -> dict:
 
 
 # ---------------------------------------------------------------------------
-#  /canvas_b64 and /selection_b64 — legacy fallback (kept for older daemons)
-# ---------------------------------------------------------------------------
-
-def handle_canvas_b64(_payload) -> dict:
-    """Return the cached canvas blob.
-
-    `b64` is the raw base64 PNG (no data URL prefix).  `b64` is
-    `None` when no canvas has been synced yet.
-
-    Kept for backward compat with daemons that predate `/resources`.
-    Current daemons call `/resources` exclusively.  See the module
-    docstring, /resources.
-    """
-    with _state_lock:
-        b64 = _canvas_b64 or None
-        w = _canvas_w
-        h = _canvas_h
-    return {
-        "success": True,
-        "b64": b64,
-        "width": w,
-        "height": h,
-    }
-
-
-def handle_selection_b64(_payload) -> dict:
-    """Return the cached selection blob.
-
-    `b64` is the raw base64 PNG.  `b64` is `None` when no mask has
-    been selected — the caller must interpret that as "select all"
-    and use an all-white mask at the context rect's extent (see
-    `pg_inpaint.js::buildWhiteMaskB64`).
-
-    Kept for backward compat with daemons that predate `/resources`.
-    Current daemons call `/resources` exclusively.  See the module
-    docstring, /resources.
-    """
-    with _state_lock:
-        b64 = _selection_b64 or None
-        w = _canvas_w
-        h = _canvas_h
-    return {
-        "success": True,
-        "b64": b64,
-        "width": w,
-        "height": h,
-    }
-
-
-# ---------------------------------------------------------------------------
 #  /rotation — liveness-gated value source for the daemon
 # ---------------------------------------------------------------------------
 
@@ -826,74 +572,6 @@ def handle_crop_frame(_payload) -> dict:
 
 
 # ---------------------------------------------------------------------------
-#  /comfy/status — unchanged
-# ---------------------------------------------------------------------------
-
-def handle_status(_payload) -> dict:
-    try:
-        client = get_client(COMFY_HOST, COMFY_PORT)
-        info = client.object_info()
-    except ComfyError as e:
-        reset_client()
-        return {
-            "success": True,
-            "reachable": False,
-            "message": f"ComfyUI unreachable at {COMFY_HOST}:{COMFY_PORT}: {e}",
-        }
-
-    has_tooling = "ETN_LoadImageCache" in info
-    return {
-        "success": True,
-        "reachable": True,
-        "node_count": len(info),
-        "has_tooling": has_tooling,
-    }
-
-
-# ---------------------------------------------------------------------------
-#  /rebind_document — manual escape hatch
-# ---------------------------------------------------------------------------
-
-def handle_rebind_document(_payload) -> dict:
-    """Clear the pinned target document and re-capture from the
-    daemon's activeDocument().
-
-    Use case: user had controlnets active when inpaint booted, so the
-    pin points at `kritomatic_controlnets`.  After manually switching
-    back to their real doc, this command re-pins to the doc they are
-    now looking at.
-
-    Proactively does one fetch so the pin is populated immediately —
-    otherwise the user would have to trigger an autosync spec change
-    or a manual Refresh before the pin lands.
-    """
-    global _target_document_name
-    with _state_lock:
-        old = _target_document_name
-        _target_document_name = ""
-
-    try:
-        # get_document_composite_b64 returns data.document on success,
-        # which _capture_document_from_response will pin.
-        resp = krita_client.send(
-            {"type": "get_document_composite_b64"}, timeout=30.0,
-        )
-        _capture_document_from_response(resp)
-    except Exception:
-        pass
-
-    with _state_lock:
-        new = _target_document_name
-
-    _log(f"rebind: was {old!r}, now {new!r}")
-    return {
-        "success": True,
-        "message": f"Rebind: was {old!r}, now {new!r}",
-        "data": {"previous": old, "current": new},
-    }
-
-
-# ---------------------------------------------------------------------------
 #  Shared daemon routes — adapted to inpaint's pinning contract
 # ---------------------------------------------------------------------------
 #
@@ -915,20 +593,20 @@ def handle_rebind_document(_payload) -> dict:
 # took the `name`-branch direct; everything else went through
 # `_send_with_pin`.  See the module docstring, PINNED TARGET DOCUMENT.
 
-def _pinned_send(command: dict, *, timeout: float = 60.0) -> dict:
-    ctype = command.get("type")
-    if ctype == "get_document_composite_b64":
-        if command.get("name"):
-            resp = krita_client.send(command, timeout=timeout)
-            _capture_document_from_response(resp)
-            return resp
-        return _send_with_pin(command, doc_arg="name", timeout=timeout)
-    if ctype == "comfy_status":
-        return krita_client.send(command, timeout=timeout)
-    return _send_with_pin(command, doc_arg="document", timeout=timeout)
+_pin = krita_pin.make(krita_client, log_prefix="inpaint")
 
+_png_dims_from_b64 = standard_routes.png_dims_from_b64  # keep local alias
 
-_h = daemon_route_handlers(send=_pinned_send)
+def _read_canvas_state():
+    with _state_lock:
+        return (_canvas_b64 or None, _canvas_w, _canvas_h)
+
+handle_version     = standard_routes.handle_version
+handle_canvas_b64  = standard_routes.make_canvas_b64_handler(_read_canvas_state)
+handle_status      = standard_routes.handle_status
+handle_rebind_document = _pin.rebind_handler
+
+_h = daemon_route_handlers(send=_pin.send)
 
 
 ROUTES = {
@@ -937,7 +615,6 @@ ROUTES = {
     "/sync":                 handle_sync,
     "/resources":            handle_resources,
     "/canvas_b64":           handle_canvas_b64,
-    "/selection_b64":        handle_selection_b64,
     "/rotation":             handle_rotation,
     "/crop_frame":           handle_crop_frame,
     "/comfy/status":         handle_status,

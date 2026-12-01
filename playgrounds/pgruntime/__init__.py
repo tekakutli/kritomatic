@@ -113,6 +113,21 @@ PACKAGE CONTENTS
                                 modal (DOM, CSS, and rendering logic).
                                 Consumes a `hubCtrl` from
                                 `pgruntime.hub_control`.
+    pgruntime.krita_pin          Pinned target document state machine
+                                 (`make(krita_client, log_prefix)` →
+                                 `PinnedSender(send, rebind_handler)`).
+                                 Consumed by rmbg and inpaint.
+    pgruntime.canvas_push        Daemon event-bus → browser hub
+                                 canvas push subscriber
+                                 (`make(hub, log_prefix)` →
+                                 `CanvasPush(start)`).  Consumed by
+                                 rmbg and inpaint.
+    pgruntime.standard_routes    Small route handlers byte-identical
+                                 across canvas-push playgrounds:
+                                 `handle_version`,
+                                 `make_canvas_b64_handler`,
+                                 `handle_status`,
+                                 `png_dims_from_b64`.
 """
 
 __version__ = "0.1.0"

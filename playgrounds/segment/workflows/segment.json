@@ -1,6 +1,8 @@
 {
-  "1":  { "class_type": "LoadImage", "inputs": { "image": "@thesegment" } },
-
+    "1":  { "class_type": "LoadImage",
+            "inputs": { "image": "" },
+            "_meta": { "title": "@thesegment" }
+  },
   "2":  {
     "class_type": "SAM3_Detect",
     "inputs": {
@@ -21,7 +23,8 @@
     "inputs": {
       "images":          ["3", 0],
       "filename_prefix": "kritomatic_segment"
-    }
+    },
+    "_meta": { "title": "@thedownload" }
   },
 
   "5":  {

@@ -4,31 +4,27 @@ and the boot-sync routine.
 IMAGE SOURCE
 ============
 The image is pulled exclusively from the daemon via `@thesegment`
-(see `pg_autosync.js`).  There is no local-file pick, drop, or
-clear-image path.  The two image-related controls in the panel are:
+(see `pg_autosync.js`).  No local-file pick, drop, or clear-image
+path.  The two image-section controls:
 
-  · **Refresh @thesegment** — bypasses the spec-change gate to
-    re-read the pixels behind a constant spec (e.g. the user painted
-    on the layer in Krita, but the source/layer picker didn't move).
-    Routes through `resolveCanvasSpec` + `fetchAndSetCanvas` so it
-    goes through the same registry-first / config-fallback path as
-    the poller.
+  · **Refresh @thesegment** — bypasses the spec-change gate to re-read
+    the pixels behind a constant spec.  Fetches active_state, locates
+    the registered slot, takes its selector (or falls back to
+    `{source:"active"}`), and calls the factory's `fetchSelectedLayer`.
+    No local pin state, no registry-first indirection.
 
-  · **⟲ Rebind doc** — clears the pinned target document and
-    re-captures from `activeDocument()`.  Use when another playground
-    (e.g. inpaint's default doc) stole `activeDocument()` at boot;
-    the daemon now targets the doc the user is actually looking at.
+  · **⟲ Rebind doc** — pure diagnostic.  Posts to `/rebind_document`,
+    which on the server side just returns the daemon's current active
+    document name.  There is no pin to clear.
 
-Both are also exposed as pgkit actions (`action.refreshCanvas`,
-`action.rebindDoc`) for scripting clients.
-
-UPDATE LOG
-==========
-Inpainting section and its placeholder button have been removed —
-inpainting lives in its own playground (`playgrounds/inpaint`).  Every
-other action — export/import, Krita actions, pgkit registrations,
-mask-row select/delete, `pgkitHandleSelect`, `segmentBootSync` — is
-unchanged."""
+KRITA STATUS CHECK
+==================
+The shared `installKritaStatusCheck` factory from pgruntime wires the
+button.  Segment's `checkKritaStatus` (from `pg_krita_client.js`) is
+already configured with segment's `/krita/status` URL prefix, so we
+pass the bound function rather than construct a fresh `makeKritaClient()`
+(which would fall back to `/krita_status` — wrong endpoint for segment).
+"""
 
 PANEL_BINDINGS_JS = r"""
 import { board } from "./pg_state.js";
@@ -52,15 +48,50 @@ import { runSegmentAll, runRefine,
 import { checkKritaStatus, applyToKrita, extractMaskToLayer,
          exportMaskAsLayer, importKritaMasks, fetchActiveState }
   from "./pg_krita_client.js";
-import { resolveCanvasSpec, fetchAndSetCanvas } from "./pg_autosync.js";
+import { fetchAndSetCanvas } from "./pg_autosync.js";
+import { installKritaStatusCheck }
+  from "./pgruntime/js/daemon_client.js";
 import {
   pgkitRegisterAction, pgkitRegisterLevel, pgkitNotifyAll,
 } from "./pgkit/remote_client.js";
 import { flashStatus } from "./pgkit/panel_core.js";
 
 /* ============================================================
+   Krita status check
+   ============================================================
+   `checkKritaStatus` from `pg_krita_client.js` is a bound function
+   that already POSTs to segment's `/krita/status` (not the default
+   `/krita_status`).  Passing it as `client.checkKritaStatus` wires
+   the factory without duplicating the URL config. */
+
+const _kritaCheck = installKritaStatusCheck({
+  client:  { checkKritaStatus },
+  buttonId: "kritaCheckBtn",
+  statusId: "kritaStatus",
+  labelOk: "\u2713 reachable",
+  labelBad: "\u2717 not reachable",
+  titleOk: "Kritomatic daemon at localhost:12346",
+  titleBad: "Start Krita with the Kritomatic Daemon plugin enabled",
+  onStatus: (ok, res) => {
+    if (!ok) {
+      try { console.error("[segment] krita:",
+        (res && res.message) || "not reachable"); } catch (_) {}
+    }
+  },
+});
+
+/* ============================================================
    Manual @thesegment refresh
-   ============================================================ */
+   ============================================================
+   Pattern:
+     1. fetch active_state
+     2. locate this playground's entry in state.data.playgrounds
+     3. locate the @thesegment layer slot
+     4. take its selector (with a source=active fallback)
+     5. fetchSelectedLayer(selector)
+
+   No resolveCanvasSpec, no server-side pin.  The daemon resolves
+   activeDocument() itself on the fetch. */
 
 async function _refreshCanvasAction() {
   flashStatus("refreshing @thesegment\u2026", "");
@@ -71,36 +102,32 @@ async function _refreshCanvasAction() {
     flashStatus("@thesegment refresh failed: " + e.message, "bad");
     return;
   }
-  if (!state || !state.success) {
-    flashStatus(
-      "@thesegment refresh failed: "
-        + ((state && state.message) || "no active state"),
-      "bad",
-    );
+  if (!state || state.daemon_reachable === false) {
+    flashStatus("@thesegment refresh failed: daemon unreachable", "bad");
     return;
   }
-
-  // Same registry-first / config-fallback spec resolution the
-  // autosync poller uses, so the manual button and the automatic
-  // path can never diverge.
-  const spec = resolveCanvasSpec(state.data || null);
-  if (!spec) {
-    flashStatus(
-      "@thesegment spec not set \u2014 pick a source in the docker",
-      "warn",
-    );
+  const playgrounds = (state.data && state.data.playgrounds) || [];
+  const entry = playgrounds.find(p => p.id === "segment");
+  const slots = (entry && entry.layer_slots) || [];
+  const slot = slots.find(s => s.id === "@thesegment");
+  if (!slot) {
+    flashStatus("@thesegment not registered", "warn");
     return;
   }
-
-  await fetchAndSetCanvas(spec);
+  const selector = slot.selector
+    || { source: "active", layer_name: null };
+  await fetchAndSetCanvas(selector);
 }
 
 /* ============================================================
-   Rebind target document
-   ============================================================ */
+   Rebind — diagnostic only
+   ============================================================
+   There is no pin state to clear on the server anymore.  The button
+   is now a simple "which document does the daemon think is active?"
+   probe. */
 
 async function _rebindDocAction() {
-  flashStatus("rebinding target document\u2026", "");
+  flashStatus("checking active document\u2026", "");
   try {
     const res = await fetch("/rebind_document", {
       method: "POST",
@@ -115,8 +142,7 @@ async function _rebindDocAction() {
       );
       return;
     }
-    flashStatus(data.message || "rebound", "ok");
-    await _refreshCanvasAction();
+    flashStatus(data.message || "done", "ok");
   } catch (e) {
     flashStatus("rebind failed: " + e.message, "bad");
   }
@@ -240,17 +266,7 @@ export async function runRefineAction() {
 
 /* ============================================================
    Undo / redo
-   ============================================================
-   Undo pops the "before" state off opLog, captures the current
-   "after" state into redoLog, and applies the "before".
-   Redo pops the "after" state off redoLog, captures the current
-   "before" state back into opLog (without clearing redoLog, so a
-   second redo can follow), and applies the "after".
-
-   pushOp's default clearRedo=true invalidates the redo history on
-   every new action, which is the standard contract. The redo path
-   passes clearRedo=false so this "undo the redo" op leaves the
-   remaining redo history intact. */
+   ============================================================ */
 
 function _captureCurrentRefine(maskIdx) {
   const m = board.masks[maskIdx];
@@ -311,8 +327,6 @@ export async function redoAction() {
 
   if (op.type === 'refine') {
     const before = _captureCurrentRefine(op.maskIdx);
-    // clearRedo=false keeps the rest of the redo history intact so a
-    // second redo can follow without re-pushing.
     if (before) pushOp(before, false);
     replaceMaskAt(op.maskIdx, op.prevB64);
     flashStatus("redid mask #" + (op.maskIdx + 1) + " edit", "ok");
@@ -405,7 +419,7 @@ function _getExportPositionArg() {
 }
 
 /* ============================================================
-   Export (checkbox-aware)
+   Export
    ============================================================ */
 
 function _downloadDataUrl(dataUrl, filename) {
@@ -430,7 +444,6 @@ async function _exportAction() {
     flashStatus("exporting " + indices.length + " mask(s) to Krita\u2026", "");
     let ok = 0, failed = 0;
     let firstError = "";
-    let lastLayer = "";
     for (const i of indices) {
       const m = board.masks[i];
       if (!m || !m.b64) continue;
@@ -447,8 +460,6 @@ async function _exportAction() {
         });
         if (res && res.success) {
           ok += 1;
-          const nm = (res.data || {}).layer_name;
-          if (nm) lastLayer = nm;
         } else {
           failed += 1;
           if (!firstError) firstError = (res && res.message) || "unknown";
@@ -472,7 +483,6 @@ async function _exportAction() {
     return;
   }
 
-  // Legacy: save as PNG files.
   let count = 0;
   for (const i of indices) {
     const m = board.masks[i];
@@ -564,12 +574,6 @@ function _kritaMarkUnreachable(reason) {
   try {
     console.error("[segment] krita:", reason || "not reachable");
   } catch (_) {}
-}
-
-async function _kritaStatusRefresh() {
-  const s = await checkKritaStatus();
-  if (s.reachable) _kritaMarkReachable();
-  else             _kritaMarkUnreachable(s.message || "not reachable");
 }
 
 function _kritaGetTargetLayer() {
@@ -700,7 +704,6 @@ async function _kritaExportTransparency() {
 }
 
 async function _kritaExportExtract(mode) {
-  // mode is 'extract_new_layer' or 'extract_duplicate'
   const indices = board.selectedMaskIndices.slice();
   if (indices.length === 0) {
     flashStatus("no masks selected", "warn");
@@ -828,7 +831,7 @@ export function installPanelBindings() {
     "runBtn", "segmentAllBtn", "cancelBtn", "undoBtn", "redoBtn",
     "clearPointsBtn", "clearRegionBtn",
     "kritaImportMasksBtn",
-    "refreshCanvasBtn", "kritaCheckBtn", "rebindDocBtn",
+    "refreshCanvasBtn", "rebindDocBtn",
     "exportBtn", "exportCombinedBtn",
     "kritaSelectionBtn", "kritaTransparencyBtn",
     "kritaExtractNewLayerBtn", "kritaExtractDuplicateBtn",
@@ -844,7 +847,6 @@ export function installPanelBindings() {
   if (el.clearRegionBtn) el.clearRegionBtn.addEventListener("click", _clearRegionAction);
   if (el.kritaImportMasksBtn) el.kritaImportMasksBtn.addEventListener("click", _kritaImportMasksAction);
   if (el.refreshCanvasBtn)    el.refreshCanvasBtn.addEventListener("click", _refreshCanvasAction);
-  if (el.kritaCheckBtn)       el.kritaCheckBtn.addEventListener("click", _kritaStatusRefresh);
   if (el.rebindDocBtn)        el.rebindDocBtn.addEventListener("click", _rebindDocAction);
   if (el.exportBtn)     el.exportBtn.addEventListener("click", _exportAction);
   if (el.exportCombinedBtn) el.exportCombinedBtn.addEventListener("click", _exportCombinedAction);
@@ -855,6 +857,9 @@ export function installPanelBindings() {
     () => _kritaExportExtract("extract_new_layer"));
   if (el.kritaExtractDuplicateBtn) el.kritaExtractDuplicateBtn.addEventListener("click",
     () => _kritaExportExtract("extract_duplicate"));
+
+  // Krita status check button is wired by installKritaStatusCheck()
+  // above; no listener here.
 
   const toKritaEl = document.getElementById("exportToKrita");
   const atCurrentEl = document.getElementById("exportAtCurrentLayer");
@@ -931,10 +936,10 @@ pgkitRegisterAction("action.refreshCanvas", {
 pgkitRegisterAction("action.rebindDoc", {
   label: "Rebind doc", scope: "global", run: _rebindDocAction,
   meta: { variant: "plain",
-          description: "Re-pin segment to the currently active Krita document." },
+          description: "Report which Krita document the daemon currently considers active." },
 });
 pgkitRegisterAction("action.kritaCheck", {
-  label: "Check Krita", scope: "global", run: _kritaStatusRefresh,
+  label: "Check Krita", scope: "global", run: _kritaCheck,
   meta: { variant: "plain" },
 });
 pgkitRegisterAction("action.kritaImportMasks", {
@@ -943,11 +948,7 @@ pgkitRegisterAction("action.kritaImportMasks", {
   meta: { variant: "plain",
           description: "Read the selected mask or paint layer(s) in " +
                        "Krita as base64 masks and append them to the " +
-                       "playground mask stack. Multi-selection works on " +
-                       "Krita builds that expose the selection via " +
-                       "View.selectedNodes / Document.selectedNodes / " +
-                       "Node.isSelected; otherwise the active layer is " +
-                       "imported." },
+                       "playground mask stack." },
 });
 pgkitRegisterAction("action.kritaSelection", {
   label: "Set as selection", scope: "global", run: _kritaExportSelection,
@@ -1049,6 +1050,6 @@ export function segmentBootSync() {
   syncMaskList();
   pgkitNotifyAll();
   _checkStatusAction();
-  _kritaStatusRefresh();
+  _kritaCheck();
 }
 """

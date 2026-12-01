@@ -10,46 +10,9 @@ changed:
     region   #regionCanvas   live stroke OR edge dots
     overlay  #overlayCanvas  points, drafts, chrome text
 
-Per-layer repaint triggers:
-
-    image    imageHash, image dims, zoom, pan, viewport,
-             selectedMaskIndices, hoveredMaskIdx, masksVersion
-    region   selectedMaskIdx + that mask's regionCanvas identity,
-             regionStrokeActive, regionStrokeIsErase, imageHash,
-             zoom, pan, viewport, masksVersion
-    overlay  imageHash, image dims, zoom, pan, viewport,
-             mouse position (only when the mouse matters), region
-             mode/tool/subtract/size, resize anchor, lasso/freehand
-             state, staging count, per-mask point count, chrome text
-
-`view.zoom` and `view.panX/panY` appear in all three (they translate
-every layer).  During a brush stroke, `regionStrokeActive` forces a
-region repaint every frame regardless of sig (the underlying region
-canvas mutates per frame).  When the stroke ends, `regionStrokeActive`
-flips false and the sig mismatch catches the transition back to edge
-dots.
-
-CHROME TEXT — CACHED AS AN OFFSCREEN BLIT
-=========================================
-`_drawChromeText` runs whenever the overlay repaints.  The text only
-changes on: zoom, image dims, selection, refineModel, region tool /
-subtract state, lasso/freehand vertex count, staging count, masks
-count.  On pan-only overlay repaints the text is unchanged and the
-cache blits a pre-shaped RGBA canvas with one `drawImage` instead of
-re-shaping the string with `fillText`.
-
-POINTS ON THE OVERLAY
-=====================
-Points live on the overlay canvas, not the image canvas.  Point
-mutations (add / remove) are discrete events; the overlay repaint is
-cheap (arcs + fills).  Keeping points off the image layer means a
-point click doesn't redraw the image or the mask tints.
-
-EMPTY STATE
-===========
-When no image is loaded, the image canvas paints its dark fill and
-the empty-state text; region and overlay return early (their pixels
-stay transparent)."""
+`makeChromeText` from pgruntime owns the offscreen chrome cache.
+It measures and rasterises only on text change; a blit on a hit.
+"""
 
 VIEW_JS = r"""
 import {
@@ -57,6 +20,7 @@ import {
   board, view, fittedImageRect, _layerSigs, _getMasksVersion,
 } from "./pg_state.js";
 import { selectedMask } from "./pg_masks.js";
+import { makeChromeText } from "./pgruntime/js/chrome.js";
 import { drawImageLayer } from "./pg_view_image.js";
 import { drawRegionLayer } from "./pg_view_region.js";
 import { drawPoints } from "./pg_view_points.js";
@@ -92,7 +56,7 @@ function _regionSig() {
   return (board.imageHash || "none")
        + "|" + idx
        + "|" + (m.regionCanvas ? "1" : "0")
-       + "|" + (m._regionVersion || 0)                 // ADD
+       + "|" + (m._regionVersion || 0)
        + "|" + (board.regionStrokeActive ? "1" : "0")
        + "|" + (board.regionStrokeIsErase ? "1" : "0")
        + "|" + _transformKey()
@@ -102,8 +66,6 @@ function _regionSig() {
 
 function _overlaySig() {
   const sm = selectedMask();
-  // Only include mouse coords when a draft actually depends on them;
-  // otherwise overlay repaints for no reason on every mousemove.
   const mouseMatters =
     (board.regionMode && board.regionTool === 'brush' && sm) ||
     board.lassoPoints.length > 0 ||
@@ -135,13 +97,7 @@ function _overlaySig() {
 
 /* ============================================================
    Chrome text — the one-line status bar at top-left
-   ============================================================
-   Label priority:
-
-     single mask selected   "REFINING MASK N via SAM2" + region/lasso/freehand
-     multiple selected      "MULTIPLE SELECTED"
-     no masks yet           "STAGING MODE — place points then Segment All"
-     masks but none picked  "NO MASK SELECTED" */
+   ============================================================ */
 
 function _chromeText(sm) {
   const selIdx = (board.selectedMaskIndices.length === 1)
@@ -175,34 +131,10 @@ function _chromeText(sm) {
        + "   \u00b7   MASKS " + board.masks.length;
 }
 
-let _chromeCache = { key: null, canvas: null };
-
-function _drawChromeText(sm) {
-  const text = _chromeText(sm);
-
-  let entry = _chromeCache;
-  if (entry.key !== text) {
-    // Measure once — only on text change.
-    overlayCtx.save();
-    overlayCtx.font = "700 10px 'JetBrains Mono', monospace";
-    const w = Math.ceil(overlayCtx.measureText(text).width) + 4;
-    overlayCtx.restore();
-
-    const c = document.createElement("canvas");
-    c.width  = Math.max(1, w);
-    c.height = 20;
-    const cx = c.getContext("2d");
-    cx.font = "700 10px 'JetBrains Mono', monospace";
-    cx.fillStyle = "#5a6774";
-    cx.textAlign = "left";
-    cx.textBaseline = "top";
-    cx.fillText(text, 0, 0);
-
-    entry = _chromeCache = { key: text, canvas: c };
-  }
-
-  overlayCtx.drawImage(entry.canvas, 14, 14);
-}
+const _drawChromeText = makeChromeText(overlayCtx, () => {
+  const sm = selectedMask();
+  return _chromeText(sm);
+}, { x: 14, y: 14 });
 
 /* ============================================================
    Layer draws
@@ -249,7 +181,7 @@ function _drawOverlayCanvas() {
   drawBrushCursor(r);
   drawLassoDraft();
   drawFreehandDraft();
-  _drawChromeText(sm);
+  _drawChromeText();
 }
 
 /* ============================================================

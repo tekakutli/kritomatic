@@ -1,6 +1,12 @@
 {
-  "1": { "class_type": "LoadImage", "inputs": { "image": "@thesegment" } },
-  "2": { "class_type": "LoadImage", "inputs": { "image": "@current_mask" } },
+  "1":  { "class_type": "LoadImage",
+          "inputs": { "image": "" },
+          "_meta": { "title": "@thesegment" }
+  },
+  "2":  { "class_type": "LoadImage",
+          "inputs": { "image": "" },
+          "_meta": { "title": "@current_mask" }
+  },
   "3": { "class_type": "ImageToMask",
          "inputs": { "image": ["2", 0], "channel": "red" } },
   "4": {
@@ -32,6 +38,7 @@
          "inputs": { "value": "[{\"x\": 0, \"y\": 0}]" } },
   "8": { "class_type": "MaskToImage", "inputs": { "mask": ["5", 0] } },
   "9": { "class_type": "SaveImage",
+         "_meta": { "title": "@theoutput" },
          "inputs": {
            "images":          ["8", 0],
            "filename_prefix": "kritomatic_refine"

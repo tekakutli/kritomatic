@@ -7,6 +7,11 @@ boilerplate.  Extensions are opt-in via `opts`:
     overlay:  true    — creates the transparent overlay canvas,
                         adds `_scheduleDrawView` / `_setDrawView`
                         and a `_layerSigs` cache keyed by layer name
+    region:   true    — creates the transparent region canvas, next
+                        to the overlay.  No behaviour is attached to
+                        it; the caller decides what to draw there.
+                        Exported as `regionCanvas` / `regionCtx` on
+                        the returned bundle.
     rotation: true    — view gains a `rotation` field; imageToScreen
                         and screenToImage apply/undo the rotation
                         around the image's centre
@@ -31,6 +36,7 @@ import {
 
 export function makeStateBase(canvasEl, opts = {}) {
   const useOverlay  = !!opts.overlay;
+  const useRegion   = !!opts.region;
   const useRotation = !!opts.rotation;
   const hooks       = opts.applyHooks || {};
 
@@ -55,6 +61,17 @@ export function makeStateBase(canvasEl, opts = {}) {
     overlayCtx = overlayCanvas.getContext("2d");
   }
 
+  /* ---- Region canvas ---- */
+
+  let regionCanvas = null;
+  let regionCtx    = null;
+  if (useRegion) {
+    regionCanvas = document.createElement("canvas");
+    regionCanvas.id = "regionCanvas";
+    document.body.appendChild(regionCanvas);
+    regionCtx = regionCanvas.getContext("2d");
+  }
+
   /* ---- Board — universal image fields only ---- */
 
   const board = {
@@ -67,7 +84,9 @@ export function makeStateBase(canvasEl, opts = {}) {
 
   /* ---- Per-layer sig cache (used by sig-based renderers) ---- */
 
-  const _layerSigs = { image: null, overlay: null };
+  const _layerSigs = { image: null };
+  if (useOverlay) _layerSigs.overlay = null;
+  if (useRegion)  _layerSigs.region  = null;
 
   /* ---- Masks version counter ---- */
 
@@ -279,8 +298,17 @@ export function makeStateBase(canvasEl, opts = {}) {
       overlayCtx.setTransform(_dpr, 0, 0, _dpr, 0, 0);
     }
 
+    if (useRegion && regionCanvas) {
+      regionCanvas.width  = Math.round(cw * _dpr);
+      regionCanvas.height = Math.round(ch * _dpr);
+      regionCanvas.style.width  = cw + "px";
+      regionCanvas.style.height = ch + "px";
+      regionCtx.setTransform(_dpr, 0, 0, _dpr, 0, 0);
+    }
+
     _layerSigs.image = null;
-    _layerSigs.overlay = null;
+    if (useOverlay) _layerSigs.overlay = null;
+    if (useRegion)  _layerSigs.region  = null;
 
     clampPan();
     if (_drawFn) _drawFn();
@@ -295,6 +323,8 @@ export function makeStateBase(canvasEl, opts = {}) {
     ctx,
     overlayCanvas,
     overlayCtx,
+    regionCanvas,
+    regionCtx,
     view,
     board,
     resetView,

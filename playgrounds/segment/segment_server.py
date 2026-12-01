@@ -16,7 +16,7 @@ Routes:
   POST /krita/import         fetch active document composite (used by resource_image source=active)
   POST /krita/import_masks   fetch selected mask or paint layer(s)
   POST /krita/resource_image resolve a `{source, layer_name}` spec to a PNG
-  POST /rebind_document      clear pinned doc + re-capture from activeDocument()
+  POST /rebind_document      diagnostic — report the daemon's active document
 
 EXECUTION MODEL (native v2)
 ===========================
@@ -43,6 +43,19 @@ The workflows are in native ComfyUI v2 form (`LoadImage` with
 `@`-prefixed `image`, `Primitive*` with `_meta.title`, `SaveImage`
 at the terminal).  See `workflows/segment.json` and
 `workflows/sam2_refine.json`.
+
+PINNED-DOCUMENT MECHANISM — REMOVED
+===================================
+Earlier revisions latched the first-seen document name into a
+module-global and injected it into every subsequent daemon command.
+That behaviour is gone.  Every daemon call now goes through
+`krita_client.send` with the payload verbatim; the daemon resolves
+`activeDocument()` itself on each call.  `handle_rebind_document`
+is a pure diagnostic — there is no server state to clear.
+
+The shared `daemon_route_handlers()` factory is used with the default
+`krita_client.send`, so "Refresh @thesegment" hits the same
+server-side code path as every other playground's daemon fetch.
 
 LAZY `pg_comfy.image` IMPORT
 ============================
@@ -107,9 +120,6 @@ _workflow_refine:  Optional[dict] = None
 _slot_tables_lock = Lock()
 _slot_tables_cache: dict = {}  # str(path) -> (resource_slots, param_slots, output_nodes)
 
-_target_document_name: str = ""
-_target_lock = Lock()
-
 _proxy_lock = Lock()
 _proxy: Optional[ProxyV2] = None
 
@@ -162,51 +172,6 @@ def _invalidate_proxy() -> None:
     global _proxy
     with _proxy_lock:
         _proxy = None
-
-
-# ---------------------------------------------------------------------------
-#  Pinned-document helpers
-# ---------------------------------------------------------------------------
-
-def _capture_document_from_response(resp) -> None:
-    global _target_document_name
-    if not isinstance(resp, dict) or not resp.get("success"):
-        return
-    with _target_lock:
-        if _target_document_name:
-            return
-        data = resp.get("data") or {}
-        doc = data.get("document")
-        if isinstance(doc, str) and doc:
-            _target_document_name = doc
-            _log(f"pinned target document: {doc!r}")
-
-
-def _send_with_pin(command: dict, *,
-                   doc_arg: str = "document",
-                   timeout: float = 30.0) -> dict:
-    global _target_document_name
-    with _target_lock:
-        pin = _target_document_name
-
-    if pin:
-        payload = {**command, doc_arg: pin}
-        resp = krita_client.send(payload, timeout=timeout)
-        msg = (resp.get("message") or "").lower()
-        stale = (not resp.get("success")
-                 and resp.get("status") != "success"
-                 and "document" in msg)
-        if not stale:
-            _capture_document_from_response(resp)
-            return resp
-        with _target_lock:
-            if _target_document_name == pin:
-                _target_document_name = ""
-                _log(f"pin {pin!r} stale; rebinding to active")
-
-    resp = krita_client.send(command, timeout=timeout)
-    _capture_document_from_response(resp)
-    return resp
 
 
 # ---------------------------------------------------------------------------
@@ -876,7 +841,7 @@ def _extract_with_post_apply(payload: dict, edge: dict) -> dict:
         "mode": daemon_mode,
         **edge,
     }
-    extract_resp = _send_with_pin(extract_cmd, timeout=60.0)
+    extract_resp = krita_client.send(extract_cmd, timeout=60.0)
     if extract_resp.get("status") != "success":
         return {
             "success": False,
@@ -894,7 +859,7 @@ def _extract_with_post_apply(payload: dict, edge: dict) -> dict:
 
     blend_mode = payload.get("blend_mode") or ""
     if blend_mode:
-        r = _send_with_pin({
+        r = krita_client.send({
             "type": "set_layer_blend_mode",
             "layer_name": new_layer,
             "blend_mode": blend_mode,
@@ -912,7 +877,7 @@ def _extract_with_post_apply(payload: dict, edge: dict) -> dict:
             post_warnings.append(f"opacity not an integer: {opacity!r}")
         else:
             if 0 <= op_int <= 255:
-                r = _send_with_pin({
+                r = krita_client.send({
                     "type": "set_layer_opacity",
                     "layer_name": new_layer,
                     "opacity": op_int,
@@ -928,7 +893,7 @@ def _extract_with_post_apply(payload: dict, edge: dict) -> dict:
 
     group_name = payload.get("group_name") or ""
     if group_name:
-        r = _send_with_pin({
+        r = krita_client.send({
             "type": "move_layer_to_group",
             "layer_name": new_layer,
             "group_name": group_name,
@@ -976,7 +941,7 @@ def handle_krita_apply(payload: dict) -> dict:
             "mode": sel_mode,
             **edge,
         }
-        return _normalize_response(_send_with_pin(command, timeout=60.0))
+        return _normalize_response(krita_client.send(command, timeout=60.0))
 
     if mode == "transparency":
         command = {
@@ -985,7 +950,7 @@ def handle_krita_apply(payload: dict) -> dict:
             "layer_name": payload.get("layer_name") or "",
             **edge,
         }
-        return _normalize_response(_send_with_pin(command, timeout=60.0))
+        return _normalize_response(krita_client.send(command, timeout=60.0))
 
     if mode == "export_layer":
         command = {
@@ -995,72 +960,54 @@ def handle_krita_apply(payload: dict) -> dict:
             "above_layer": payload.get("above_layer") or "",
             **edge,
         }
-        return _normalize_response(_send_with_pin(command, timeout=60.0))
+        return _normalize_response(krita_client.send(command, timeout=60.0))
 
     return _extract_with_post_apply(payload, edge)
 
 
 def handle_rebind_document(_payload) -> dict:
-    global _target_document_name
-    with _target_lock:
-        old = _target_document_name
-        _target_document_name = ""
+    """Diagnostic: report which document the daemon considers active.
 
+    With the pinned-document mechanism removed there is no server-side
+    pin state to clear — the daemon resolves `activeDocument()` on
+    every call.  This route exists only so the panel's "⟲ Rebind doc"
+    button has something to report back to the user.
+    """
     try:
         resp = krita_client.send(
             {"type": "get_document_composite_b64"}, timeout=30.0,
         )
-        _capture_document_from_response(resp)
-    except Exception:
-        pass
+    except Exception as e:
+        return {"success": False, "message": str(e)}
 
-    with _target_lock:
-        new = _target_document_name
+    if not isinstance(resp, dict) or not resp.get("success"):
+        msg = "daemon rejected the command"
+        if isinstance(resp, dict):
+            msg = resp.get("message") or msg
+        return {"success": False, "message": msg}
 
-    _log(f"rebind: was {old!r}, now {new!r}")
+    data = resp.get("data") or {}
+    doc = data.get("document") or ""
+
+    _log(f"rebind: active document is {doc!r}")
     return {
         "success": True,
-        "message": f"Rebind: was {old!r}, now {new!r}",
-        "data": {"previous": old, "current": new},
+        "message": f"Active document: {doc!r}",
+        "data":    {"current": doc},
     }
 
 
 # ---------------------------------------------------------------------------
-#  Shared daemon routes — adapted to segment's pinning + caching contract
+#  Shared daemon routes
 # ---------------------------------------------------------------------------
 #
-# The shared `daemon_route_handlers(send=...)` factory accepts a uniform
-# `send(command, timeout=...)` callable.  Segment's `_send_with_pin`
-# dispatches on command type:
-#
-#   · get_document_composite_b64  with an explicit `name`  → direct send,
-#                                    then _capture_document_from_response
-#   · get_document_composite_b64  without `name`          → _send_with_pin
-#                                                              doc_arg="name"
-#   · comfy_status                                        → direct send
-#   · everything else                                     → _send_with_pin
-#                                                              doc_arg="document"
-#
-# `_pinned_send` is that dispatch, wired to the shared handlers' uniform
-# signature.  It mirrors the behavior segment has always had:
-# `_fetch_active_state` never pinned `comfy_status`; `handle_krita_import`
-# took the `name`-branch direct; everything else went through
-# `_send_with_pin`.
+# Segment used to route every daemon command through a local
+# `_send_with_pin` that injected a latched document name.  That
+# mechanism is gone.  The shared `daemon_route_handlers()` factory
+# uses the default `krita_client.send` with the payload verbatim,
+# so `activeDocument()` resolution happens in the daemon.
 
-def _pinned_send(command: dict, *, timeout: float = 60.0) -> dict:
-    ctype = command.get("type")
-    if ctype == "get_document_composite_b64":
-        if command.get("name"):
-            resp = krita_client.send(command, timeout=timeout)
-            _capture_document_from_response(resp)
-            return resp
-        return _send_with_pin(command, doc_arg="name", timeout=timeout)
-    if ctype == "comfy_status":
-        return krita_client.send(command, timeout=timeout)
-    return _send_with_pin(command, doc_arg="document", timeout=timeout)
-
-
-_h = daemon_route_handlers(send=_pinned_send)
+_h = daemon_route_handlers()
 
 
 # Segment caches the raw PNG bytes by hash at import time, so

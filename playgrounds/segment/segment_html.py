@@ -1,34 +1,22 @@
 """Segment playground HTML assembly and module manifest.
 
-`_setDrawView` is wired at boot alongside `_setDraw`, so
-`_scheduleDrawView()` can repaint the canvas without touching the
-panel.  In segment this wiring is defensive — `drawView()` already
-does sig-based layer dispatch, so `_scheduleDraw` (which calls
-`draw()` → `drawView()` + panel syncs) and `_scheduleDrawView` (which
-calls `drawView()` only) both short-circuit to the same set of layer
-repaints when state is unchanged.  The distinction matters when a
-caller knows the panel didn't change: `_scheduleDrawView` skips
-`syncPanelFields` + `syncMaskList` entirely.
-
 The module list is ordered from leaf to entry point.  `pgkit_modules()`
 supplies the shared shell.  Every other module is a Python-side string
 constant (the `_JS` suffix) imported from its own Python file.
 
-The order in the manifest does not affect runtime — every module is an
-ES module with its own imports resolved at load time.  It only affects
-the readability of `curl /modules/pg_state.js` debug output.
+`render_or_exit` wraps `page()` for clean exit on JS syntax errors.
+`render()` memoises the successful result for the process lifetime —
+`serve_playground` calls the renderer twice per spawn (once to write
+the initial `.html` file, once inside `serve_nonblocking`), both with
+identical inputs, and the second call is pure waste (js_check is
+parallelised but still ~20-50 ms of browser-idle time saved per spawn).
+Every playground's html module in this package caches the same way.
 
-This playground is segmentation-only.  Inpainting lives in
-`playgrounds/inpaint`; its `pg_inpaint.js` and `pg_view_inpaint.js`
-modules are not part of this manifest.
-
-AUTOSYNC
-========
-`startAutosync()` is called at boot to begin polling the daemon for
-`@thesegment` spec changes and batch-end canvas updates.  See
-`pg_autosync.js`'s module docstring."""
-
-import sys
+`_setDraw` and `_setDrawView` are wired at boot alongside
+`setPanelDraw` / `setRemoteDraw`.  `startAutosync()` begins polling
+the daemon for `@thesegment` spec changes and batch-end canvas
+updates.  See `pg_autosync.js`'s docstring.
+"""
 
 from  .pg_base import PG_CSS, PG_PANEL_BODY
 from  .pg_tuning import TUNING_JS
@@ -52,10 +40,10 @@ from  .pg_panel_scrubs import PANEL_SCRUBS_JS
 from  .pg_panel_bindings import PANEL_BINDINGS_JS
 from  .pg_autosync import AUTOSYNC_JS
 
-from pgkit.html_shell import page
-from pgkit.js_check import JsSyntaxError
+from pgkit.html_shell  import page
 from pgkit.modules     import pgkit_modules
 from pgruntime.modules import pgruntime_modules
+from pgruntime.html    import render_or_exit
 
 
 _BOOT_JS = r"""
@@ -137,9 +125,28 @@ def module_sources():
     return dict(_MODULE_SOURCES)
 
 
+# Single-shot render memo.  `serve_playground` calls `html_render()`
+# twice per spawn — once to write the initial file, once inside
+# `pgkit.server.serve_nonblocking`.  Both calls have identical inputs
+# (module-level `_MODULE_SOURCES`; static `PG_PANEL_BODY` / `PG_CSS`;
+# constant `status_text`), so the output is deterministic.  Caching
+# skips the second `page()` render, which pays a full js_check pass
+# (~20-50 ms wall, more on cold cache).  Every playground's html
+# module in this package uses the same cache.  The cache is only
+# populated on success — `render_or_exit` calls sys.exit on
+# JsSyntaxError, so a fixed file works on the next spawn.  If any
+# page() input ever becomes dynamic (per-request status_text, hot-
+# reload), clear `_render_cache` at the mutator, or drop the cache
+# entirely.
+_render_cache = None
+
+
 def render():
-    try:
-        return page(
+    global _render_cache
+    if _render_cache is not None:
+        return _render_cache
+    _render_cache = render_or_exit(
+        lambda: page(
             title          = "Segment — SAM3 detection, SAM2 refinement",
             panel_title    = "Segment",
             panel_body     = PG_PANEL_BODY,
@@ -147,11 +154,7 @@ def render():
             boot_module    = BOOT_MODULE,
             extra_css      = PG_CSS,
             status_text    = "waiting for @thesegment",
-        )
-    except JsSyntaxError as err:
-        print(file=sys.stderr)
-        print("=" * 60, file=sys.stderr)
-        print(f"JS syntax error in {err.label}", file=sys.stderr)
-        print(f"  {err.message}", file=sys.stderr)
-        print("=" * 60, file=sys.stderr)
-        sys.exit(1)
+        ),
+        label = "segment_html.py",
+    )
+    return _render_cache

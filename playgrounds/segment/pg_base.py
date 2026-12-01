@@ -3,8 +3,9 @@
 This playground is segmentation-only: SAM3 detection, SAM2 refinement,
 region-constrained refinement, and mask export to Krita.  Inpainting
 lives in its own playground (`playgrounds/inpaint`); the Inpainting
-section, the inpaint button, and the inpaint context rectangle have been
-removed from this file along with the rest of the inpaint scaffolding.
+section, the inpaint button, and the inpaint context rectangle have
+been removed from this file along with the rest of the inpaint
+scaffolding.
 
 IMAGE SOURCE
 ============
@@ -17,19 +18,35 @@ controls that remain are:
     spec (e.g. the user painted on the layer in Krita, but the
     source/layer picker didn't move).
 
-  · **⟲ Rebind doc** — re-pin segment to whatever document is
-    currently active in Krita.
+  · **⟲ Rebind doc** — diagnostic re-probe of the daemon's current
+    active document.  With the pinned-document mechanism removed
+    (see `segment_server.py`'s module docstring, PINNED-DOCUMENT
+    MECHANISM — REMOVED), this button no longer changes server state;
+    it reports which document the daemon currently considers active.
 
 See `pg_autosync.js`'s module docstring for the poll mechanics and
-`segment_server.py`'s for the pinned-document contract.
+`segment_server.py`'s for the daemon-command forwarding contract.
+
+DUPLICATE-ID DEDUPLICATION
+==========================
+The "Export to Krita" section historically carried its own copy of
+`id="kritaCheckBtn"` / `id="kritaStatus"`.  `document.getElementById`
+returns the first match, so the second copy was permanently dead — a
+button that nothing wired a listener to, and a status span that
+nothing wrote to.  The dead block was removed; the Image section's
+copy is now the only one.  `installKritaStatusCheck` (called once in
+`pg_panel_bindings.js`) targets these ids by name and continues to
+work; `_kritaMarkReachable` / `_kritaMarkUnreachable` similarly have
+one unambiguous status span to write to.
 
 OVERLAY CANVASES
 ================
 `#regionCanvas` and `#overlayCanvas` are created dynamically by
-`pg_state.py`.  Their CSS lives here.  They sit above `#c`, have
-transparent backgrounds so the image shows through, and
-`pointer-events: none` so all mouse input still lands on `#c` where
-the event handlers are attached.
+`pg_state.py` (via `makeStateBase({ overlay: true, region: true })`).
+Their CSS lives here.  They sit above `#c`, have transparent
+backgrounds so the image shows through, and `pointer-events: none`
+so all mouse input still lands on `#c` where the event handlers are
+attached.
 
 `#regionCanvas` and `#overlayCanvas` selectors have higher
 specificity than the shared `canvas { … }` rule in
@@ -326,9 +343,10 @@ PG_CSS = r"""
   }
 
   /* ---- overlay canvases (region + points/drafts/chrome) ----
-     Created dynamically by pg_state.py.  Sit above #c, transparent
-     so the image shows through, pointer-events:none so all mouse
-     input lands on #c.  Specificity (100) beats the shared
+     Created dynamically by pg_state.py via makeStateBase({
+     overlay: true, region: true }).  Sit above #c, transparent so
+     the image shows through, pointer-events:none so all mouse input
+     lands on #c.  Specificity (100) beats the shared
      `canvas { … }` rule (1), so `background: transparent` wins. */
   #regionCanvas,
   #overlayCanvas {
@@ -381,7 +399,7 @@ PG_PANEL_BODY = r"""
         <div class="row" style="margin-top:4px;">
           <button id="kritaCheckBtn">Check Krita</button>
           <button id="rebindDocBtn"
-                  title="Re-pin segment to whatever document is currently active in Krita.  Use this if another playground or command stole activeDocument() while segment was open.">
+                  title="Re-probe the daemon's current active document. With the pinned-document mechanism removed, this is a diagnostic — the daemon already resolves activeDocument() on every call.  Useful when debugging 'Refresh @thesegment didn't update my canvas'.">
             ⟲ Rebind doc
           </button>
           <span id="kritaStatus">not checked</span>
@@ -538,10 +556,6 @@ PG_PANEL_BODY = r"""
     <details class="section" open>
       <summary>Export to Krita</summary>
       <div class="section-body">
-        <div class="row">
-          <button id="kritaCheckBtn">Check Krita</button>
-          <span id="kritaStatus">not checked</span>
-        </div>
         <div class="field" style="margin-top:4px;">
           <label>Target layer</label>
           <input type="text" id="kritaTargetLayer" autocomplete="off"

@@ -91,8 +91,8 @@ PACKAGE CONTENTS
     pgruntime.js_state_base     STATE_BASE_JS — makeStateBase()
                                 factory covering every playground's
                                 canvas/view/fit/transform/schedule
-                                boilerplate, with `overlay` and
-                                `rotation` options.
+                                boilerplate, with `overlay`, `region`,
+                                and `rotation` options.
     pgruntime.js_pan_zoom       PAN_ZOOM_JS — installPanZoom().
     pgruntime.js_chrome         CHROME_JS — makeChromeText(), the
                                 cached-chrome-text factory.

@@ -1,25 +1,28 @@
 """Per-frame panel sync: image info, points count, region status,
 button enablement, mask count.
 
-The function is called once per frame from `pg_dispatch.draw()`.
-Every DOM write is guarded against the current DOM value so a
-steady-state frame touches nothing.
+Called once per frame from `pg_dispatch.draw()`.  Every DOM write is
+guarded against the current DOM value so a steady-state frame touches
+nothing.
 
-`kritaImportBtn` is gone along with the removed "+ Import image from
-Krita" button (see `pg_panel_bindings.py`'s module docstring).  The
-image is now pulled exclusively from the daemon via `@thesegment`;
-there is no local import path.  The disable-check for it was null-safe
-and would have done nothing anyway — removing it is dead-code cleanup.
+The imageInfo block delegates to `syncImageInfo` from pgruntime (which
+guards internally).  Everything else — pointsInfo, regionStatus,
+button states, maskCount — is segment-specific and stays local.
 
-IMPORT SPLIT
-============
-`board` comes from `pg_state.js` (leaf).  `selectedMask` and
-`selectedMaskIdx` come from `pg_masks.js`.  Neither import changes
-the body; only the header."""
+POINT-COUNT LOOP
+================
+`pointsInfo` used to compute its positive / negative counts with two
+`.filter()` calls per frame.  Each `.filter()` allocates a fresh array
+even though only the length is used.  At 60 fps with auto-run active
+and points accumulating, that was a non-trivial amount of garbage.  A
+single loop over the array keeps the per-frame cost at zero
+allocations.  Behaviour is identical: same counts, same string.
+"""
 
 PANEL_FIELDS_JS = r"""
 import { board } from "./pg_state.js";
 import { selectedMask, selectedMaskIdx } from "./pg_masks.js";
+import { syncImageInfo } from "./pgruntime/js/panel_fields.js";
 
 let _els = null;
 
@@ -64,14 +67,9 @@ export function syncPanelFields() {
   const e = _get();
 
   if (e.imageInfo) {
-    let text;
-    if (!board.imageHash) {
-      text = "No image loaded \u2014 load a workflow in the docker to pull @thesegment";
-    } else {
-      text = board.imageWidth + " \u00d7 " + board.imageHeight
-           + "   [" + board.imageHash.slice(0, 8) + "\u2026]";
-    }
-    if (e.imageInfo.textContent !== text) e.imageInfo.textContent = text;
+    syncImageInfo(e.imageInfo, board, {
+      hint: "No image loaded \u2014 load a workflow in the docker to pull @thesegment",
+    });
   }
 
   const selIdx = selectedMaskIdx();
@@ -85,9 +83,13 @@ export function syncPanelFields() {
   }
 
   if (e.pointsInfo) {
+    /* Single loop, no per-frame allocation.  See module docstring,
+       POINT-COUNT LOOP. */
     const pts = m ? m.points : board.stagingPoints;
-    const p = pts.filter(pt =>  pt.isPositive).length;
-    const n = pts.filter(pt => !pt.isPositive).length;
+    let p = 0, n = 0;
+    for (let i = 0; i < pts.length; i++) {
+      if (pts[i].isPositive) p++; else n++;
+    }
     const text = p + " positive \u00b7 " + n + " negative";
     if (e.pointsInfo.textContent !== text) e.pointsInfo.textContent = text;
   }
@@ -223,11 +225,6 @@ export function syncPanelFields() {
   if (e.kritaExtractNewBtn) e.kritaExtractNewBtn.disabled = !hasMasks;
   if (e.kritaExtractDupBtn) e.kritaExtractDupBtn.disabled = !hasMasks;
 
-  // Refresh @thesegment is disabled only while an action is running
-  // (a concurrent re-fetch would race the in-flight segment/refine
-  // for the same cache slot).  Rebind doc is likewise gated on busy
-  // for the same reason — both actions change the document pin and
-  // start a fetch.
   if (e.refreshCanvasBtn) e.refreshCanvasBtn.disabled = busy;
   if (e.rebindDocBtn)     e.rebindDocBtn.disabled     = busy;
 }

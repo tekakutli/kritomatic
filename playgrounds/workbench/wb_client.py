@@ -118,6 +118,24 @@ WB_CLIENT_JS = r"""
    down to *not-yet-running* names, and to detect that a just-
    spawned subprocess has finished registering.
 
+   START POPUP — FILTER + KEYBOARD
+   ================================
+   `wbOpenStartPopup` builds a filter input (`.wb-start-filter`) on
+   top of a scrollable list (`.wb-start-list`) of clickable
+   `.wb-start-item` buttons.  Typing in the input narrows the list
+   (case-insensitive substring match against each playground name);
+   ArrowUp/ArrowDown moves the "active" row (class `.active`) up
+   and down the narrowed list; Enter starts the active row.  The
+   input is auto-focused when the popup opens, so keyboard-only
+   users can type a fragment and press Enter without touching the
+   mouse.
+
+   Mouse hover on a row also updates the active index, so there is
+   always at most one highlight visible — the "this is what Enter
+   selects" row — regardless of whether the user is driving with
+   the keyboard or the mouse.  A click on a row is still a direct
+   "start this" action, same as before.
+
    THE `+` BUTTON IS NOT GATED ON HUB CONNECTIVITY
    ================================================
    The `/start` route is served by the workbench's own HTTP server —
@@ -660,6 +678,33 @@ function wbRefreshStartButton() {
   if (btn.title !== title) btn.title = title;
 }
 
+/* Start popup: filter input + narrowed list.
+
+   Builds a `.wb-start-filter` text input on top of a
+   `.wb-start-list` container.  The list is populated from
+   `wbAvailableNames()` at open time (the catalog does not change
+   while the popup is up — see the module docstring, START POPUP —
+   FILTER + KEYBOARD).
+
+   Interaction state, captured in the closure:
+
+     · `allNames`     — the unfiltered name list at open time.
+     · `visibleNames` — the subset that matches the current filter.
+     · `activeIdx`    — index into `visibleNames` of the row Enter
+                        will pick.  Initialised to 0 so a popup with
+                        one obvious match can be committed with a
+                        single Enter, and re-set to 0 on every
+                        filter change so the top match is always
+                        pre-selected.
+     · `rowEls`       — parallel array of the <button> elements in
+                        `visibleNames` order, for O(1) highlight
+                        updates and scroll-into-view.
+
+   The `pop` keydown handler is removed by `dismiss()` so a second
+   open does not stack a stale listener (which would have closed
+   over the previous invocation's `rowEls`, `visibleNames`, etc. —
+   a subtle bug that showed up in an earlier iteration of this
+   popup). */
 async function wbOpenStartPopup() {
   const pop = document.getElementById("wbStartPopup");
   if (!pop) return;
@@ -675,43 +720,147 @@ async function wbOpenStartPopup() {
   await wbRefreshCatalog();
 
   pop.innerHTML = "";
-  const names = wbAvailableNames();
-  if (names.length === 0) {
-    const empty = document.createElement("div");
-    empty.className = "wb-start-empty";
-    empty.textContent = hubCtrl.isConnected()
-      ? "No playgrounds available to start."
-      : "Hub not connected \u2014 no playgrounds to start.";
-    pop.appendChild(empty);
-  } else {
-    for (const name of names) {
+
+  const inputEl = document.createElement("input");
+  inputEl.type = "text";
+  inputEl.className = "wb-start-filter";
+  inputEl.placeholder = "Filter playgrounds\u2026";
+  inputEl.autocomplete = "off";
+  inputEl.spellcheck = false;
+  pop.appendChild(inputEl);
+
+  const listEl = document.createElement("div");
+  listEl.className = "wb-start-list";
+  pop.appendChild(listEl);
+
+  const allNames = wbAvailableNames();
+  let visibleNames = allNames.slice();
+  let activeIdx = -1;
+  let rowEls = [];
+
+  function renderList() {
+    listEl.innerHTML = "";
+    rowEls = [];
+    if (visibleNames.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "wb-start-empty";
+      if (allNames.length === 0) {
+        empty.textContent = hubCtrl.isConnected()
+          ? "No playgrounds available to start."
+          : "Hub not connected \u2014 no playgrounds to start.";
+      } else {
+        empty.textContent = "No matches.";
+      }
+      listEl.appendChild(empty);
+      activeIdx = -1;
+      return;
+    }
+    if (activeIdx < 0) activeIdx = 0;
+    if (activeIdx >= visibleNames.length) {
+      activeIdx = visibleNames.length - 1;
+    }
+    for (let i = 0; i < visibleNames.length; i++) {
+      const name = visibleNames[i];
       const row = document.createElement("button");
       row.className = "wb-start-item";
+      row.type = "button";
       row.textContent = name;
       row.title = "Start " + name + " and open it in the workbench.";
       row.addEventListener("click", () => {
-        pop.hidden = true;
+        dismiss();
         wbStartAndOpen(name);
       });
-      pop.appendChild(row);
+      /* Sync the keyboard-active row to whatever the mouse is over,
+         so there is never more than one highlight visible.  See
+         the module docstring, START POPUP — FILTER + KEYBOARD. */
+      row.addEventListener("mouseenter", () => {
+        if (activeIdx === i) return;
+        activeIdx = i;
+        updateActiveRow();
+      });
+      listEl.appendChild(row);
+      rowEls.push(row);
+    }
+    updateActiveRow();
+  }
+
+  function updateActiveRow() {
+    for (let i = 0; i < rowEls.length; i++) {
+      if (i === activeIdx) rowEls[i].classList.add("active");
+      else rowEls[i].classList.remove("active");
+    }
+    if (activeIdx >= 0 && rowEls[activeIdx]) {
+      rowEls[activeIdx].scrollIntoView({ block: "nearest" });
     }
   }
 
-  const dismiss = () => {
+  function applyFilter() {
+    const q = inputEl.value.trim().toLowerCase();
+    if (!q) visibleNames = allNames.slice();
+    else visibleNames = allNames.filter(
+      (n) => n.toLowerCase().indexOf(q) !== -1
+    );
+    activeIdx = visibleNames.length > 0 ? 0 : -1;
+    renderList();
+  }
+
+  function chooseActive() {
+    if (activeIdx < 0 || activeIdx >= visibleNames.length) return;
+    const name = visibleNames[activeIdx];
+    dismiss();
+    wbStartAndOpen(name);
+  }
+
+  function dismiss() {
     pop.hidden = true;
+    pop.removeEventListener("keydown", onKeyDown);
     document.removeEventListener("mousedown", onMouse, true);
     document.removeEventListener("keydown", onKey, true);
-  };
-  const onMouse = (ev) => {
+  }
+
+  function onMouse(ev) {
     if (pop.contains(ev.target)) return;
     if (ev.target && ev.target.id === "wbStartBtn") return;
     dismiss();
-  };
-  const onKey = (ev) => { if (ev.key === "Escape") dismiss(); };
+  }
+
+  function onKey(ev) {
+    if (ev.key === "Escape") dismiss();
+  }
+
+  /* Enter is only intercepted when the event did not originate from
+     a focused <button>: a button's native Enter-to-click already
+     calls wbStartAndOpen via its click handler, and intercepting
+     here would double-invoke.  Arrow keys are always intercepted
+     because nothing else in the popup uses them. */
+  function onKeyDown(ev) {
+    const isFromButton = ev.target && ev.target.tagName === "BUTTON";
+    if (ev.key === "ArrowDown") {
+      ev.preventDefault();
+      if (visibleNames.length === 0) return;
+      activeIdx = Math.min(activeIdx + 1, visibleNames.length - 1);
+      updateActiveRow();
+    } else if (ev.key === "ArrowUp") {
+      ev.preventDefault();
+      if (visibleNames.length === 0) return;
+      activeIdx = Math.max(activeIdx - 1, 0);
+      updateActiveRow();
+    } else if (ev.key === "Enter" && !isFromButton) {
+      ev.preventDefault();
+      chooseActive();
+    }
+  }
+
+  inputEl.addEventListener("input", applyFilter);
+  pop.addEventListener("keydown", onKeyDown);
+
   setTimeout(() => {
     document.addEventListener("mousedown", onMouse, true);
     document.addEventListener("keydown", onKey, true);
   }, 0);
+
+  renderList();
+  try { inputEl.focus(); } catch (_) {}
 }
 
 async function wbStartAndOpen(name) {

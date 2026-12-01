@@ -51,6 +51,20 @@ transitions so both children inherit the tab's visual state.  The
 hovered so the × is discoverable without competing with the name for
 attention.  On the active tab it inherits the accent colour; on
 inactive tabs it's the same dim grey as the label.
+
+START POPUP — FILTER + LIST
+===========================
+The `+` popup (`#wbStartPopup`, opened by `wbStartBtn`) contains a
+filter input (`#wbStartPopup input.wb-start-filter`) followed by a
+scrollable list (`.wb-start-list`) of playable playground names.
+Typing narrows the list; ArrowUp/Down moves the keyboard-active row;
+Enter starts the active playground.  See wb_client.py's
+`wbOpenStartPopup` for the interaction logic.
+
+The `.active` class on a `.wb-start-item` is the keyboard-active
+row — the one Enter will pick.  It is stronger than `:hover` so
+that when both apply (mouse over the keyboard-active row) the
+"this is what Enter selects" signal still reads clearly.
 """
 
 WB_CSS = """
@@ -201,16 +215,56 @@ WB_CSS = """
     position: absolute;
     top: 100%;
     right: 0;
-    min-width: 180px;
+    min-width: 220px;
     background: #0b1018;
     border: 1px solid #223040;
     border-top: 0;
     border-radius: 0 0 3px 3px;
     box-shadow: 0 8px 24px rgba(0,0,0,0.65);
-    padding: 4px 0;
+    padding: 0;
     z-index: 100;
   }
   #wbStartPopup[hidden] { display: none; }
+
+  /* Filter input — narrows the list below by name.  A slightly
+     lighter background than the popup body makes it read as a
+     distinct "type here" area.  Focus is signalled by an accent
+     bottom border rather than a default outline, matching the rest
+     of the page's sub-100 ms paint-only transitions. */
+  .wb-start-filter {
+    box-sizing: border-box;
+    display: block;
+    width: 100%;
+    padding: 8px 12px;
+    border: 0;
+    border-bottom: 1px solid #1e2836;
+    background: #0e1622;
+    color: #dce6f2;
+    font-family: inherit;
+    font-size: 11px;
+    outline: none;
+  }
+  .wb-start-filter::placeholder {
+    color: #5a6774;
+    font-style: italic;
+  }
+  .wb-start-filter:focus {
+    border-bottom-color: rgba(0,229,255,0.55);
+  }
+
+  /* Scrollable list.  Capped so a long catalog (or a very specific
+     filter that still matches many names) does not push the popup
+     past the viewport; anything beyond scrolls inside. */
+  .wb-start-list {
+    max-height: 240px;
+    overflow-y: auto;
+  }
+  .wb-start-list::-webkit-scrollbar { width: 4px; }
+  .wb-start-list::-webkit-scrollbar-thumb {
+    background: #1e2836;
+    border-radius: 2px;
+  }
+
   .wb-start-item {
     display: block;
     width: 100%;
@@ -227,6 +281,17 @@ WB_CSS = """
     background: rgba(0,229,255,0.08);
     color: #b8ecff;
   }
+  /* Keyboard-active row — what Enter will pick.  Deliberately a
+     stronger highlight than :hover so that, when the mouse happens
+     to rest on the keyboard-active row, the "Enter selects this"
+     signal still reads clearly.  See the module docstring,
+     START POPUP — FILTER + LIST. */
+  .wb-start-item.active,
+  .wb-start-item.active:hover {
+    background: rgba(0,229,255,0.16);
+    color: #b8ecff;
+  }
+
   .wb-start-empty {
     padding: 10px 12px;
     color: #5a6774;

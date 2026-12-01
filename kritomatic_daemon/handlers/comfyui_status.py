@@ -141,6 +141,7 @@ class StatusCommands(AutoDispatchHandler):
 
         proxy_state = _cached_proxy_status()
 
+        intercept_enabled, intercept_url = parent.get_intercept_route()
         return {
             "connected_to": (
                 f"{parent._host}:{parent._port}"
@@ -173,8 +174,8 @@ class StatusCommands(AutoDispatchHandler):
             "active_batches": active_batches,
             "intercepted_batches": intercepted,
             "intercept": {
-                "enabled": parent._intercept_enabled,
-                "url": parent._intercept_url,
+                "enabled": intercept_enabled,
+                "url": intercept_url,
             },
 
             "proxy": proxy_state,

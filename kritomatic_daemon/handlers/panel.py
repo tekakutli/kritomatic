@@ -257,15 +257,33 @@ def _field_structure(f: dict) -> dict:
 def _finalize_description(sections: list) -> dict:
     structure_src = []
     for s in sections:
+        # Metadata sections display volatile runtime state:
+        # active-batch counts, intercepted-batch counts, slot errors.
+        # The *presence* of those fields toggles as batches start and
+        # finish, which used to feed back into structure_id and cause
+        # the docker to tear down and rebuild its widget tree on every
+        # run start / run end.  That rebuild is what flashes the whole
+        # Krita window (the docker's height changes during rebuild,
+        # which reflows the main window).
+        #
+        # Excluding metadata fields from the hash means an appearing /
+        # disappearing "Active batches: 1" line does not change
+        # structure_id.  The fields still render on the next panel
+        # push — nothing is suppressed from display, only from the
+        # rebuild trigger.  The metadata section itself (id / kind)
+        # remains hashed, so loading or unloading a workflow still
+        # rebuilds as expected.
+        is_metadata = s.get("kind") == "metadata"
         structure_src.append({
             "id": s.get("id"),
             "kind": s.get("kind"),
             "title": s.get("title"),
             "commit": s.get("commit"),
-            "fields": [
-                _field_structure(f)
-                for f in (s.get("fields") or [])
-            ],
+            "fields": (
+                []
+                if is_metadata
+                else [_field_structure(f) for f in (s.get("fields") or [])]
+            ),
             "items": s.get("items"),
         })
     digest = hashlib.sha1(
@@ -766,21 +784,6 @@ class RunOptionsProvider:
                 "arg_key": "value",
             },
         ]
-
-        # Intercept toggle — only when the daemon reports the feature.
-        # Placed last so the numeric run parameters stay grouped at the
-        # top; the toggle is the final "and where does this go?" switch
-        # before the Run button below.
-        intercept = status.get("intercept")
-        if isinstance(intercept, dict):
-            fields.append({
-                "key": "run-intercept",
-                "label": "Route via interceptor",
-                "type": "toggle",
-                "value": bool(intercept.get("enabled", False)),
-                "set_command": {"type": "comfy_set_intercept"},
-                "arg_key": "enabled",
-            })
 
         builder.add_section({
             "id": "run-options",

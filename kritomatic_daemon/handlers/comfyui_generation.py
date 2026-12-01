@@ -843,7 +843,14 @@ class NormalGenerationCommands(AutoDispatchHandler):
         # intercepted review produces.  Without this bypass, a
         # no_paste caller with intercept on would get "intercepted"
         # back and never see images.
-        if parent._intercept_enabled and not no_paste:
+        #
+        # Routing is dynamic: intercept fires whenever the interceptor
+        # playground is currently registered with the daemon.  No
+        # toggle to consult, no disk config to keep in sync — the
+        # playground's own lifecycle is the source of truth.  See
+        # `ComfyUIHandler.get_intercept_route`.
+        intercept_enabled, intercept_url = parent.get_intercept_route()
+        if intercept_enabled and not no_paste:
             parent._sweep_expired_intercepts()
             return generate_intercepted(
                 parent=parent,
@@ -856,7 +863,7 @@ class NormalGenerationCommands(AutoDispatchHandler):
                 resource_slots=resource_slots,
                 param_slots=param_slots,
                 config=config,
-                interceptor_url=parent._intercept_url,
+                interceptor_url=intercept_url,
             )
 
         # ----- normal path -----

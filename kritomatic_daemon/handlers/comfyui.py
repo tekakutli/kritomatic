@@ -299,3 +299,40 @@ class ComfyUIHandler(AutoDispatchHandler):
     def invalidate_proxy_client(self) -> None:
         with self._proxy_client_lock:
             self._proxy_client = None
+
+    # ------------------------------------------------------------------
+    #  Intercept routing (playground-driven)
+    # ------------------------------------------------------------------
+
+    def get_intercept_route(self) -> tuple:
+        """Return ``(enabled, intake_url)`` for the interceptor.
+
+        ``enabled`` is True iff the interceptor playground is
+        currently registered with the daemon.  This makes intercept
+        routing track the playground's own lifecycle: start it and
+        generation gets intercepted; stop it and generation goes
+        straight to paste, with no toggle to keep in sync.
+
+        ``intake_url`` is derived from the playground's registered
+        base URL (``<base>/intercept/intake``).  A user who changes
+        the interceptor's port only needs to restart the interceptor
+        — the daemon picks up the new URL from the registration.
+
+        On a registry read failure, returns ``(False, _intercept_url)``
+        so a transient exception never silently flips generation into
+        intercept mode.
+        """
+        try:
+            playgrounds = self._playgrounds_cmds.list()
+        except Exception:
+            return False, self._intercept_url
+        for p in playgrounds or []:
+            if not isinstance(p, dict):
+                continue
+            if p.get("id") != "interceptor":
+                continue
+            base_url = (p.get("url") or "").rstrip("/")
+            if not base_url:
+                return False, self._intercept_url
+            return True, f"{base_url}/intercept/intake"
+        return False, self._intercept_url

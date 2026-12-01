@@ -127,6 +127,10 @@ from .comfyui_paste import (
     download_outputs,
     paste_result,
     _publish_outpaint_result,
+    _explicit_primary_output_node_id,
+)
+from .comfyui_inspect import (
+    extract_output_nodes,
 )
 from .comfyui_types import (
     _DEFAULT_CONTROLNETS_URL,

@@ -7,7 +7,7 @@ callers (`pg_comfy_client`, `pg_dispatch`) already run inside a
 
 PIXELS_JS = r"""
 import { board } from "./pg_state.js";
-import { BBOX_PAD, BBOX_MIN_SIZE, POINT_BBOX_PAD } from "./pg_tuning.js";
+import { BBOX_PAD, BBOX_MIN_SIZE_PX as BBOX_MIN_SIZE, POINT_BBOX_PAD } from "./pg_tuning.js";
 
 /* ============================================================
    Pixel data

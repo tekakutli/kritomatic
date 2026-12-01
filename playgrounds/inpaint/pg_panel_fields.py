@@ -2,32 +2,16 @@
 enablement, context-rectangle checkbox and hint visibility, sync
 status line.
 
-Called once per frame from `pg_dispatch.draw()`.  Every DOM write is
-guarded against the current DOM value so a steady-state frame touches
-nothing.
+Image info goes through `syncImageInfo` from pgruntime.
 
-The prompt field is gone.  The status line shows sync state instead of
-inpaint state: `Synced HH:MM:SS · rotation N° · mask K/N · context on/off`,
-or `Syncing…` / `Sync failed: …` / `No mask selected · inpaints the
-whole context rect`.
-
-The pick-image / clear-image / pick-mask button-disable checks are
-gone along with those buttons.
-
-SYNC NOW BUTTON REMOVED
-=======================
-The `#syncNowBtn` reference in `_els` and the
-`e.syncNowBtn.disabled = busy` line that used to live in
-`syncPanelFields()` were removed when the button was deleted from
-the panel.  `getElementById("syncNowBtn")` returns `null` now, and
-the guards around the button were null-safe, so no behavioural
-change; the removals are just dead-code cleanup.  See
-`pg_panel_bindings.py`'s module docstring for why the button was
-removed."""
+The sync status line is inpaint-specific — it reflects the state of
+`pg_sync.js`'s tracker fields (`board.syncing`, `board.syncError`,
+`board.lastSync`).  Everything equality-guarded as before.
+"""
 
 PANEL_FIELDS_JS = r"""
 import { board, view } from "./pg_state.js";
-import { selectedMask, selectedMaskIdx } from "./pg_masks.js";
+import { syncImageInfo } from "./pgruntime/js/panel_fields.js";
 
 let _els = null;
 
@@ -49,7 +33,7 @@ function _fmtTime(ts) {
   try {
     return new Date(ts).toTimeString().slice(0, 8);
   } catch (_) {
-    return "—";
+    return "\u2014";
   }
 }
 
@@ -57,14 +41,9 @@ export function syncPanelFields() {
   const e = _get();
 
   if (e.imageInfo) {
-    let text;
-    if (!board.imageHash) {
-      text = "No image loaded \u2014 load a workflow in the docker to pull @thecanvas";
-    } else {
-      text = board.imageWidth + " \u00d7 " + board.imageHeight
-           + "   [" + board.imageHash.slice(0, 8) + "\u2026]";
-    }
-    if (e.imageInfo.textContent !== text) e.imageInfo.textContent = text;
+    syncImageInfo(e.imageInfo, board, {
+      hint: "No image loaded \u2014 load a workflow in the docker to pull @thecanvas",
+    });
   }
 
   if (e.maskCount) {
@@ -98,14 +77,14 @@ export function syncPanelFields() {
       const ctxLabel = board.inpaintEnabled ? "on" : "off";
       const rot = (view.rotation || 0).toFixed(1);
       text = "synced " + _fmtTime(board.lastSync)
-           + " · rotation " + rot + "\u00b0"
-           + " · mask " + maskLabel
-           + " · context " + ctxLabel;
+           + " \u00b7 rotation " + rot + "\u00b0"
+           + " \u00b7 mask " + maskLabel
+           + " \u00b7 context " + ctxLabel;
       cls = "ok";
     } else if (!board.imageHash) {
       text = "idle"; cls = "";
     } else if (board.selectedMaskIndices.length === 0) {
-      text = "No mask selected · inpaints the whole context rect"; cls = "warn";
+      text = "No mask selected \u00b7 inpaints the whole context rect"; cls = "warn";
     } else {
       text = "not yet synced"; cls = "warn";
     }
@@ -115,7 +94,6 @@ export function syncPanelFields() {
 
   const busy = board.syncing;
 
-  // maskFromRectBtn: needs image, active rect, and checkbox on.
   const hasRect = !!(board.inpaintContext
                      && board.inpaintContext.w > 0
                      && board.inpaintContext.h > 0);

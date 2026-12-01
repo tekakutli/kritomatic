@@ -19,8 +19,10 @@ AUTOSYNC_JS = r"""
      reregisterUrl           — default "/playground_reregister"
      pollIntervalMs          — default 500
      reregisterCooldownMs    — default 2000
+     noWorkflowMessage       — default null; warn text when no workflow is resolved
+     flashLabel              — default "layer"; prefix for the ok flash
 
-   Returns { start, stop, fetchSelectedLayer, resolveSpec }.
+   Returns { start, stop, fetchSelectedLayer, resolveSpec, markPushReceived }.
    ========================================================================== */
 
 import { flashStatus } from "../../pgkit/panel_core.js";
@@ -40,6 +42,10 @@ export function makeAutosync(opts) {
     reregisterUrl = "/playground_reregister",
     pollIntervalMs = 500,
     reregisterCooldownMs = 2000,
+    /* NEW: no-workflow warn */
+    noWorkflowMessage = null,
+    /* NEW: flash prefix */
+    flashLabel = "layer",
   } = opts;
 
   let _lastSpec = null;
@@ -51,6 +57,8 @@ export function makeAutosync(opts) {
   let _lastActiveBatches = -1;
   let _warnedBackendDown = false;
   let _warnedNotRegistered = false;
+  let _warnedNoWorkflow = false;
+  let _lastPushAt = 0;
 
   function _warn(msg, level) {
     if (onWarn) {
@@ -92,6 +100,10 @@ export function makeAutosync(opts) {
     return _specFromPlayground(data) || _specFromConfig(data);
   }
 
+  function markPushReceived() {
+    _lastPushAt = Date.now();
+  }
+
   async function fetchSelectedLayer(selector) {
     const spec = {
       source: selector.source || "active",
@@ -110,7 +122,7 @@ export function makeAutosync(opts) {
       img.data_url, img.width, img.height,
     );
     const label = spec.source === "layer" ? spec.layer_name : spec.source;
-    flashStatus("layer \u2192 " + label, "ok");
+    flashStatus(flashLabel + " \u2192 " + label, "ok");
     if (onImage) {
       try { onImage(img, spec); } catch (_) {}
     }
@@ -201,6 +213,9 @@ export function makeAutosync(opts) {
           if (!imageLoaded) {
             await fetchSelectedLayer(spec);
           }
+        } else if (noWorkflowMessage && !_warnedNoWorkflow) {
+          _warnedNoWorkflow = true;
+          _warn(noWorkflowMessage, "warn");
         }
         return;
       }
@@ -208,8 +223,10 @@ export function makeAutosync(opts) {
       const specChanged = (specKey !== _lastSpec);
       if (specChanged) _lastSpec = specKey;
 
+      const pushedRecently = (Date.now() - _lastPushAt) < 3000;
       const batchEnded = enableBatchEnd
-        && (_lastActiveBatches > 0 && activeBatches === 0);
+        && (_lastActiveBatches > 0 && activeBatches === 0)
+        && !pushedRecently;
       _lastActiveBatches = activeBatches;
 
       if (spec === null) return;
@@ -254,6 +271,6 @@ export function makeAutosync(opts) {
     if (_timer !== null) { clearTimeout(_timer); _timer = null; }
   }
 
-  return { start, stop, fetchSelectedLayer, resolveSpec };
+  return { start, stop, fetchSelectedLayer, resolveSpec, markPushReceived };
 }
 """

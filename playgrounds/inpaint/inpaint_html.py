@@ -3,14 +3,25 @@
 MODULE MANIFEST
 ===============
 Ordered from leaf to entry point.  `pgkit_modules()` supplies the
-shared shell.  Every other module is a Python-side string constant
-(the `_JS` suffix) imported from its own Python file; the file name
-in `_MODULE_SOURCES` is the `.js` name the browser sees.
+shared shell; `pgruntime_modules()` supplies the pgruntime JS bundle
+(state_base, pan_zoom, chrome, panel_fields, daemon_client, etc.).
 
 The inpaint playground has no interceptor, no rotation math, and no
-generation payload.  `pg_sync.js` is the sole outbound-state module."""
+generation payload.  `pg_sync.js` is the sole outbound-state module.
 
-import sys
+BOOT WIRING
+===========
+`_setDrawView(drawView)` is wired alongside `_setDraw(draw)`.  Pan /
+zoom / context hover go through `_scheduleDrawView` (canvas-only
+scheduler), matching magi, layout, controlnets, multimask, segment.
+Without the wiring, pan and hover would go through `_scheduleDraw`
+(full `draw()`) and rebuild the mask list + panel fields every frame.
+
+The two-canvas split means `drawView()` (sig-dispatched per layer)
+is the right entry point for pan/zoom — the image layer repaints
+under the rotation transform, the overlay layer repaints only when
+the context rect or chrome text actually changed.
+"""
 
 from  .pg_base import PG_CSS, PG_PANEL_BODY
 from  .pg_tuning import TUNING_JS
@@ -31,10 +42,10 @@ from  .pg_panel_scrubs import PANEL_SCRUBS_JS
 from  .pg_panel_bindings import PANEL_BINDINGS_JS
 from  .pg_autosync import AUTOSYNC_JS
 
-from pgkit.html_shell import page
-from pgkit.js_check import JsSyntaxError
-from pgkit.modules     import pgkit_modules
-from pgruntime.modules import pgruntime_modules
+from pgkit.html_shell   import page
+from pgkit.modules      import pgkit_modules
+from pgruntime.modules  import pgruntime_modules
+from pgruntime.html     import render_or_exit
 
 
 _BOOT_JS = r"""
@@ -49,7 +60,10 @@ import {
   installPanelBindings, pgkitHandleSelect, inpaintBootSync,
 } from "./pg_panel_bindings.js";
 import { draw }                             from "./pg_dispatch.js";
-import { board, resize, _setDraw }          from "./pg_state.js";
+import { drawView }                         from "./pg_view.js";
+import {
+  board, resize, _setDraw, _setDrawView,
+} from "./pg_state.js";
 import { syncMaskList }                     from "./pg_panel_lists.js";
 import { syncPanelFields }                  from "./pg_panel_fields.js";
 import { startAutosync }                    from "./pg_autosync.js";
@@ -58,6 +72,7 @@ console.log("[boot] modules loaded");
 
 try {
   _setDraw(draw);                     console.log("[boot] _setDraw");
+  _setDrawView(drawView);             console.log("[boot] _setDrawView");
   setPanelDraw(draw);                 console.log("[boot] setPanelDraw");
   setRemoteDraw(draw);                console.log("[boot] setRemoteDraw");
   setRemoteSelect(pgkitHandleSelect); console.log("[boot] setRemoteSelect");
@@ -110,8 +125,8 @@ def module_sources():
 
 
 def render():
-    try:
-        return page(
+    return render_or_exit(
+        lambda: page(
             title          = "Inpaint playground",
             panel_title    = "Inpaint",
             panel_body     = PG_PANEL_BODY,
@@ -119,11 +134,6 @@ def render():
             boot_module    = BOOT_MODULE,
             extra_css      = PG_CSS,
             status_text    = "idle",
-        )
-    except JsSyntaxError as err:
-        print(file=sys.stderr)
-        print("=" * 60, file=sys.stderr)
-        print(f"JS syntax error in {err.label}", file=sys.stderr)
-        print(f"  {err.message}", file=sys.stderr)
-        print("=" * 60, file=sys.stderr)
-        sys.exit(1)
+        ),
+        label = "inpaint_html.py",
+    )

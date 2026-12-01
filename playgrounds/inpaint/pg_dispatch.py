@@ -1,65 +1,31 @@
 """The draw orchestrator and the canvas event listeners.
 
-`draw()` is the panel-wide redraw entry point: `drawView()`, then
-`syncPanelFields()`, then `syncMaskList()`.  `drawView()` is the
-canvas-only redraw, used wherever the state that changed is visible
-only on the canvas.
+Pan / zoom / space / Home / 0 / crosshair-initialisation come from
+`installPanZoom`.  Pan wins over context-rect interaction (space+left
+or middle-click starts a pan even when the cursor is over a context
+handle) — matching the pre-port priority tree.
 
-HOVER REPAINT IS CANVAS-ONLY
-============================
-`board.hoveredMaskIdx` is read by exactly one consumer: `pg_view_image.
-js::drawImageLayer`, to pick `globalAlpha` (0.40 vs 0.55) on selected
-masks' tint.  Neither `syncPanelFields` nor `syncMaskList` reads it —
-mask rows reflect `selectedMaskIndices` only, and the panel fields
-never look at hover.  The hover-change branch in `mousemove` therefore
-calls `drawView()`, not `draw()`.  On a dense mask stack, sweeping the
-cursor across mask boundaries used to trigger dozens of pointless
-panel-diff runs per second; this eliminates them.
+The priority tree after pan (the `onBeforeMouseDown` callback):
+  1. Alt+click → mask selection (rotated image coords)
+  2. Left-click on context handle/interior → context drag
+  3. Nothing → no-op (mask deselect is on Escape, not click)
 
-COORDINATE SYSTEMS
-==================
-Two projections to image coords exist:
+Mousemove stays local for the context drag, context hover, and mask
+hover.  Pan and space-held mousemoves are handled by the factory and
+skipped here via `_panZoom.isPanActive()` / `isSpaceDown()`.
 
-  · `screenToImage`         applies the rotation inverse.  Used for
-                            mask hit-testing and hover — mask pixel
-                            data is stored un-rotated, so the cursor
-                            must be mapped back through the inverse
-                            rotation.
-
-  · `screenToImageUnrotated` skips the rotation.  Used for the inpaint
-                            context rectangle, which is anchored to
-                            the un-rotated fit rect and stays visually
-                            fixed on screen while the image rotates
-                            underneath.  Using `screenToImage` here
-                            would make drags at θ≠0 jump because the
-                            rect's stored coords are un-rotated but the
-                            delta would be in rotated space.
-
-The `overImage` decision is made in ROTATED image coords (via
-`screenToImage`), so alt-click mask selection works on the actual
-rotated extent.
-
-PROJECTION DEFERRED DURING PAN / SPACE-DRAG
-===========================================
-`screenToImage` and `screenToImageUnrotated` both call
-`fittedImageRect()` internally.  The pan branch and the space-drag
-branch of `mousemove` only update `view.panX/Y` and repaint — they
-never touch `(ix, iy)` or `(uix, uiy)`.  Computing the projections
-before those early-returns means paying for two `fittedImageRect()`
-calls (`pg_state.py` now memoizes, so it's a string compare each, but
-that was three calls before the memoization landed and it's still
-strictly wasted work).  The projections are moved below the
-early-returns.
-
-`hitContextRect` now takes `(r, ix, iy)` — pre-projected un-rotated
-image coords — instead of `(r, sx, sy)`.  That removes the third
-internal `fittedImageRect()` call the old signature carried.
+Every cursor/redraw path uses `_scheduleDrawView` (canvas-only
+scheduler), matching magi and layout.  Full `draw()` is used only
+where the mask list or panel field actually needs updating — alt+click
+selection, Escape, Ctrl+A, mask-number shortcuts.
 """
 
 DISPATCH_JS = r"""
 import {
-  canvas, board, screenToImage, screenToImageUnrotated,
-  fittedImageRect, view, clampPan, zoomAt, resetView,
+  canvas, board, view,
+  screenToImage, screenToImageUnrotated, fittedImageRect,
+  clampPan, zoomAt, resetView,
+  _scheduleDraw, _scheduleDrawView,
 } from "./pg_state.js";
 import {
   selectedMask,
@@ -72,6 +38,7 @@ import {
   ensureDefaultContext,
 } from "./pg_inpaint.js";
 import { drawView } from "./pg_view.js";
+import { installPanZoom } from "./pgruntime/js/pan_zoom.js";
 import { syncMaskList } from "./pg_panel_lists.js";
 import { syncPanelFields } from "./pg_panel_fields.js";
 import { scheduleSync } from "./pg_sync.js";
@@ -84,15 +51,8 @@ export function draw() {
 }
 
 /* ============================================================
-   Module-scope interaction state
+   Context-rect drag state
    ============================================================ */
-
-let _panActive = false;
-let _panStartScreenX = 0;
-let _panStartScreenY = 0;
-let _panStartPanX = 0;
-let _panStartPanY = 0;
-let _spaceDown = false;
 
 let _contextDrag = {
   active: false,
@@ -103,34 +63,14 @@ let _contextDrag = {
 };
 
 /* ============================================================
-   Mousedown
+   Mousedown — the priority tree (pan handled by the factory)
    ============================================================ */
 
-canvas.addEventListener("mousedown", (e) => {
-  const active = document.activeElement;
-  if (active && active !== canvas
-      && (active.tagName === "INPUT"
-          || active.tagName === "TEXTAREA"
-          || active.tagName === "SELECT")) {
-    active.blur();
-  }
-
-  if ((e.button === 1 || (e.button === 0 && _spaceDown))
-      && !_contextDrag.active) {
-    e.preventDefault();
-    _panActive = true;
-    _panStartScreenX = e.clientX;
-    _panStartScreenY = e.clientY;
-    _panStartPanX = view.panX;
-    _panStartPanY = view.panY;
-    canvas.style.cursor = "grabbing";
-    return;
-  }
-
+function _mousedownPriority(e) {
   const rect = canvas.getBoundingClientRect();
   const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
   const r = fittedImageRect();
-  if (!r) return;
+  if (!r) return false;
 
   const [ix, iy] = screenToImage(sx, sy);
   const [uix, uiy] = screenToImageUnrotated(sx, sy);
@@ -149,7 +89,7 @@ canvas.addEventListener("mousedown", (e) => {
         draw();
       }
     }
-    return;
+    return true;
   }
 
   if (e.button === 0 && board.inpaintEnabled) {
@@ -171,46 +111,39 @@ canvas.addEventListener("mousedown", (e) => {
       canvas.style.cursor = (_contextDrag.handle === 'move')
         ? 'grabbing'
         : handleCursor(_contextDrag.handle);
-      drawView();
-      return;
+      _scheduleDrawView();
+      return true;
     }
   }
+
+  return false;
+}
+
+const _panZoom = installPanZoom(canvas, {
+  view, clampPan, zoomAt, resetView,
+  _scheduleDrawView,
+  onBeforeMouseDown: _mousedownPriority,
 });
 
 /* ============================================================
    Contextmenu
    ============================================================ */
 
-canvas.addEventListener("contextmenu", (e) => {
-  e.preventDefault();
-});
+canvas.addEventListener("contextmenu", (e) => e.preventDefault());
 
 /* ============================================================
-   Mousemove
-   ============================================================
-   Pan and space-drag early-return before the projections — see the
-   module docstring, PROJECTION DEFERRED DURING PAN / SPACE-DRAG.
-   Hover change repaints canvas-only — see HOVER REPAINT IS
-   CANVAS-ONLY. */
+   Mousemove — context drag + hover (pan handled by the factory)
+   ============================================================ */
 
 canvas.addEventListener("mousemove", (e) => {
+  if (_panZoom.isPanActive()) return;
+  if (_panZoom.isSpaceDown()) {
+    canvas.style.cursor = "grab";
+    return;
+  }
+
   const rect = canvas.getBoundingClientRect();
   const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
-
-  if (_panActive) {
-    view.panX = _panStartPanX + (e.clientX - _panStartScreenX);
-    view.panY = _panStartPanY + (e.clientY - _panStartScreenY);
-    clampPan();
-    canvas.style.cursor = "grabbing";
-    drawView();
-    return;
-  }
-
-  if (_spaceDown) {
-    canvas.style.cursor = "grab";
-    drawView();
-    return;
-  }
 
   const r = fittedImageRect();
   let ix = 0, iy = 0, uix = 0, uiy = 0, overImage = false;
@@ -238,7 +171,7 @@ canvas.addEventListener("mousemove", (e) => {
     canvas.style.cursor = (_contextDrag.handle === 'move')
       ? 'grabbing'
       : handleCursor(_contextDrag.handle);
-    drawView();
+    _scheduleDrawView();
     return;
   }
 
@@ -248,8 +181,10 @@ canvas.addEventListener("mousemove", (e) => {
       canvas.style.cursor = (hit.kind === 'handle')
         ? handleCursor(hit.handle)
         : handleCursor('move');
-      if (board.hoveredMaskIdx !== -1) board.hoveredMaskIdx = -1;
-      drawView();
+      if (board.hoveredMaskIdx !== -1) {
+        board.hoveredMaskIdx = -1;
+        _scheduleDrawView();
+      }
       return;
     }
   }
@@ -261,7 +196,7 @@ canvas.addEventListener("mousemove", (e) => {
 
   if (hoveredMask !== board.hoveredMaskIdx) {
     board.hoveredMaskIdx = hoveredMask;
-    drawView();
+    _scheduleDrawView();
   }
 
   if (hoveredMask >= 0) canvas.style.cursor = "pointer";
@@ -269,38 +204,10 @@ canvas.addEventListener("mousemove", (e) => {
 });
 
 /* ============================================================
-   Wheel — zoom at cursor
-   ============================================================ */
-
-canvas.addEventListener("wheel", (e) => {
-  e.preventDefault();
-  const rect = canvas.getBoundingClientRect();
-  const mx = e.clientX - rect.left;
-  const my = e.clientY - rect.top;
-
-  const dy = e.deltaY * (e.deltaMode === 1 ? 16
-                       : e.deltaMode === 2 ? 100
-                       : 1);
-  const factor = Math.exp(-dy * 0.0015);
-  zoomAt(mx, my, view.zoom * factor);
-
-  const [ix, iy] = screenToImage(mx, my);
-  board.mouse.x = ix;
-  board.mouse.y = iy;
-  board.mouse.inside = ix >= 0 && ix <= board.imageWidth
-                    && iy >= 0 && iy <= board.imageHeight;
-  drawView();
-}, { passive: false });
-
-/* ============================================================
-   Mouseup / Keyup
+   Mouseup — context drag end
    ============================================================ */
 
 window.addEventListener("mouseup", () => {
-  if (_panActive) {
-    _panActive = false;
-    canvas.style.cursor = _spaceDown ? "grab" : "crosshair";
-  }
   if (_contextDrag.active) {
     _contextDrag.active = false;
     _contextDrag.handle = null;
@@ -309,14 +216,7 @@ window.addEventListener("mouseup", () => {
     canvas.style.cursor = "crosshair";
     pgkitNotifyAll();
     scheduleSync();
-    drawView();
-  }
-});
-
-window.addEventListener("keyup", (e) => {
-  if (e.key === " " || e.key === "Spacebar") {
-    _spaceDown = false;
-    if (!_panActive) canvas.style.cursor = "crosshair";
+    _scheduleDrawView();
   }
 });
 
@@ -328,41 +228,19 @@ canvas.addEventListener("mouseleave", () => {
   board.mouse.inside = false;
   if (board.hoveredMaskIdx !== -1) {
     board.hoveredMaskIdx = -1;
-  }
-  draw();
-  if (_panActive) {
-    canvas.style.cursor = "grabbing";
-  } else if (_spaceDown) {
-    canvas.style.cursor = "grab";
-  } else {
-    canvas.style.cursor = "crosshair";
+    _scheduleDrawView();
   }
 });
 
 /* ============================================================
-   Keyboard
+   Keyboard — Escape, Ctrl+A, mask-number shortcuts.
+   Space / Home / 0 are in the factory.
    ============================================================ */
 
 window.addEventListener("keydown", (e) => {
   const t = e.target;
   if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA"
             || t.tagName === "SELECT")) return;
-
-  if (e.key === " " || e.key === "Spacebar") {
-    e.preventDefault();
-    if (!_spaceDown) {
-      _spaceDown = true;
-      if (!_panActive) canvas.style.cursor = "grab";
-    }
-    return;
-  }
-
-  if (e.key === "Home") {
-    e.preventDefault();
-    resetView();
-    drawView();
-    return;
-  }
 
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") {
     e.preventDefault();

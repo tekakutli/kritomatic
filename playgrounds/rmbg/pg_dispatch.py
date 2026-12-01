@@ -1,51 +1,50 @@
 """The draw orchestrator and the canvas event listeners.
 
-`draw()` is the panel-wide redraw entry point: `drawView()`,
-then `syncPanelFields()`.
+Pan / zoom / space / Home come from `installPanZoom` (pgruntime
+shared factory — same one inpaint uses).  Pan wins over
+context-rectangle interaction (space+left or middle-click starts a
+pan even when the cursor is over a context handle) — matching the
+pre-port priority tree.
 
-No rotation transforms anywhere.  `screenToImage` maps screen
-pixels to boundary-cropped image coords (which is what
-`board.imageWidth/Height` are).  `board.context` hit testing
-lives in that same frame.
+The priority tree after pan (the `onBeforeMouseDown` callback):
+  1. Left-click on context handle/interior → context drag
+  2. Nothing → no-op
+
+Mousemove stays local for the context drag and context hover.  Pan
+and space-held mousemoves are handled by the factory and skipped
+here via `_panZoom.isPanActive()` / `isSpaceDown()`.
+
+Every cursor/redraw path uses `_scheduleDrawView` (canvas-only
+scheduler), matching inpaint.  The base's `_scheduleDrawView`
+coalesces multiple events inside one `requestAnimationFrame`; on a
+200 Hz mousemove stream this halves the number of actual repaints.
+
+Visibility / focus / pageshow returns call `resize()` directly —
+the base's `resize()` reallocates the canvas buffer, clears
+`_layerSigs.image`, re-clamps pan, and fires a full redraw.  That
+combination is what fixes the "canvas clears on tab focus return"
+bug; no separate invalidation needed.
 
 NO MASK STACK
 =============
 The alt-click mask selection, mask hover, and keyboard mask
-shortcuts (Ctrl+A, digits, Escape) inherited from inpaint are
-gone — there is no mask stack anymore.  Context-rectangle
-dragging is the only canvas interaction beyond pan / zoom.
-
-VISIBILITY REDRAW
-=================
-When the tab is backgrounded (or another window takes focus),
-browsers can discard the canvas backing buffer.  Worse: when
-the tab returns, they often fire a `resize` (layout reflow,
-scrollbar re-evaluation, GPU context churn) which — because
-`resize()` sets `canvas.width = …` — reallocates the buffer
-and clears it.  A subsequent `drawView()` would then short-
-circuit on an unchanged signature and leave the canvas blank.
-
-We therefore *explicitly* call `resize()` on visibility/focus/
-pageshow returns.  `resize()` (in `pg_state.js`) bumps
-`_forceDrawNonce`, which is part of the draw signature, so the
-follow-up `drawView()` is guaranteed to do a real repaint.  The
-`invalidateDrawSig()` + `draw()` below is a redundant belt-
-and-suspenders on top of that.
-
-`pageshow` (with `persisted === true`) handles the back/forward
-cache case, which the other two events don't cover."""
+shortcuts inherited from inpaint are gone — there is no mask stack
+anymore.  Context-rectangle dragging is the only canvas
+interaction beyond pan / zoom."""
 
 DISPATCH_JS = r"""
 import {
   canvas, board, screenToImage, fittedImageRect,
   view, clampPan, zoomAt, resetView, resize,
+  _scheduleDrawView,
 } from "./pg_state.js";
 import {
   hitContextRect, handleCursor, applyContextDrag,
   ensureDefaultContext,
 } from "./pg_context.js";
-import { drawView, invalidateDrawSig } from "./pg_view.js";
+import { drawView } from "./pg_view.js";
 import { syncPanelFields } from "./pg_panel_fields.js";
+import { installPanZoom } from "./pgruntime/js/pan_zoom.js";
 import { scheduleSync } from "./pg_sync.js";
 import { pgkitNotifyAll } from "./pgkit/remote_client.js";
 
@@ -58,13 +57,6 @@ export function draw() {
    Interaction state
    ============================================================ */
 
-let _panActive = false;
-let _panStartScreenX = 0;
-let _panStartScreenY = 0;
-let _panStartPanX = 0;
-let _panStartPanY = 0;
-let _spaceDown = false;
-
 let _contextDrag = {
   active: false,
   handle: null,
@@ -74,34 +66,14 @@ let _contextDrag = {
 };
 
 /* ============================================================
-   Mousedown
+   Mousedown priority (pan handled by the factory)
    ============================================================ */
 
-canvas.addEventListener("mousedown", (e) => {
-  const active = document.activeElement;
-  if (active && active !== canvas
-      && (active.tagName === "INPUT"
-          || active.tagName === "TEXTAREA"
-          || active.tagName === "SELECT")) {
-    active.blur();
-  }
-
-  if ((e.button === 1 || (e.button === 0 && _spaceDown))
-      && !_contextDrag.active) {
-    e.preventDefault();
-    _panActive = true;
-    _panStartScreenX = e.clientX;
-    _panStartScreenY = e.clientY;
-    _panStartPanX = view.panX;
-    _panStartPanY = view.panY;
-    canvas.style.cursor = "grabbing";
-    return;
-  }
-
+function _mousedownPriority(e) {
   const rect = canvas.getBoundingClientRect();
   const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
   const r = fittedImageRect();
-  if (!r) return;
+  if (!r) return false;
 
   const [ix, iy] = screenToImage(sx, sy);
 
@@ -124,38 +96,39 @@ canvas.addEventListener("mousedown", (e) => {
       canvas.style.cursor = (_contextDrag.handle === 'move')
         ? 'grabbing'
         : handleCursor(_contextDrag.handle);
-      drawView();
-      return;
+      _scheduleDrawView();
+      return true;
     }
   }
-});
 
-canvas.addEventListener("contextmenu", (e) => {
-  e.preventDefault();
+  return false;
+}
+
+const _panZoom = installPanZoom(canvas, {
+  view, clampPan, zoomAt, resetView,
+  _scheduleDrawView,
+  onBeforeMouseDown: _mousedownPriority,
 });
 
 /* ============================================================
-   Mousemove
+   Contextmenu
+   ============================================================ */
+
+canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+
+/* ============================================================
+   Mousemove — context drag + hover (pan handled by the factory)
    ============================================================ */
 
 canvas.addEventListener("mousemove", (e) => {
+  if (_panZoom.isPanActive()) return;
+  if (_panZoom.isSpaceDown()) {
+    canvas.style.cursor = "grab";
+    return;
+  }
+
   const rect = canvas.getBoundingClientRect();
   const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
-
-  if (_panActive) {
-    view.panX = _panStartPanX + (e.clientX - _panStartScreenX);
-    view.panY = _panStartPanY + (e.clientY - _panStartScreenY);
-    clampPan();
-    canvas.style.cursor = "grabbing";
-    drawView();
-    return;
-  }
-
-  if (_spaceDown) {
-    canvas.style.cursor = "grab";
-    drawView();
-    return;
-  }
 
   const r = fittedImageRect();
   let ix = 0, iy = 0, overImage = false;
@@ -182,7 +155,7 @@ canvas.addEventListener("mousemove", (e) => {
     canvas.style.cursor = (_contextDrag.handle === 'move')
       ? 'grabbing'
       : handleCursor(_contextDrag.handle);
-    drawView();
+    _scheduleDrawView();
     return;
   }
 
@@ -192,7 +165,7 @@ canvas.addEventListener("mousemove", (e) => {
       canvas.style.cursor = (hit.kind === 'handle')
         ? handleCursor(hit.handle)
         : handleCursor('move');
-      drawView();
+      _scheduleDrawView();
       return;
     }
   }
@@ -201,38 +174,10 @@ canvas.addEventListener("mousemove", (e) => {
 });
 
 /* ============================================================
-   Wheel — zoom at cursor
-   ============================================================ */
-
-canvas.addEventListener("wheel", (e) => {
-  e.preventDefault();
-  const rect = canvas.getBoundingClientRect();
-  const mx = e.clientX - rect.left;
-  const my = e.clientY - rect.top;
-
-  const dy = e.deltaY * (e.deltaMode === 1 ? 16
-                       : e.deltaMode === 2 ? 100
-                       : 1);
-  const factor = Math.exp(-dy * 0.0015);
-  zoomAt(mx, my, view.zoom * factor);
-
-  const [ix, iy] = screenToImage(mx, my);
-  board.mouse.x = ix;
-  board.mouse.y = iy;
-  board.mouse.inside = ix >= 0 && ix <= board.imageWidth
-                    && iy >= 0 && iy <= board.imageHeight;
-  drawView();
-}, { passive: false });
-
-/* ============================================================
-   Mouseup / Keyup
+   Mouseup — context drag end (pan handled by the factory)
    ============================================================ */
 
 window.addEventListener("mouseup", () => {
-  if (_panActive) {
-    _panActive = false;
-    canvas.style.cursor = _spaceDown ? "grab" : "crosshair";
-  }
   if (_contextDrag.active) {
     _contextDrag.active = false;
     _contextDrag.handle = null;
@@ -241,71 +186,40 @@ window.addEventListener("mouseup", () => {
     canvas.style.cursor = "crosshair";
     pgkitNotifyAll();
     scheduleSync();
-    drawView();
+    _scheduleDrawView();
   }
 });
 
-window.addEventListener("keyup", (e) => {
-  if (e.key === " " || e.key === "Spacebar") {
-    _spaceDown = false;
-    if (!_panActive) canvas.style.cursor = "crosshair";
-  }
-});
+/* ============================================================
+   Mouseleave
+   ============================================================ */
 
 canvas.addEventListener("mouseleave", () => {
   board.mouse.inside = false;
-  draw();
-  if (_panActive) {
+  if (_panZoom.isPanActive()) {
     canvas.style.cursor = "grabbing";
-  } else if (_spaceDown) {
+  } else if (_panZoom.isSpaceDown()) {
     canvas.style.cursor = "grab";
   } else {
     canvas.style.cursor = "crosshair";
   }
+  _scheduleDrawView();
 });
 
 /* ============================================================
-   Keyboard
-   ============================================================ */
-
-window.addEventListener("keydown", (e) => {
-  const t = e.target;
-  if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA"
-            || t.tagName === "SELECT")) return;
-
-  if (e.key === " " || e.key === "Spacebar") {
-    e.preventDefault();
-    if (!_spaceDown) {
-      _spaceDown = true;
-      if (!_panActive) canvas.style.cursor = "grab";
-    }
-    return;
-  }
-
-  if (e.key === "Home") {
-    e.preventDefault();
-    resetView();
-    invalidateDrawSig();
-    drawView();
-    return;
-  }
-});
-
-/* ============================================================
-   Visibility / focus — redraw on return
+   Visibility / focus — resize() handles the whole redraw
    ============================================================
-   `resize()` is the load-bearing call: it reallocates the
-   canvas backing buffer (clearing any prior content) and bumps
-   `_forceDrawNonce`, which is part of the draw signature.  That
-   combination guarantees `drawView()` cannot short-circuit into
-   a blank canvas — the exact failure mode this handler exists
-   to fix.  `invalidateDrawSig()` + `draw()` below is redundant
-   but harmless. */
+   `resize()` (from makeStateBase) reallocates the canvas buffer,
+   clears `_layerSigs.image`, re-clamps pan, and fires `_drawFn()`
+   (which is `draw`).  That is exactly what a return-from-background
+   needs — no separate invalidation required.
+
+   `pageshow` covers the back/forward-cache case, which the other
+   two events don't; guard on `e.persisted` to avoid double-firing
+   on initial load. */
 
 function _redrawAfterReturn() {
   resize();
-  invalidateDrawSig();
-  draw();
 }
 
 document.addEventListener("visibilitychange", () => {
@@ -314,9 +228,6 @@ document.addEventListener("visibilitychange", () => {
 
 window.addEventListener("focus", _redrawAfterReturn);
 
-/* pageshow fires on back/forward-cache restores, where `focus`
-   and `visibilitychange` may not.  Guard on `e.persisted` so we
-   don't double-fire on initial load. */
 window.addEventListener("pageshow", (e) => {
   if (e.persisted) _redrawAfterReturn();
 });

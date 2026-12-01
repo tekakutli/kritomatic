@@ -1,47 +1,22 @@
-"""Panel button handlers, pgkit actions, and the boot-sync
-routine.
+"""Panel button handlers, pgkit actions, and the boot-sync routine.
 
-Operations exposed by this playground (buttons / UI):
-  - Refresh @thecanvas
-  - Rebind target document
-  - ComfyUI / Krita status checks
-  - Context-rectangle checkbox
+Krita status indicator wired via `installKritaStatusCheck` (pgruntime
+shared factory) against the shared `kritaClient` instance — same
+pattern inpaint and magi use.  The factory owns the `#kritaCheckBtn`
+click listener and the `#kritaStatus` indicator update; we hold onto
+the returned `check` function for the boot path.
 
-Programmatic operations exposed via `pgkitRegisterAction`:
-  - `action.refreshCanvas`     re-fetch @thecanvas
-  - `action.rebindDoc`         re-pin target document
-  - `action.syncNow`           force an immediate state push
-  - `action.checkStatus`       ComfyUI preflight
-  - `action.kritaCheck`        daemon reachability
-
-NO ROTATION SCRUB
-=================
-No rotation slider, no scrub input.  The context-rectangle
-checkbox lives in the panel and is wired here.
-
-NO MASK STACK
-=============
-Everything mask-related inherited from inpaint is gone:
-  - the "+ Import masks from Krita" action and button binding
-  - the "+ As mask" action and button binding
-  - the "masks" level registration and row actions
-  - `_hydrateSharedSelection` / `_waitForBoundary` /
-    `_cropMaskToBoundaryAsync`
-  - the mask-related fields (`masks.selectedIndex`,
-    `rmbg.contextEnabled`'s former companion registrations)
-
-`pgkitHandleSelect` is retained as a stub returning `false` so
-the boot script's `setRemoteSelect(...)` call still resolves.
+NO ROTATION SCRUB, NO MASK STACK — see the handoff's Category 2
+notes.
 
 BOOT
 ====
-`inpaintBootSync` sets panel fields and kicks off the initial
-status checks.  Because the mask-hydration boot gate is gone,
-the initial sync is ensured differently: an async block polls
-until `board.imageHash` is set (the image has finished decoding
-and installed itself), then calls `syncNow()` — so the first
-push always carries the canvas.  Autosync's own `scheduleSync`
-may have fired before the image decoded; this closes that gap."""
+`inpaintBootSync` sets panel fields, kicks off the initial status
+checks, then polls until `board.imageHash` is set before issuing
+`syncNow()`.  The poll closes the "autosync fires before the image
+has decoded" gap that a boot gate would otherwise have to close;
+rmbg has no mask hydration, so the gate machinery is unnecessary.
+"""
 
 PANEL_BINDINGS_JS = r"""
 import { board } from "./pg_state.js";
@@ -49,7 +24,11 @@ import { ensureDefaultContext } from "./pg_context.js";
 import { syncPanelFields } from "./pg_panel_fields.js";
 import { scheduleSync, syncNow } from "./pg_sync.js";
 import { fetchStatus } from "./pg_comfy_client.js";
-import { checkKritaStatus, fetchActiveState } from "./pg_krita_client.js";
+import {
+  kritaClient, fetchActiveState,
+} from "./pg_krita_client.js";
+import { installKritaStatusCheck }
+  from "./pgruntime/js/daemon_client.js";
 import {
   resolveCanvasSpec, fetchAndSetCanvas,
   applyPushedCanvas, applyPastedCanvas,
@@ -59,6 +38,16 @@ import {
   pgkitNotifyAll,
 } from "./pgkit/remote_client.js";
 import { flashStatus } from "./pgkit/panel_core.js";
+
+/* ============================================================
+   Krita status check — shared factory
+   ============================================================ */
+
+const _kritaCheck = installKritaStatusCheck({
+  client:   kritaClient,
+  titleOk:  "Kritomatic daemon at localhost:12346",
+  titleBad: "Start Krita with the Kritomatic Daemon plugin enabled",
+});
 
 /* ============================================================
    Manual @thecanvas refresh
@@ -117,7 +106,7 @@ async function _rebindDocAction() {
 }
 
 /* ============================================================
-   Status checks
+   ComfyUI preflight
    ============================================================ */
 
 async function _checkStatusAction() {
@@ -127,28 +116,6 @@ async function _checkStatusAction() {
     return;
   }
   flashStatus("ComfyUI \u2713", "ok");
-}
-
-function _kritaMarkReachable() {
-  const el = document.getElementById("kritaStatus");
-  if (!el) return;
-  el.textContent = "\u2713 reachable";
-  el.className = "ok";
-  el.title = "Kritomatic daemon at localhost:12346";
-}
-
-function _kritaMarkUnreachable(reason) {
-  const el = document.getElementById("kritaStatus");
-  if (!el) return;
-  el.textContent = "\u2717 " + (reason || "not reachable");
-  el.className = "bad";
-  el.title = "Start Krita with the Kritomatic Daemon plugin enabled";
-}
-
-async function _kritaStatusRefresh() {
-  const s = await checkKritaStatus();
-  if (s.reachable) _kritaMarkReachable();
-  else             _kritaMarkUnreachable(s.message || "not reachable");
 }
 
 /* ============================================================
@@ -199,15 +166,13 @@ export function installPanelBindings() {
 
   const el = {};
   const ids = [
-    "kritaCheckBtn",
     "rebindDocBtn",
     "refreshCanvasBtn",
     "contextEnabled",
   ];
   for (const id of ids) el[id] = document.getElementById(id);
 
-  if (el.kritaCheckBtn)  el.kritaCheckBtn.addEventListener("click", _kritaStatusRefresh);
-  if (el.rebindDocBtn)   el.rebindDocBtn.addEventListener("click", _rebindDocAction);
+  if (el.rebindDocBtn)    el.rebindDocBtn.addEventListener("click", _rebindDocAction);
   if (el.refreshCanvasBtn) el.refreshCanvasBtn.addEventListener("click", _refreshCanvasAction);
 
   if (el.contextEnabled) {
@@ -220,6 +185,8 @@ export function installPanelBindings() {
       import("./pg_dispatch.js").then(m => m.draw()).catch(() => {});
     });
   }
+
+  // #kritaCheckBtn click handler is wired by installKritaStatusCheck.
 
   const statusEl = document.getElementById("statusLine");
   if (statusEl) {
@@ -255,16 +222,13 @@ pgkitRegisterAction("action.checkStatus", {
   meta: { variant: "plain" },
 });
 pgkitRegisterAction("action.kritaCheck", {
-  label: "Check Krita", scope: "global", run: _kritaStatusRefresh,
+  label: "Check Krita", scope: "global", run: _kritaCheck,
   meta: { variant: "plain" },
 });
 
 /* ============================================================
-   pgkitHandleSelect — stub
-   ============================================================
-   The boot script still calls `setRemoteSelect(pgkitHandleSelect)`.
-   With no mask level, there is nothing to select; return false so
-   the remote client treats every select as a no-op. */
+   pgkitHandleSelect — stub (no mask level)
+   ============================================================ */
 
 export function pgkitHandleSelect(_level, _name) {
   return false;
@@ -278,12 +242,11 @@ export function inpaintBootSync() {
   syncPanelFields();
   pgkitNotifyAll();
   _checkStatusAction();
-  _kritaStatusRefresh();
+  _kritaCheck();
 
-  /* Wait for the first canvas to install itself, then push it.
-     Autosync's `scheduleSync` was called when `applyCanvasImage`
-     returned — before the image finished decoding — so without
-     this follow-up the initial sync could miss the canvas. */
+  /* Poll for the first canvas install; autosync's scheduleSync
+     was called before the image finished decoding.  See the
+     module docstring, BOOT. */
   (async () => {
     const start = Date.now();
     while (!board.imageHash && Date.now() - start < 5000) {

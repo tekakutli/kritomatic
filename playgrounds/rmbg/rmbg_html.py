@@ -1,22 +1,13 @@
 """rmbg playground HTML assembly and module manifest.
 
-Ordered from leaf to entry point.  `pgkit_modules()` supplies the
-shared shell; `pgruntime_modules()` supplies the browser-side
-daemon client factory; everything else is a Python-side string
-constant imported from its own file.
+Uses `pgruntime_modules()` for the shared pgruntime JS bundle, same
+as inpaint.  `render_or_exit` wraps the page() call so a JS syntax
+error prints a diagnostic block and exits — no more hand-rolled
+try/except in the playground.
 
-Single canvas (`#c`) — no overlay canvas.
-
-NO MASK STACK
-=============
-`pg_masks.js`, `pg_pixels.js`, and `pg_panel_lists.js` are
-removed from the module manifest.  The boot script no longer
-imports `syncMaskList`, no longer clears `board.selectedMaskIndices`
-on deselect, and relies on a short polling loop in
-`inpaintBootSync` (not a boot gate) to ensure the initial push
-carries the canvas."""
-
-import sys
+Single canvas (`#c`) — no overlay canvas.  No mask stack:
+`pg_masks.js`, `pg_pixels.js`, and `pg_panel_lists.js` are absent
+from the manifest."""
 
 from  .pg_base import PG_CSS, PG_PANEL_BODY
 from  .pg_tuning import TUNING_JS
@@ -34,9 +25,9 @@ from  .pg_panel_bindings import PANEL_BINDINGS_JS
 from  .pg_autosync import AUTOSYNC_JS
 
 from pgkit.html_shell import page
-from pgkit.js_check import JsSyntaxError
 from pgkit.modules     import pgkit_modules
 from pgruntime.modules import pgruntime_modules
+from pgruntime.html    import render_or_exit
 
 
 _BOOT_JS = r"""
@@ -49,18 +40,19 @@ import {
   installPanelBindings, pgkitHandleSelect, inpaintBootSync,
 } from "./pg_panel_bindings.js";
 import { draw } from "./pg_dispatch.js";
-import { resize, _setDraw } from "./pg_state.js";
-import { invalidateDrawSig } from "./pg_view.js";
+import { drawView, invalidateDrawSig } from "./pg_view.js";
+import { resize, _setDraw, _setDrawView } from "./pg_state.js";
 import { syncPanelFields } from "./pg_panel_fields.js";
 import { startAutosync } from "./pg_autosync.js";
 
 console.log("[boot] modules loaded");
 
 try {
-  _setDraw(draw);
-  setPanelDraw(draw);
-  setRemoteDraw(draw);
-  setRemoteSelect(pgkitHandleSelect);
+  _setDraw(draw);                     console.log("[boot] _setDraw");
+  _setDrawView(drawView);             console.log("[boot] _setDrawView");
+  setPanelDraw(draw);                 console.log("[boot] setPanelDraw");
+  setRemoteDraw(draw);                console.log("[boot] setRemoteDraw");
+  setRemoteSelect(pgkitHandleSelect); console.log("[boot] setRemoteSelect");
   setRemoteDeselect(() => {
     syncPanelFields();
   });
@@ -118,8 +110,8 @@ def module_sources():
 
 
 def render():
-    try:
-        return page(
+    return render_or_exit(
+        lambda: page(
             title          = "RMBG playground",
             panel_title    = "RMBG",
             panel_body     = PG_PANEL_BODY,
@@ -127,11 +119,6 @@ def render():
             boot_module    = BOOT_MODULE,
             extra_css      = PG_CSS,
             status_text    = "idle",
-        )
-    except JsSyntaxError as err:
-        print(file=sys.stderr)
-        print("=" * 60, file=sys.stderr)
-        print(f"JS syntax error in {err.label}", file=sys.stderr)
-        print(f"  {err.message}", file=sys.stderr)
-        print("=" * 60, file=sys.stderr)
-        sys.exit(1)
+        ),
+        label = "rmbg_html.py",
+    )

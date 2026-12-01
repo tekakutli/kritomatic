@@ -1,27 +1,30 @@
-"""Per-frame panel sync: image info, context-rectangle checkbox
-and hint visibility, sync status line.
+"""Per-frame panel sync: image info, context-rectangle checkbox,
+and the status line.
 
-NO MASK STACK
-=============
-The mask count, `selectedMaskIdx` display, mask-from-rect button
-enablement, and krita-import button enablement are all gone —
-there is no mask stack and no mask-import button any more.
+`syncImageInfo` (pgruntime shared factory) produces the standard
+`W × H [hash…]` text.  rmbg's boundary-tight case — where the
+displayed image is cropped tighter than the full source — needs a
+different string (`Content W × H (of W×H)`), so it stays local and
+the shared primitive is used only for the non-tight case.  Per §6
+Step 5 of the Category 2 handoff, this is the intended shape: use
+the shared primitive for the standard branch, override only the
+playground-specific branch.
 
-`#statusLine` shows sync state: `Synced HH:MM:SS · context on/off`,
-or `Syncing…` / `Sync failed: …`."""
+NO MASK STACK — mask-count and mask-import enablement are gone."""
 
 PANEL_FIELDS_JS = r"""
 import { board } from "./pg_state.js";
+import { syncImageInfo } from "./pgruntime/js/panel_fields.js";
 
 let _els = null;
 
 function _get() {
   if (_els) return _els;
   _els = {
-    imageInfo:       document.getElementById("imageInfo"),
-    statusLine:      document.getElementById("statusLine"),
-    contextEnabled:  document.getElementById("contextEnabled"),
-    contextHint:     document.getElementById("contextHint"),
+    imageInfo:      document.getElementById("imageInfo"),
+    statusLine:     document.getElementById("statusLine"),
+    contextEnabled: document.getElementById("contextEnabled"),
+    contextHint:    document.getElementById("contextHint"),
   };
   return _els;
 }
@@ -30,27 +33,35 @@ function _fmtTime(ts) {
   try {
     return new Date(ts).toTimeString().slice(0, 8);
   } catch (_) {
-    return "—";
+    return "\u2014";
   }
+}
+
+function _boundaryIsTight() {
+  return board.imageHash
+    && (board.boundary.w !== board.fullImageWidth
+        || board.boundary.h !== board.fullImageHeight);
 }
 
 export function syncPanelFields() {
   const e = _get();
 
   if (e.imageInfo) {
-    let text;
-    if (!board.imageHash) {
-      text = "No image loaded \u2014 load a workflow in the docker to pull @thecanvas";
-    } else if (board.boundary.w !== board.fullImageWidth
-            || board.boundary.h !== board.fullImageHeight) {
-      text = "Content " + board.boundary.w + " \u00d7 " + board.boundary.h
-           + "   (of " + board.fullImageWidth + " \u00d7 " + board.fullImageHeight + ")"
-           + "   [" + board.imageHash.slice(0, 8) + "\u2026]";
+    if (!_boundaryIsTight()) {
+      // Standard case: image dims == full-source dims, no crop.
+      // Use the shared factory — same string every other playground
+      // produces.
+      syncImageInfo(e.imageInfo, board, {
+        hint: "No image loaded \u2014 load a workflow in the docker to pull @thecanvas",
+      });
     } else {
-      text = board.imageWidth + " \u00d7 " + board.imageHeight
-           + "   [" + board.imageHash.slice(0, 8) + "\u2026]";
+      // Boundary-tight: rmbg-specific "Content W×H (of W×H)" string.
+      const text =
+        "Content " + board.boundary.w + " \u00d7 " + board.boundary.h
+        + "   (of " + board.fullImageWidth + " \u00d7 " + board.fullImageHeight + ")"
+        + "   [" + board.imageHash.slice(0, 8) + "\u2026]";
+      if (e.imageInfo.textContent !== text) e.imageInfo.textContent = text;
     }
-    if (e.imageInfo.textContent !== text) e.imageInfo.textContent = text;
   }
 
   if (e.contextEnabled && document.activeElement !== e.contextEnabled) {
@@ -72,7 +83,7 @@ export function syncPanelFields() {
     } else if (board.lastSync) {
       const ctxLabel = board.contextEnabled ? "on" : "off";
       text = "synced " + _fmtTime(board.lastSync)
-           + " · context " + ctxLabel;
+           + " \u00b7 context " + ctxLabel;
       cls = "ok";
     } else if (!board.imageHash) {
       text = "idle"; cls = "";

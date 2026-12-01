@@ -2,65 +2,53 @@
 
 Single canvas.  `drawView()` computes a content signature over
 every piece of state that affects the visible output, and short-
-circuits on a repeat call where nothing changed.  This is what
-keeps panel-diff repaints cheap.
+circuits on a repeat call where nothing changed.  The signature is
+cached in `_layerSigs.image` (from `makeStateBase`) — the base's
+`resize()` sets this to `null`, so a resize-driven redraw cannot
+short-circuit into a blank canvas.  This replaces the old
+`_forceDrawNonce` hack.
 
 BACKGROUND CACHE
 ================
 The composite of *background fill + scaled image + 1px border*
 depends only on `(imageHash, zoom, pan, viewport, dpr)` — not on
 the context rectangle, the chrome text, or the mouse.  When the
-user drags a context handle (the most common interaction) the
-view is locked, so that composite is recomputed for *nothing*
-every mousemove.  It is now rendered once into an offscreen
-canvas and blitted 1:1 on subsequent frames.
+user drags a context handle (the most common interaction) the view
+is locked, so that composite is recomputed for *nothing* every
+mousemove.  It is now rendered once into an offscreen canvas and
+blitted 1:1 on subsequent frames.
 
-A cache miss (pan / zoom / image load) costs one extra blit vs.
-the old path; a cache hit (context drag, redraw on return from
-background) replaces a scaled `drawImage` with a 1:1 blit, which
-is materially cheaper, especially on large images.  Net positive.
-
-The cache key deliberately omits `_forceDrawNonce`: `resize()`
-bumps it but also changes `innerWidth/innerHeight` or DPR, both
-of which are in the key — so the cache is still correctly
-invalidated on every genuine layout change, and a non-resize
-draw that just needs to defeat `_lastSig` can blit the (still
-valid) cache.
+The cache key deliberately omits nothing view-independent; any
+genuine layout change (window resize, DPR change) changes
+`innerWidth`/`innerHeight`/`devicePixelRatio`, all of which are in
+the key.
 
 NO MASK STACK
 =============
-The signature no longer includes `_masksVersion` / `masks.length`
-/ `selectedMaskIndices` / `hoveredMaskIdx` — those fields are
-gone.  `drawView()`'s content surface is: image hash + dims,
-boundary, zoom/pan, viewport size, and the context rectangle.
-
-FORCE-DRAW NONCE
-================
-`_forceDrawNonce` (from `pg_state.js`) is part of the signature.
-`resize()` bumps it after reallocating the canvas backing buffer,
-which guarantees the follow-up `drawView()` cannot short-circuit
-into a blank canvas — this is the fix for the "canvas clears on
-tab focus return" bug.  See `pg_state.js`'s module docstring.
+Signature covers image hash + dims, boundary, zoom/pan, viewport,
+and the context rectangle.  No mask fields.
 
 CHROME TEXT
 ===========
-The chrome text (`IMAGE W×H · ZOOM N× · CONTEXT ON/OFF ·
-CONTENT W×H`) is cached as an offscreen blit.  On a hit,
-`drawImage` costs ~1 μs vs ~50 μs for `fillText` of the same
-string."""
+Delegated to `makeChromeText` from pgruntime — the same factory
+inpaint uses.  On a text-string change it re-measures once and
+re-rasterises a single reused offscreen canvas; on a stable
+string, `drawImage` costs ~1 μs."""
 
 VIEW_JS = r"""
 import {
-  ctx, board, view, fittedImageRect, _forceDrawNonce,
+  ctx, board, view, fittedImageRect, _layerSigs,
 } from "./pg_state.js";
+import { makeChromeText } from "./pgruntime/js/chrome.js";
 import { drawImageLayer } from "./pg_view_image.js";
 import { drawContext } from "./pg_view_context.js";
 
-let _lastSig = null;
+/* ============================================================
+   Signature — everything visible, cached in _layerSigs.image
+   ============================================================ */
 
 function _sig() {
-  return _forceDrawNonce
-       + "|" + board.imageHash
+  return board.imageHash
        + "|" + board.imageWidth + "x" + board.imageHeight
        + "|" + board.fullImageWidth + "x" + board.fullImageHeight
        + "|" + board.boundary.x + "," + board.boundary.y
@@ -74,7 +62,7 @@ function _sig() {
 }
 
 /* ============================================================
-   Chrome text
+   Chrome text — via shared factory
    ============================================================ */
 
 function _chromeText() {
@@ -92,39 +80,11 @@ function _chromeText() {
        + contentDim;
 }
 
-let _chromeCache = { key: null, canvas: null };
-
-function _drawChromeText() {
-  const text = _chromeText();
-
-  let entry = _chromeCache;
-  if (entry.key !== text) {
-    ctx.save();
-    ctx.font = "700 10px 'JetBrains Mono', monospace";
-    const w = Math.ceil(ctx.measureText(text).width) + 4;
-    ctx.restore();
-
-    const c = document.createElement("canvas");
-    c.width  = Math.max(1, w);
-    c.height = 20;
-    const cx = c.getContext("2d");
-    cx.font = "700 10px 'JetBrains Mono', monospace";
-    cx.fillStyle = "#5a6774";
-    cx.textAlign = "left";
-    cx.textBaseline = "top";
-    cx.fillText(text, 0, 0);
-
-    entry = _chromeCache = { key: text, canvas: c };
-  }
-
-  ctx.drawImage(entry.canvas, 14, 14);
-}
+const _drawChromeText = makeChromeText(ctx, () => _chromeText());
 
 /* ============================================================
    Background cache — fill + image + border
-
-   Keyed on the state that actually changes those pixels, and
-   nothing else.  See module docstring, BACKGROUND CACHE. */
+   ============================================================ */
 
 let _bgCanvas = null;
 let _bgKey = null;
@@ -165,8 +125,8 @@ function _renderBackground(r) {
 
 export function drawView() {
   const sig = _sig();
-  if (sig === _lastSig) return;
-  _lastSig = sig;
+  if (sig === _layerSigs.image) return;
+  _layerSigs.image = sig;
 
   const cw = window.innerWidth, ch = window.innerHeight;
   const r = fittedImageRect();
@@ -190,28 +150,16 @@ export function drawView() {
     ? _bgCanvas
     : _renderBackground(r);
 
-  /* 1:1 physical-pixel blit — `bg` is `cw*dpr × ch*dpr`, and the
-     main ctx has `setTransform(dpr, 0, 0, dpr, 0, 0)`, so the
-     4-arg drawImage destination `(cw, ch)` maps to that exact
-     physical extent.  No resampling on the blit. */
   ctx.drawImage(bg, 0, 0, cw, ch);
 
   drawContext(r);
   _drawChromeText();
 }
 
-/* Force a full repaint on the next `drawView()` call.  Called by
-   `pg_dispatch.js`'s Home-key handler, the Reset View button, and
-   the visibility / focus redraw hooks — `resetView()` and the
-   return-from-background case change no `board` field, so the sig
-   would be identical.  The sig is purely a cache; we need to
-   defeat it in those cases.
-
-   Note: `resize()` now bumps `_forceDrawNonce`, so resize-driven
-   repaints no longer need this escape hatch — but the Home key
-   and Reset View button still do.  The background cache does not
-   need invalidating here: if the view or image genuinely changed
-   the `_bgCacheKey()` will already differ; if it didn't, blitting
-   the still-valid cache is exactly correct. */
-export function invalidateDrawSig() { _lastSig = null; }
+/* Defeat the sig cache on the next drawView call.  Used by the
+   Home-key handler and the Reset View button.  `resize()` now
+   clears `_layerSigs.image` automatically, so visibility / focus
+   redraws don't need this — but Home / Reset View do, because
+   they change no `board` field that appears in the sig. */
+export function invalidateDrawSig() { _layerSigs.image = null; }
 """

@@ -177,6 +177,7 @@ served from separate origins (`http://hub:8780/remote_panel/...` vs
 The guard is only meaningful *within* a single page load.
 """
 
+import json
 import os
 import sys
 
@@ -460,7 +461,16 @@ _FALLBACK_BANNER_JS = r"""
 """
 
 
-def render():
+def render(startup_playgrounds=None):
+    """Assemble the workbench HTML page.
+
+    `startup_playgrounds` is the list of playground names to embed as
+    `window.__wbStartupPlaygrounds` for WB_CLIENT_JS's
+    `wbProcessStartupPlaygrounds` to consume on load.  Pass an empty
+    list (or None) to disable startup-open behaviour.  See
+    workbench_playground.py's module docstring, STARTUP PLAYGROUNDS.
+    """
+    startup_json = json.dumps(list(startup_playgrounds or []))
     return (
         "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n"
         "<meta charset=\"utf-8\">\n<title>Workbench</title>\n"
@@ -475,6 +485,7 @@ def render():
         + WB_BODY
         + HUB_MANAGE_UI_BODY
         + "<script>\n\"use strict\";\n"
+        + "window.__wbStartupPlaygrounds = " + startup_json + ";\n"
         + HUB_CONTROL_JS            + "\n"
         + HUB_MANAGE_UI_JS          + "\n"
         + _WIRE_LIVENESS_PROBE_JS   + "\n"

@@ -160,6 +160,18 @@ WB_CLIENT_JS = r"""
    =========================
    See the module docstring, RECOVERY / wbStartAndOpen.  Unchanged.
 
+   STARTUP PLAYGROUNDS (--auto-open)
+   =================================
+   workbench_playground.py's `--auto-open` flag reads
+   `startup_playgrounds.txt` (next to the workbench files) and
+   embeds the listed names in the served HTML as
+   `window.__wbStartupPlaygrounds`.  On load, `start()` hands the
+   list to `wbProcessStartupPlaygrounds`, which waits briefly for
+   the hub WS to connect and then calls the same `wbStartAndOpen`
+   the + button uses for each name, in file order.  Idempotent for
+   already-running names, so page reloads converge to the same set
+   of tabs.  See that function for the details.
+
    OPTIMIZATIONS
    =============
    Five changes, all behaviour-preserving.  They target the hot
@@ -768,6 +780,67 @@ async function wbStartAndOpen(name) {
   _wbShowBanner("Start " + name + " timed out waiting for registration");
 }
 
+/* ============ STARTUP PLAYGROUNDS (--auto-open) ============ */
+
+/* Process `window.__wbStartupPlaygrounds` — the names listed in
+   startup_playgrounds.txt and enabled via the workbench CLI's
+   --auto-open flag.  Called once per page load from the install
+   IIFE, after the hub-control object exists.
+
+   · Waits up to 3 s for the hub WS to connect before processing, so
+     the common case takes wbStartAndOpen's normal path (start +
+     activate tab) instead of its offline reload path.  If the hub
+     doesn't connect within that window, proceed anyway — the reload
+     path is the fallback, and on the reloaded page this function
+     runs again with the same list, now with the hub connected.
+
+   · Processes names sequentially so tab creation order matches the
+     file's line order.  Parallel calls would let the last
+     playground win the "newly active tab" race, which is
+     surprising.
+
+   · Each wbStartAndOpen is idempotent: already-running playgrounds
+     get their tab activated, not restarted.  Unknown / failing names
+     are reported through the existing banner and console.error (which
+     the head mirror forwards to the terminal) and do not abort the
+     remaining names. */
+async function wbProcessStartupPlaygrounds(names) {
+  if (!Array.isArray(names) || names.length === 0) return;
+
+  const clean = names.filter(
+    (n) => typeof n === "string" && n.trim().length > 0
+  );
+  if (clean.length === 0) return;
+
+  try {
+    console.warn(
+      "[wb startup] processing " + clean.length
+      + " startup playground(s): " + clean.join(", ")
+    );
+  } catch (_) {}
+
+  const waitUntil = Date.now() + 3000;
+  while (!hubCtrl.isConnected() && Date.now() < waitUntil) {
+    await new Promise((r) => setTimeout(r, 100));
+  }
+
+  for (const name of clean) {
+    try {
+      await wbStartAndOpen(name);
+    } catch (e) {
+      /* wbStartAndOpen normally reports failures via _wbShowBanner
+         instead of throwing, but a rejected fetch or a programming
+         error can still throw.  Catch per-name so one bad name does
+         not abort the rest. */
+      try { console.error("[wb startup]", name, e); } catch (_) {}
+      _wbShowBanner(
+        "Startup: failed to open " + name + ": "
+        + (e && e.message ? e.message : String(e))
+      );
+    }
+  }
+}
+
 /* ============ INSTALL ============ */
 
 (function wbInstall() {
@@ -792,6 +865,14 @@ async function wbStartAndOpen(name) {
     if (manageBtn) {
       manageBtn.addEventListener("click", () => _hubManageModal.open());
     }
+
+    /* Process startup names from --auto-open.  See
+       wbProcessStartupPlaygrounds.  Runs once per page load; a
+       reload (hub-recovery, or the tab reanimating after a
+       workbench restart) re-processes the same list, which is safe
+       because wbStartAndOpen is idempotent for already-running
+       playgrounds. */
+    wbProcessStartupPlaygrounds(window.__wbStartupPlaygrounds || []);
   }
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", start);

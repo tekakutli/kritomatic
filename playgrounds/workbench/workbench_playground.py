@@ -45,6 +45,49 @@ alive:
                       hubCtrl into the same "down" state the
                       "Shut down hub" button produces.
 
+STARTUP PLAYGROUNDS (--auto-open)
+=================================
+`--auto-open` reads `startup_playgrounds.txt` (located next to this
+file) and starts/opens the listed playgrounds in the workbench as
+soon as the page loads — the CLI equivalent of clicking +, picking
+a name, and repeating.
+
+The file format is one playground name per line.  Blank lines and
+lines whose first non-whitespace character is `#` are skipped.
+Duplicate names are collapsed (first occurrence wins), so line
+order determines tab-creation order in the workbench.  Example:
+
+    # workbench/startup_playgrounds.txt
+    outpaint
+    room
+    # cable
+
+Without `--auto-open`, the file is ignored — no startup
+playgrounds are opened.  If `--auto-open` is passed but the file
+does not exist, the server starts normally with a warning to
+stderr.
+
+Names are validated against the catalog before serving; unknown
+names are warned about on stderr and skipped.  The server still
+starts.
+
+Valid names are embedded in the served HTML as
+`window.__wbStartupPlaygrounds`.  WB_CLIENT_JS's
+`wbProcessStartupPlaygrounds` reads the list once per page load,
+waits up to 3 s for the hub WS to connect, then calls the same
+`wbStartAndOpen` the + button uses for each name, in file order.
+
+Start failures (playground crashed on launch, catalog changed
+between startup and processing, hub offline and unable to come
+back) surface through the existing workbench banner and the
+terminal via the page's log mirror.  One failing name does not
+abort the rest.
+
+Re-processing on reload is safe: `wbStartAndOpen` is idempotent
+for already-running playgrounds (it activates the tab instead of
+restarting), so a reload caused by the hub-recovery path
+converges to the same set of tabs.
+
 SHUTDOWN BEHAVIOUR — SIGINT / SIGTERM
 =====================================
 Playgrounds started via POST /start run in their own session
@@ -215,6 +258,7 @@ The workbench's own `main()` keeps `open_browser=True` unless a
 recent tab is detected — see REUSING AN EXISTING TAB above.
 """
 
+import argparse
 import os
 import signal
 import socket
@@ -250,6 +294,13 @@ _SHUTTING_DOWN = False
 # hub-registered `playgrounds` list is the source of truth for
 # "what's running", and the client filters the catalog against it.
 _spawned: dict = {}
+
+
+# Path to the optional file read by `--auto-open`.  Lives next to
+# this file so a checkout's startup config travels with the
+# workbench.  See the module docstring, STARTUP PLAYGROUNDS
+# (--auto-open).
+_STARTUP_FILE = os.path.join(_HERE, "startup_playgrounds.txt")
 
 
 # ============================================================================
@@ -751,7 +802,126 @@ def _on_shutdown_signal(signum, frame):
     raise SystemExit(0)
 
 
+def _load_startup_playgrounds():
+    """Read the startup file and return an ordered, deduped list.
+
+    See the module docstring, STARTUP PLAYGROUNDS (--auto-open).
+    One playground name per line; blank lines and lines whose first
+    non-whitespace character is `#` are skipped; duplicates are
+    collapsed (first occurrence wins) so file order determines
+    tab-creation order.
+
+    Returns:
+      · `None` — file not found or unreadable.  A missing file is
+        silent here; the caller decides whether to warn based on
+        whether `--auto-open` was passed.  Any other read error is
+        printed to stderr from this function.
+      · `[]` — file exists but yielded no names (empty, comments
+        only, or all blank lines).
+      · `[name, ...]` — the names, in file order, deduped.
+    """
+    out = []
+    seen = set()
+    try:
+        with open(_STARTUP_FILE, "r", encoding="utf-8") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line in seen:
+                    continue
+                seen.add(line)
+                out.append(line)
+    except FileNotFoundError:
+        return None
+    except Exception as e:
+        print(
+            f"[workbench] warning: could not read "
+            f"{_STARTUP_FILE}: {e}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+    return out
+
+
 def main():
+    parser = argparse.ArgumentParser(
+        prog="workbench_playground.py",
+        description=(
+            "Workbench — iframe tab container + playground launcher.  "
+            "Serves the workbench HTML and registers with the pgkit hub "
+            "as a non-killable panel."
+        ),
+    )
+    parser.add_argument(
+        "--auto-open",
+        action="store_true",
+        help=(
+            "Read startup_playgrounds.txt (next to this file) and "
+            "start the playgrounds listed there.  The file is one "
+            "playground name per line; blank lines and lines "
+            "starting with '#' are ignored.  Unknown names are "
+            "skipped with a warning.  Without this flag the file is "
+            "ignored."
+        ),
+    )
+    args = parser.parse_args()
+
+    # Read and validate the startup file when --auto-open is passed.
+    # See the module docstring, STARTUP PLAYGROUNDS (--auto-open).
+    # Names are validated against the catalog here so typos produce
+    # immediate terminal feedback and the embedded page list only
+    # contains names that currently resolve to a playground entry.
+    # The client's wbStartAndOpen is still responsible for start-time
+    # failures (crash on launch, catalog changed between startup and
+    # processing, etc.).
+    startup_names = []
+    if args.auto_open:
+        loaded = _load_startup_playgrounds()
+        if loaded is None:
+            # _load_startup_playgrounds already warned for non-
+            # FileNotFoundError cases; distinguish a missing file so
+            # a user who passed --auto-open without creating the
+            # file gets a specific, actionable message.
+            if not os.path.exists(_STARTUP_FILE):
+                print(
+                    f"[workbench] warning: --auto-open given but "
+                    f"{_STARTUP_FILE} does not exist; no startup "
+                    f"playgrounds will be opened",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        elif loaded:
+            try:
+                catalog = {d["name"] for d in _discover_playgrounds()}
+            except Exception as e:
+                print(
+                    f"[workbench] warning: could not enumerate "
+                    f"catalog ({e}); passing startup names through "
+                    f"unvalidated",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                catalog = None
+            for name in loaded:
+                if catalog is None or name in catalog:
+                    startup_names.append(name)
+                else:
+                    print(
+                        f"[workbench] warning: unknown playground "
+                        f"{name!r} (not in catalog); skipping",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+            if startup_names:
+                print(
+                    f"[workbench] --auto-open: will start and open "
+                    f"{len(startup_names)} playground(s): "
+                    + ", ".join(startup_names),
+                    flush=True,
+                )
+
     # Install SIGINT / SIGTERM handlers BEFORE the server starts, so
     # a Ctrl+C during startup also runs the graceful shutdown path.
     # See the module docstring, SHUTDOWN BEHAVIOUR.
@@ -759,7 +929,7 @@ def main():
     signal.signal(signal.SIGTERM, _on_shutdown_signal)
 
     with open(HTML_FILE, "w", encoding="utf-8") as f:
-        f.write(workbench_html.render())
+        f.write(workbench_html.render(startup_playgrounds=startup_names))
     print(f"Wrote {HTML_FILE}")
     print(f"  open : http://127.0.0.1:{PORT}/{HTML_FILE}")
 
@@ -804,5 +974,14 @@ def main():
     )
 
 
+# TODO-AMBIGUITY: The instruction "make this new way the default"
+# could be read as (a) the file-based mechanism replaces --open
+# entirely, but still requires an explicit enabling flag, or
+# (b) --auto-open should default to true so the file is read
+# automatically and the user must opt out.  Interpreted as (a)
+# because the same sentence's trailing clause says "if we pass an
+# enabling flag", which strongly implies the flag is opt-in.
+# If the intended behaviour is (b), flip `action="store_true"` to
+# `action="store_false"` and rename the flag to `--no-auto-open`.
 if __name__ == "__main__":
     main()

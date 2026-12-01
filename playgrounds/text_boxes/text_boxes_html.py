@@ -7,79 +7,43 @@ pgkit's `page()` to build the shell, passing the project's
 `_MODULE_SOURCES` dict (one entry per JS file — kit's own modules
 plus every text_boxes module) and the name of the boot module.
 
-MODULE MANIFEST
-===============
-`_MODULE_SOURCES` maps URL paths *under* `/modules/` to JS source
-strings:
-
-    "pgkit/shell.js"               served at /modules/pgkit/shell.js
-    "tbox_core.js"                   served at /modules/tbox_core.js
-    "_boot.js"                     served at /modules/_boot.js
-
-`_boot.js` is one entry among the others; it does all the `import`
-wiring and calls the shell, panel, and boot-sync functions in the
-right order.  Its imports:
+`_boot.js` imports, in order:
 
     · "./tbox_panel_scrubs.js"          (side effect: field registrations)
-    · installShellControls            from pgkit/shell
-    · setRemoteDraw/Select/Deselect   from pgkit/remote_client
-    · setPanelDraw                    from pgkit/panel_core
+    · installShellControls              from pgkit/shell
+    · setRemoteDraw/Select/Deselect     from pgkit/remote_client
+    · setPanelDraw                      from pgkit/panel_core
     · installEditorBindings,
-      _syncEditor, syncPanelSliders   from tbox_panel_fields
+      _syncEditor, syncPanelSliders     from tbox_panel_fields
     · installPanelBindings,
-      pgkitHandleSelect, pgkitBootSync from tbox_panel_bindings
-    · draw                            from tbox_dispatch
-    · board, resize, _setDraw         from tbox_core
-    · syncItemList                    from tbox_panel_lists
-
-BOOT MODULE — UNIFIED WITH OTHER PLAYGROUNDS
-=============================================
-This boot wraps its wiring in a `try`/`catch` and emits
-`console.log("[boot] ...")` for each successful step and
-`console.error("[boot] FAILED:", e)` for the catch.  That matches
-the pattern every other playground uses; pgkit's `panel_core.js`
-mirrors both — success as class `boot-ok`, failure as class
-`boot-error` — to the server's terminal via `POST ./__log`.  A
-headless run therefore sees per-step confirmation of a healthy
-boot (which it previously got only from browser DevTools) and a
-single, classed error line on failure (which it previously got as
-`js-error` from `window.onerror`, without the per-step context).
-
-WHY A MANIFEST
-==============
-The browser loads each module over HTTP; `page()` needs the source
-strings to run `node --check` on each one before serving HTML, and
-`serve()` needs them to respond to `GET /modules/<name>`.  Putting
-both the file names and their contents in one dict means the two
-sides of the pipe can never disagree about which file exists.
+      pgkitHandleSelect, pgkitBootSync  from tbox_panel_bindings
+    · draw                              from tbox_dispatch
+    · board, resize, _setDraw           from tbox_core
+    · syncItemList                      from tbox_panel_lists
 
 SYNTAX ERRORS
 =============
 `page()` runs `pgkit.js_check.check_js` on every module before
-assembling HTML.  A syntax error is reported with the source file
-and line and exits with status 1; no HTML file is written and no
-server starts.  The `JsSyntaxError` catch here mirrors that; without
-it, `page()` would raise uncaught from `render()` and the failure
-mode would be a Python traceback rather than a clear "JS syntax
-error in tbox_core.py, line N".
+assembling HTML.  A syntax error — including the "missing export"
+class of error that blanked the canvas before this fix — is reported
+by `pgruntime.html.render_or_exit` in the standard shared format and
+exits with status 1.  No HTML is written; no server starts.
 """
 
-import sys
-
-from  .tbox_base       import TEXT_BOXES_CSS, TEXT_BOXES_PANEL_BODY
-from  .tbox_core       import CORE_JS
-from  .tbox_view       import VIEW_JS
-from  .tbox_krita      import KRITA_JS
+from  .tbox_base           import TEXT_BOXES_CSS, TEXT_BOXES_PANEL_BODY
+from  .tbox_core           import CORE_JS
+from  .tbox_view           import VIEW_JS
+from  .tbox_krita          import KRITA_JS
 from  .tbox_panel_fields   import TEXT_BOXES_PANEL_FIELDS_JS
 from  .tbox_panel_lists    import TEXT_BOXES_PANEL_LISTS_JS
 from  .tbox_panel_scrubs   import TEXT_BOXES_PANEL_SCRUBS_JS
 from  .tbox_panel_bindings import TEXT_BOXES_PANEL_BINDINGS_JS
-from  .tbox_scene      import SCENE_JS
-from  .tbox_dispatch   import DISPATCH_JS
+from  .tbox_scene          import SCENE_JS
+from  .tbox_dispatch       import DISPATCH_JS
 
 from pgkit.html_shell  import page
-from pgkit.js_check    import JsSyntaxError
 from pgkit.modules     import pgkit_modules
+from pgruntime.html    import render_or_exit
 
 
 _BOOT_JS = r"""
@@ -105,7 +69,6 @@ import { syncItemList }                     from "./tbox_panel_lists.js";
 console.log("[boot] modules loaded");
 
 try {
-  // Wire kit's injectable slots.
   _setDraw(draw);                     console.log("[boot] _setDraw");
   setPanelDraw(draw);                 console.log("[boot] setPanelDraw");
   setRemoteDraw(draw);                console.log("[boot] setRemoteDraw");
@@ -116,7 +79,6 @@ try {
     _syncEditor();
   });                                 console.log("[boot] setRemoteDeselect");
 
-  // Boot.
   installShellControls();             console.log("[boot] installShellControls");
   installEditorBindings();            console.log("[boot] installEditorBindings");
   installPanelBindings();             console.log("[boot] installPanelBindings");
@@ -124,6 +86,7 @@ try {
   resize();                           console.log("[boot] BOOT COMPLETE");
 } catch (e) {
   console.error("[boot] FAILED:", e);
+  console.error(e && e.stack);
 }
 """
 
@@ -139,7 +102,7 @@ _MODULE_SOURCES = {
     "tbox_panel_bindings.js":   TEXT_BOXES_PANEL_BINDINGS_JS,
     "tbox_scene.js":            SCENE_JS,
     "tbox_dispatch.js":         DISPATCH_JS,
-    "_boot.js":               _BOOT_JS,
+    "_boot.js":                 _BOOT_JS,
 }
 
 BOOT_MODULE = "_boot.js"
@@ -149,32 +112,16 @@ def module_sources():
     return dict(_MODULE_SOURCES)
 
 
-def _report_and_exit(err: JsSyntaxError) -> None:
-    print(file=sys.stderr)
-    print("=" * 60, file=sys.stderr)
-    if err.lineno is not None:
-        print(f"JS syntax error in {err.label}, line {err.lineno}:", file=sys.stderr)
-    else:
-        print(f"JS syntax error in {err.label}:", file=sys.stderr)
-    print(file=sys.stderr)
-    print(f"  {err.message}", file=sys.stderr)
-    print(file=sys.stderr)
-    for line in err.raw.splitlines():
-        print(f"  {line}", file=sys.stderr)
-    print("=" * 60, file=sys.stderr)
-    sys.exit(1)
-
-
 def render():
-    try:
-        return page(
-            title          = "Text boxes — every text shape on a canvas",
+    return render_or_exit(
+        lambda: page(
+            title          = "Text boxes \u2014 every text shape on a canvas",
             panel_title    = "Text boxes",
             panel_body     = TEXT_BOXES_PANEL_BODY,
             module_sources = _MODULE_SOURCES,
             boot_module    = BOOT_MODULE,
             extra_css      = TEXT_BOXES_CSS,
             status_text    = "ready",
-        )
-    except JsSyntaxError as err:
-        _report_and_exit(err)
+        ),
+        label = "text_boxes_html.py",
+    )

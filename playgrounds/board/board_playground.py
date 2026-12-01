@@ -4,8 +4,14 @@ knows about on a single canvas.
 
     python board_playground.py     → writes board_playground.html and serves it
 
-The module_sources dict built by `board_html.module_sources()` is
-passed to both `page()` and `kit_serve()`.
+Boot, hub wiring, atexit, signals, and the pgkit serve loop are all
+handled by `pgruntime.bootstrap.serve_playground`.  Board uses the
+light path (no port verify, no daemon watch, no registration) — it's
+a local editor with a `/generate-kra` handler, not a daemon state
+host.
+
+The SERVE toggle is preserved: `SERVE=False` renders the HTML file
+and exits without starting a server (useful for `file://` debugging).
 """
 
 import os
@@ -23,7 +29,7 @@ if _PLAYGROUNDS not in sys.path:
 
 from board import board_html, board_server
 
-from pgkit.server import serve as kit_serve
+from pgruntime.bootstrap import serve_playground
 
 
 HTML_FILE    = "board_playground.html"
@@ -52,31 +58,34 @@ def descriptor():
 
 
 def main():
-    html = board_html.render()
-    with open(HTML_FILE, "w", encoding="utf-8") as f:
-        f.write(html)
-    print(f"Wrote {HTML_FILE}")
-    print(f"  interactions : drag a card to move it · drag a corner to resize ·")
-    print(f"                 hold Shift while resizing to keep the aspect ratio ·")
-    print(f"                 click to select · double-click to open/activate ·")
-    print(f"                 scroll to zoom · drag empty space to pan ·")
-    print(f"                 R refresh · G grid · F fit · O open all ·")
-    print(f"                 P project overlaps · H toggle panel")
-    print(f"  routes       : {', '.join(sorted(list(board_server.ROUTES) + list(board_server.RAW_ROUTES)))}")
-
-    if SERVE:
-        print()
-        kit_serve(
-            port           = PORT,
-            open_browser   = OPEN_BROWSER,
-            html_file      = HTML_FILE,
-            routes         = board_server.ROUTES,
-            raw_routes     = board_server.RAW_ROUTES,
-            module_sources = board_html.module_sources(),
-            hub_name       = "board",
-        )
-    else:
+    if not SERVE:
+        # Local file mode — render and exit, no server.
+        html = board_html.render()
+        with open(HTML_FILE, "w", encoding="utf-8") as f:
+            f.write(html)
+        print(f"Wrote {HTML_FILE}")
         print(f"  open : file://{os.path.abspath(HTML_FILE)}")
+        return
+
+    serve_playground(
+        playground_id    = "board",
+        port             = PORT,
+        html_render      = board_html.render,
+        module_sources   = board_html.module_sources(),
+        routes           = board_server.ROUTES,
+        raw_routes       = board_server.RAW_ROUTES,
+        open_browser     = OPEN_BROWSER,
+        html_file        = HTML_FILE,
+        show_state_line  = False,
+        on_ready         = lambda _p: print(
+            "  interactions : drag a card to move it · drag a corner to resize ·\n"
+            "                 hold Shift while resizing to keep the aspect ratio ·\n"
+            "                 click to select · double-click to open/activate ·\n"
+            "                 scroll to zoom · drag empty space to pan ·\n"
+            "                 R refresh · G grid · F fit · O open all ·\n"
+            "                 P project overlaps · H toggle panel"
+        ),
+    )
 
 
 if __name__ == "__main__":

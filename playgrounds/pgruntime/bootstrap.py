@@ -17,6 +17,29 @@ full shape exercises every option.
 
 The function blocks on `serve_forever()`; it never returns except
 via `SystemExit`.
+
+Optional kwargs added during the Category 2 rollout
+===================================================
+
+`playground_name: str = None`
+    Defaults to `playground_id`.  Needed by light-mode playgrounds
+    that never register with the daemon (multimask, board, etc.)
+    so callers don't have to invent a name they'll never use.
+
+`hub=None`
+    Passed through to `serve_nonblocking(...)` / `serve(...)`.
+    Defaults to `None`, which means `pgkit.server` creates its own
+    `Hub`.  Playgrounds that wire a custom `Hub` (multimask's
+    canvas-push subscriber; potentially inpaint later) pass theirs
+    in so the `/remote` WebSocket endpoint and the subscriber share
+    one hub.
+
+`show_state_line: bool = True`
+    Gates the `state : <url>/state` diagnostic line printed after
+    port-verify.  Playgrounds that don't serve a `/state` route
+    (board, text_wall, cone, text_boxes) pass `False` so the
+    printed routes list doesn't advertise an endpoint that
+    doesn't exist.
 """
 
 import atexit
@@ -26,10 +49,8 @@ import sys
 import threading
 import time
 
-from . import krita_api
+from . import daemon_client
 from .daemon_registry import register, unregister
-from .daemon_client import send as daemon_send
-
 
 
 _DAEMON_WATCH_INTERVAL_S = 2.0
@@ -62,6 +83,7 @@ def serve_playground(
     html_file: str = None,
     log_prefix: str = None,
     port_error_extra: str = "",
+    show_state_line: bool = True,
     hub=None,
     on_ready=None,
     on_cleanup=None,
@@ -73,14 +95,12 @@ def serve_playground(
     `atexit` and also runs in the `finally` around `serve_forever`.
     """
     playground_name = playground_name or playground_id
-
-    log_prefix = log_prefix or playground_id
-    html_file  = html_file or f"{playground_id}_playground.html"
-    raw_routes = raw_routes or {}
+    log_prefix      = log_prefix or playground_id
+    html_file       = html_file or f"{playground_id}_playground.html"
+    raw_routes      = raw_routes or {}
 
     try:
         from pgkit.server import serve, serve_nonblocking
-        from pgkit.remote_hub import Hub  # noqa: F401 - imported for consumers
 
         html = html_render()
         with open(html_file, "w", encoding="utf-8") as f:
@@ -129,7 +149,8 @@ def serve_playground(
         f"  routes   : {', '.join(sorted(list(routes) + list(raw_routes)))}",
         flush=True,
     )
-    print(f"  state    : {state_url}/state", flush=True)
+    if show_state_line:
+        print(f"  state    : {state_url}/state", flush=True)
 
     if on_ready:
         try:
@@ -248,7 +269,9 @@ def _watch_daemon_and_exit(log_prefix: str) -> None:
     while True:
         time.sleep(_DAEMON_WATCH_INTERVAL_S)
         try:
-            resp = daemon_send({"type": "comfy_status"}, timeout=3.0)
+            resp = daemon_client.send(
+                {"type": "comfy_status"}, timeout=3.0,
+            )
             ok = (isinstance(resp, dict)
                   and resp.get("status") == "success")
         except Exception:

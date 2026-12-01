@@ -16,32 +16,23 @@ try/catch.  Same shape as board/pair/text_board.  Consequences:
 
     · Each wiring step is logged on its own line.
 
-    · Success messages log via `console.log` (filter-resistant in
-      DevTools, intentional).
-
-    · Failure messages log via `console.error`, which
-      `pgkit/panel_core.js` mirrors to the server terminal through
-      its console override.  A boot failure therefore reaches both
-      DevTools AND the server's stdout, whichever the developer is
-      looking at.
+    · Success messages log via `console.log`; failures log via
+      `console.error`, which pgkit/panel_core.js mirrors to the
+      server terminal through its console override.
 
     · The boot logs `[boot] BOOT COMPLETE` on success; its absence
       is the fastest failure signal.
 
 IMPORT ORDER
 ============
-`panel_core` is imported FIRST so its `console.error` / `console.warn`
-overrides install before any other module loads.  A failure in any
-subsequent import reaches the terminal via the mirror installed by
-that very import.  If `panel_core` itself fails, the failure is
-visible via the browser's native console (the override has not
-installed yet) and via the absence of `[boot] BOOT COMPLETE`.
+`panel_core` is imported FIRST so its console.error/warn overrides
+install before any other module loads.
 
 MODULE INVENTORY (19 files)
 ===========================
     pgkit/*                     kit-supplied (3)
-    pg_state.js                 root state / hooks          (new)
-    pg_flat_math.js             flat-view parameter math    (new)
+    pg_state.js                 root state / hooks
+    pg_flat_math.js             flat-view parameter math
     pg_view_squares_core.js     shape model / geometry
     pg_view_squares_warp.js     warp chart
     pg_view_squares_proj.js     cone-band projection
@@ -61,21 +52,13 @@ MODULE INVENTORY (19 files)
     pg_kra.js                   .kra export glue
     _boot.js                    defensive boot
 
-DELETED
-=======
-    pg_view_squares.py    (assembler — was the concatenation of the 5
-                           squares files)
-    pg_panel_core.py      (nothing left — flashStatus and
-                           _installScrubInput came from the kit,
-                           _phiToDisplay moved to pg_flat_math, rates
-                           to pg_panel_scrubs, syncPanelSliders to
-                           pg_state)
-    pg_panel.py           (assembler — was concatenation of the 6
-                           panel files)
-    cone_server.py        (replaced by kit_serve)
+SYNTAX ERRORS
+=============
+`page()` runs `pgkit.js_check.check_js` on every module before
+assembling HTML.  A syntax error is reported by
+`pgruntime.html.render_or_exit` and exits with status 1; no HTML is
+written and no server starts.
 """
-
-import sys
 
 from .pg_base import CONE_CSS, CONE_PANEL_BODY
 
@@ -100,8 +83,8 @@ from .pg_export             import EXPORT_JS
 from .pg_kra                import KRA_JS
 
 from pgkit.html_shell  import page
-from pgkit.js_check    import JsSyntaxError
 from pgkit.modules     import pgkit_modules
+from pgruntime.html    import render_or_exit
 
 
 _PANEL_TITLE = (
@@ -119,17 +102,10 @@ _BOOT_JS = r"""
 // async IIFE.  Each import and each wiring step logs on its own
 // console line.  Success lines use console.log; failure lines use
 // console.error, which pgkit/panel_core.js mirrors to the server
-// terminal through its console override.  A module failure produces
-// exactly one error line:
-//
-//     [boot] FAIL import <key> -> <error>
-//     [boot] BOOT ABORTED: <error>
-//
-// and no wiring steps run.
+// terminal.
 //
 // panel_core is imported FIRST so its console override installs
-// before any subsequent import can fail.  A failure in state, flat,
-// sqCore, or any other module reaches the server terminal.
+// before any subsequent import can fail.
 
 (async () => {
   const log  = (...a) => console.log("[boot]", ...a);
@@ -178,7 +154,7 @@ _BOOT_JS = r"""
       ["fields",   "./pg_panel_fields.js"],
       ["lists",    "./pg_panel_lists.js"],
       ["help",     "./pg_panel_help.js"],
-      ["scrubs",   "./pg_panel_scrubs.js"],   // side effects only
+      ["scrubs",   "./pg_panel_scrubs.js"],
       ["core",     "./pg_core.js"],
       ["scene",    "./pg_scene.js"],
       ["exp",      "./pg_export.js"],
@@ -189,17 +165,14 @@ _BOOT_JS = r"""
       ["rc",       "./pgkit/remote_client.js"],
     ]);
 
-    // Wire state's draw hook.
     step("setDraw",           () => m.state.setDraw(m.disp.draw));
 
-    // Wire state's afterChange hook: sync the panel + draw + notifyAll.
     step("setAfterChange",    () => m.state.setAfterChange(() => {
       m.lists.syncQuadList();
       m.disp.draw();
       m.rc.pgkitNotifyAll();
     }));
 
-    // Wire kit's injectable slots.
     step("setPanelDraw",      () => m.pc.setPanelDraw(m.disp.draw));
     step("setRemoteDraw",     () => m.rc.setRemoteDraw(m.disp.draw));
     step("setRemoteSelect",   () => m.rc.setRemoteSelect(m.bindings.pgkitHandleSelect));
@@ -209,7 +182,6 @@ _BOOT_JS = r"""
       m.lists.syncQuadList();
     }));
 
-    // Boot.
     step("installShellControls",  () => m.shell.installShellControls());
     step("installPanelBindings",  () => m.bindings.installPanelBindings());
     step("coneBootSync",          () => m.bindings.coneBootSync());
@@ -259,25 +231,9 @@ def module_sources():
     return dict(_MODULE_SOURCES)
 
 
-def _report_and_exit(err: JsSyntaxError) -> None:
-    print(file=sys.stderr)
-    print("=" * 60, file=sys.stderr)
-    if err.lineno is not None:
-        print(f"JS syntax error in {err.label}, line {err.lineno}:", file=sys.stderr)
-    else:
-        print(f"JS syntax error in {err.label}:", file=sys.stderr)
-    print(file=sys.stderr)
-    print(f"  {err.message}", file=sys.stderr)
-    print(file=sys.stderr)
-    for line in err.raw.splitlines():
-        print(f"  {line}", file=sys.stderr)
-    print("=" * 60, file=sys.stderr)
-    sys.exit(1)
-
-
 def render():
-    try:
-        return page(
+    return render_or_exit(
+        lambda: page(
             title          = "Cone interior — viewer",
             panel_title    = _PANEL_TITLE,
             panel_body     = CONE_PANEL_BODY,
@@ -285,6 +241,6 @@ def render():
             boot_module    = BOOT_MODULE,
             extra_css      = CONE_CSS,
             status_text    = "drag apex to tilt · scroll to change depth",
-        )
-    except JsSyntaxError as err:
-        _report_and_exit(err)
+        ),
+        label = "cone_html.py",
+    )

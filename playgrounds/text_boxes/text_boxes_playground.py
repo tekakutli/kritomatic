@@ -4,9 +4,18 @@ single canvas.
 
     python text_boxes_playground.py     → writes text_boxes.html and serves it
 
-The module_sources dict built by `text_boxes_html.module_sources()`
-is passed to both `page()` (for syntax checks) and `kit_serve()` (for
-serving at /modules/).
+Boot, atexit, signals, and the pgkit serve loop are all handled by
+`pgruntime.bootstrap.serve_playground`.  Text_boxes uses the light
+path (no port verify, no daemon watch, no registration) — it's a
+local editor, not a daemon state host.
+
+The SERVE toggle is preserved: `SERVE=False` renders the HTML file
+and exits without starting a server (useful for `file://` debugging).
+
+`_probe_daemon()` runs before either branch — a lightweight TCP probe
+that prints a diagnostic if Krita isn't running.  It runs via
+`on_ready` in SERVE=True mode so it lands after the routes print
+(same ordering as the pre-port version).
 """
 
 import os
@@ -25,7 +34,7 @@ if _PLAYGROUNDS not in sys.path:
 
 from text_boxes import text_boxes_html, text_boxes_server
 
-from pgkit.server import serve as kit_serve
+from pgruntime.bootstrap import serve_playground
 
 
 HTML_FILE    = "text_boxes.html"
@@ -67,26 +76,30 @@ def _probe_daemon():
 
 
 def main():
-    html = text_boxes_html.render()
-    with open(HTML_FILE, "w", encoding="utf-8") as f:
-        f.write(html)
-    print(f"Wrote {HTML_FILE}")
-    print(f"  routes       : {', '.join(text_boxes_server.ROUTES.keys())}")
-
-    _probe_daemon()
-
-    if SERVE:
-        print()
-        kit_serve(
-            port           = PORT,
-            open_browser   = OPEN_BROWSER,
-            html_file      = HTML_FILE,
-            routes         = text_boxes_server.ROUTES,
-            module_sources = text_boxes_html.module_sources(),
-            hub_name       = "text_boxes",
-        )
-    else:
+    if not SERVE:
+        # Local file mode — render, probe, exit.
+        html = text_boxes_html.render()
+        with open(HTML_FILE, "w", encoding="utf-8") as f:
+            f.write(html)
+        print(f"Wrote {HTML_FILE}")
+        print(f"  routes       : "
+              f"{', '.join(text_boxes_server.ROUTES.keys())}")
+        _probe_daemon()
         print(f"  open : file://{os.path.abspath(HTML_FILE)}")
+        return
+
+    serve_playground(
+        playground_id    = "text_boxes",
+        port             = PORT,
+        html_render      = text_boxes_html.render,
+        module_sources   = text_boxes_html.module_sources(),
+        routes           = text_boxes_server.ROUTES,
+        raw_routes       = {},
+        open_browser     = OPEN_BROWSER,
+        html_file        = HTML_FILE,
+        show_state_line  = False,
+        on_ready         = lambda _p: _probe_daemon(),
+    )
 
 
 if __name__ == "__main__":

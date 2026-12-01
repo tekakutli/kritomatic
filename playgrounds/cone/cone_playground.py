@@ -2,17 +2,15 @@
 cone_playground.py — look at the inside of a cone.
 
     python cone_playground.py     → writes cone_playground.html and
-                                    serves it (via kit_serve)
+                                    serves it (via serve_playground)
 
-The module_sources dict built by `cone_html.module_sources()` is
-passed to both `page()` (for syntax checking) and `kit_serve()` (for
-serving at /modules/).  kit_serve additionally wires the `/remote`
-WebSocket, so a remote client (via `remote_panel_playground.py`) can
-drive the cone from another tab — same shape as board/pair/text_board.
+Boot, atexit, signals, and the pgkit serve loop are all handled by
+`pgruntime.bootstrap.serve_playground`.  Cone uses the light path (no
+port verify, no daemon watch, no registration) — it's a local editor
+with a `/generate-kra` handler, not a daemon state host.
 
-`cone_server.py` is deleted; its only remaining job — the
-`/generate-kra` route — is now a single dict entry passed to
-`kit_serve(routes=...)`.
+The SERVE toggle is preserved: `SERVE=False` renders the HTML file
+and exits without starting a server.
 
 sys.path setup
 ==============
@@ -20,19 +18,12 @@ Two directories must be importable:
 
   _PLAYGROUNDS         playgrounds/
                        → `from cone import cone_html, cone_kra`
-                         resolves here.  This file is a script
-                         (`python cone_playground.py`), so its
-                         `__name__` is `__main__` and relative
-                         imports would fail; the launcher therefore
-                         uses an absolute package import.
+                         resolves here.
 
   _SHARED_CABLE_ROOM   playgrounds/shared_cable_room/
                        → `cone/pg_state.py` does
                          `from playground_fonts import …`, and
-                         `playground_fonts.py` lives here.  Importing
-                         `cone_html` transitively imports `pg_state`,
-                         which fails if this directory is not on
-                         sys.path.
+                         `playground_fonts.py` lives here.
 
 `_HERE` (this directory) is *removed* from sys.path so a stray
 `import pg_base` cannot resolve to a sibling under a top-level name
@@ -57,9 +48,8 @@ for _p in (_PLAYGROUNDS, _SHARED_CABLE_ROOM):
 
 from cone import cone_html, cone_kra
 
+from pgruntime.bootstrap import serve_playground
 from pgruntime.ports import port_for
-
-from pgkit.server import serve as kit_serve
 
 
 HTML_FILE    = "cone_playground.html"
@@ -86,29 +76,34 @@ def descriptor():
 
 
 def main():
-    html = cone_html.render()
-    with open(HTML_FILE, "w", encoding="utf-8") as f:
-        f.write(html)
-    print(f"Wrote {HTML_FILE}")
-    print(f"  band split   : cone (upper) + parameter space (lower)")
-    print(f"  interactions : drag apex · scroll depth · "
-          f"drag patches in either band · shift+click a patch to "
-          f"drop a square · drag squares from either band · "
-          f"H collapses the panel")
-    print(f"  remote api   : ws://127.0.0.1:{PORT}/remote")
-
-    if SERVE:
-        print()
-        kit_serve(
-            port           = PORT,
-            open_browser   = OPEN_BROWSER,
-            html_file      = HTML_FILE,
-            routes         = {"/generate-kra": cone_kra.generate},
-            module_sources = cone_html.module_sources(),
-            hub_name       = "cone",
-        )
-    else:
+    if not SERVE:
+        # Local file mode — render and exit, no server.
+        html = cone_html.render()
+        with open(HTML_FILE, "w", encoding="utf-8") as f:
+            f.write(html)
+        print(f"Wrote {HTML_FILE}")
         print(f"  open : file://{os.path.abspath(HTML_FILE)}")
+        return
+
+    serve_playground(
+        playground_id    = "cone",
+        port             = PORT,
+        html_render      = cone_html.render,
+        module_sources   = cone_html.module_sources(),
+        routes           = {"/generate-kra": cone_kra.generate},
+        raw_routes       = {},
+        open_browser     = OPEN_BROWSER,
+        html_file        = HTML_FILE,
+        show_state_line  = False,
+        on_ready         = lambda actual_port: print(
+            f"  band split   : cone (upper) + parameter space (lower)\n"
+            f"  interactions : drag apex · scroll depth · "
+            f"drag patches in either band · shift+click a patch to "
+            f"drop a square · drag squares from either band · "
+            f"H collapses the panel\n"
+            f"  remote api   : ws://127.0.0.1:{actual_port}/remote"
+        ),
+    )
 
 
 if __name__ == "__main__":

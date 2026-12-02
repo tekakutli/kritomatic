@@ -12,6 +12,23 @@ changed:
 
 `makeChromeText` from pgruntime owns the offscreen chrome cache.
 It measures and rasterises only on text change; a blit on a hit.
+
+DEAD `sm.id` FIELD REMOVED
+==========================
+Earlier revisions included `(sm ? sm.id : "")` in `_overlaySig`.
+Mask entries created by `_makeMaskEntry` never set an `id` field, so
+that expression always yielded `""` — dead code that forced a
+per-frame string concat for nothing.  Removed.
+
+The removal changes the sig string's shape (one extra repaint on the
+first frame after deploy), but does not change behaviour: mask swaps
+are already caught by `_chromeText`'s inclusion in the sig (which
+incorporates the selected index, per-mask region state, and mask
+count) and by the per-mask point-count field on the line immediately
+above the removed slot.  A mask that changed identity without
+changing selection, points, or region would still have moved
+`_chromeText`'s label; a mask that changed only its hidden `id` field
+does not exist.
 """
 
 VIEW_JS = r"""
@@ -91,7 +108,6 @@ function _overlaySig() {
        + "|" + board.freehandPoints.length
        + "|" + board.stagingPoints.length
        + "|" + (sm ? sm.points.length : 0)
-       + "|" + (sm ? sm.id : "")
        + "|" + _chromeText(sm);
 }
 

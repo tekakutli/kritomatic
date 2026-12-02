@@ -13,7 +13,19 @@ mutator of `selectedMaskIndices` (`toggleMaskSelection`,
 handlers in `pg_panel_lists.js` / `pg_panel_bindings.js`) keeps the
 array in ascending order, so direct iteration preserves the
 previous draw order — mask index ascending — while avoiding a
-per-frame allocation."""
+per-frame allocation.
+
+TINT CACHE KEY
+==============
+`_tintedMask` caches one tinted canvas per mask entry.  The cache
+key used to be a `r,g,b` string rebuilt per mask per frame.  Since
+`maskColor(idx)` returns a fixed reference out of the module-level
+`MASK_COLORS` array, comparing the colour-object reference works
+identically and avoids the per-frame string allocation.  The
+reference changes exactly when the mask's *index* changes (which
+changes which palette entry it maps to), so a deleted-then-reindexed
+mask rebuilds its tint — same invalidation semantics as the old
+string-key path, no allocation."""
 
 VIEW_IMAGE_JS = r"""
 import { ctx, board, maskColor } from "./pg_state.js";
@@ -22,14 +34,12 @@ import { maskPixelData } from "./pg_pixels.js";
 /* ============================================================
    Tinted mask overlay
    ============================================================
-   One tinted canvas per mask, cached on the mask entry.  The key
-   includes the color so that when `maskColor(idx)` shifts (which it
-   does when a mask's index changes because another mask was deleted),
-   the tint is rebuilt. */
+   One tinted canvas per mask, cached on the mask entry.  The cache
+   key is the `maskColor(idx)` object reference.  See the module
+   docstring, TINT CACHE KEY. */
 
 function _tintedMask(mask, color) {
-  const key = color.r + "," + color.g + "," + color.b;
-  if (mask._tinted && mask._tintedKey === key) return mask._tinted;
+  if (mask._tinted && mask._tintedColor === color) return mask._tinted;
   const px = maskPixelData(mask);
   if (!px) return null;
 
@@ -51,7 +61,7 @@ function _tintedMask(mask, color) {
   octx.putImageData(imgData, 0, 0);
 
   mask._tinted = off;
-  mask._tintedKey = key;
+  mask._tintedColor = color;
   return off;
 }
 

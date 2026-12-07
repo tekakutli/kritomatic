@@ -19,6 +19,7 @@ DEFAULT_CAPTION_LOG_PATH = "/tmp/captions.txt"
 PREFERRED_PROMPTS: list[str] = [
     "Text Extractor",
     "Questionary",
+    "Text Extractor Translate",
     "Explicit Adult (NSFW)",
 ]
 

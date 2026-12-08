@@ -12,7 +12,9 @@ from pathlib import Path
 
 _HERE = Path(__file__).resolve().parent
 WORKFLOWS_DIR = _HERE / "comfy_workflow_to_api_converted"
+UI_WORKFLOWS_DIR = _HERE / "comfy_workflow_ui"
 COMFY_HANDLES_PATH = _HERE / "comfy_handles.py"
+CONVERTER_PATH = _HERE / "comfy_workflow_to_api_converter.py"
 DEFAULT_COMFY_LOG_PATH = "/tmp/comfy_img2img.txt"
 
 ERROR_SENTINEL = "__ERROR__:"
@@ -36,16 +38,142 @@ def load_comfy_handles(handles_path: Path = COMFY_HANDLES_PATH):
     return module
 
 
-def discover_workflows(workflows_dir: Path = WORKFLOWS_DIR) -> dict[str, Path]:
-    """Scan a directory for *.json workflows; return {stem: path}."""
-    d = Path(workflows_dir)
-    if not d.is_dir():
-        return {}
+def load_converter(converter_path: Path = CONVERTER_PATH):
+    """Load the standalone workflow converter module.
+
+    Dynamically loaded (rather than imported) so this bridge works
+    whether it's reached via sys.path (comfy_server.py, comfy_img2img.py)
+    or via a name-mangled exec (the nautilus script, which loads this
+    file under 'comfy_bridge_shared').
+    """
+    resolved = Path(converter_path).resolve()
+    spec = importlib.util.spec_from_file_location(
+        "comfy_workflow_to_api_converter_shared", str(resolved)
+    )
+    if spec is None or spec.loader is None:
+        raise RuntimeError(
+            f"Unable to load converter from {resolved}"
+        )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault(spec.name, module)
+    spec.loader.exec_module(module)
+    return module
+
+
+def is_ui_format(workflow: object) -> bool:
+    """True iff `workflow` looks like a ComfyUI UI-format workflow.
+
+    Mirrors `is_ui_format` in comfy_workflow_to_api_converter.py so
+    callers can decide format without loading the converter.
+    """
+    if not isinstance(workflow, dict):
+        return False
+    return "nodes" in workflow or "links" in workflow
+
+
+def ui_workflow_handle_types(ui_workflow: dict) -> set[str]:
+    """Discover handle *types* (not ids) from a UI-format workflow
+    without converting it.
+
+    Reads `HANDLE_FIELDS` / `HANDLE_TYPES` from the converter module
+    and scans the workflow's top-level `nodes` array. Pseudo-ids are
+    not produced; only types matter, since callers use this to decide
+    whether a workflow needs a text prompt.
+    """
+    try:
+        conv = load_converter()
+    except Exception:
+        return set()
+    types: set[str] = set()
+    for node in ui_workflow.get("nodes", []) or []:
+        if not isinstance(node, dict):
+            continue
+        cls = node.get("type")
+        if not isinstance(cls, str) or cls not in conv.HANDLE_FIELDS:
+            continue
+        for field in conv.HANDLE_FIELDS[cls]:
+            types.add(conv.HANDLE_TYPES.get((cls, field), "string"))
+    return types
+
+
+def discover_workflows(
+    workflows_dir: Path = WORKFLOWS_DIR,
+    ui_workflows_dir: Path = UI_WORKFLOWS_DIR,
+) -> dict[str, Path]:
+    """Scan both the UI-source dir and the converted-API dir.
+
+    Returns {stem: path}. If a stem exists in both dirs, the API path
+    wins (it is what a direct load can use without conversion). The
+    returned path may still be UI format for stems that only exist in
+    the UI dir — callers that need API format should call
+    `ensure_api_workflow(stem)` rather than loading the path directly.
+
+    Sidecar `.meta.json` files (cache metadata) are excluded from
+    discovery.
+    """
     result: dict[str, Path] = {}
-    for p in sorted(d.glob("*.json")):
-        if p.is_file():
+
+    ui_dir = Path(ui_workflows_dir) if ui_workflows_dir else None
+    if ui_dir and ui_dir.is_dir():
+        for p in sorted(ui_dir.glob("*.json")):
+            if not p.is_file():
+                continue
+            if p.name.endswith(".meta.json"):
+                continue
             result[p.stem] = p
+
+    api_dir = Path(workflows_dir) if workflows_dir else None
+    if api_dir and api_dir.is_dir():
+        for p in sorted(api_dir.glob("*.json")):
+            if not p.is_file():
+                continue
+            if p.name.endswith(".meta.json"):
+                continue
+            result[p.stem] = p
+
     return result
+
+
+def ensure_api_workflow(stem: str, *, url: str | None = None) -> Path:
+    """Return the API-format workflow path for `stem`, converting if needed.
+
+    Resolution:
+      * If `comfy_workflow_ui/<stem>.json` exists, convert it (cached)
+        to `comfy_workflow_to_api_converted/<stem>.json` and return
+        that path. The converter's sidecar cache makes repeated calls
+        cheap once the workflow has been converted and the source is
+        unchanged.
+      * Otherwise, if `comfy_workflow_to_api_converted/<stem>.json`
+        exists, return it directly.
+      * If neither exists, raise FileNotFoundError.
+
+    `url` is passed to the converter's schema-validation pass; None
+    means "use the converter's default". Passing `""` disables schema
+    validation explicitly.
+
+    Raises ConversionError (from the converter) if conversion fails
+    and no fallback API file exists.
+    """
+    api_path = WORKFLOWS_DIR / f"{stem}.json"
+    ui_path = UI_WORKFLOWS_DIR / f"{stem}.json"
+
+    if ui_path.is_file():
+        conv = load_converter()
+        try:
+            converted_path, _records, _was_ui = conv.convert_if_ui(
+                ui_path,
+                url=url if url is not None else conv.DEFAULT_COMFY_URL,
+            )
+            return converted_path
+        except conv.ConversionError:
+            if api_path.is_file():
+                return api_path
+            raise
+
+    if api_path.is_file():
+        return api_path
+
+    raise FileNotFoundError(f"No workflow found for stem: {stem}")
 
 
 def build_workflow_options(

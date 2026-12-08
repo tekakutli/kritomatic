@@ -12,6 +12,60 @@ gi.require_version("GLib", "2.0")
 gi.require_version("Gtk", "4.0")
 from gi.repository import Gdk, GLib, Gtk
 
+# ============================================
+# PROJECT VENV BOOTSTRAP
+# ============================================
+#
+# `comfy_workflow_to_api_converter.py` shells out to `comfy`, the
+# console script from comfy-cli. That tool lives in the project's
+# venv, at the root of the file tree, several directories above this
+# nautilus script. Nautilus invokes us with the *system* python, so
+# the venv is not on PATH by default — comfy-cli would be invisible to
+# the converter's `shutil.which("comfy")` fallback.
+#
+# We locate the venv by walking up from __file__ and prepend its
+# bin/ to PATH. We do NOT add its site-packages to sys.path: this
+# script uses system gi and system requests, and letting a venv
+# shadow those would be surprising. The venv only needs to provide
+# the `comfy` executable; its own deps resolve via its own shebang.
+
+_VENV_DIR_NAMES = (".venv", "venv", "env")
+
+
+def _find_project_venv() -> Path | None:
+    """Walk up from this script looking for a venv that provides `comfy`."""
+    here = Path(__file__).resolve().parent
+    for parent in (here, *here.parents):
+        for name in _VENV_DIR_NAMES:
+            candidate = parent / name
+            bin_dir = candidate / "bin"
+            if not bin_dir.is_dir():
+                continue
+            exe = bin_dir / "comfy"
+            if exe.is_file() and os.access(str(exe), os.X_OK):
+                return candidate
+    return None
+
+
+def _activate_venv(venv: Path) -> None:
+    """Prepend `venv/bin` to PATH and set VIRTUAL_ENV. Idempotent."""
+    bin_dir = venv / "bin"
+    bin_str = str(bin_dir)
+    path_parts = os.environ.get("PATH", "").split(os.pathsep)
+    if bin_str not in path_parts:
+        os.environ["PATH"] = bin_str + os.pathsep + os.environ.get("PATH", "")
+    os.environ.setdefault("VIRTUAL_ENV", str(venv))
+
+
+_venv = _find_project_venv()
+if _venv is not None:
+    _activate_venv(_venv)
+
+
+# ============================================
+# MODULE LOADING
+# ============================================
+
 _HERE = Path(__file__).resolve().parent
 _BRIDGE_PATH = (_HERE / ".." / "comfy_bridge.py").resolve()
 _PROMPT_UI_PATH = (_HERE / ".." / "comfy_prompt_ui.py").resolve()
@@ -31,6 +85,19 @@ def _load_mod(name: str, path: Path):
 _BRIDGE = _load_mod("comfy_bridge_shared", _BRIDGE_PATH)
 _PROMPT_UI = _load_mod("comfy_prompt_ui_shared", _PROMPT_UI_PATH)
 _SERVER = _load_mod("comfy_server_shared", _SERVER_PATH)
+
+
+# ============================================
+# WORKFLOW OPTIONS (SERVER-PROVIDED, UI-RESTRICTED)
+# ============================================
+#
+# `get_workflow_metadata()` on the server returns the catalog view:
+# options, text-requiring labels, and default — all restricted to
+# workflows with a UI-format source in comfy_workflow_ui/. Every
+# client shares this contract, so no client-side filtering is needed.
+#
+# Execution accepts any stem the server can resolve; UI-only stems
+# are converted on first run via ensure_api_workflow (cached sidecar).
 
 _SERVER_META = _SERVER.get_workflow_metadata()
 WORKFLOW_OPTIONS: list[str] = list(_SERVER_META["options"])
@@ -191,8 +258,13 @@ def get_selected_files() -> list[str]:
 
 def main():
     if not WORKFLOW_OPTIONS:
-        print("ERROR: No workflows found in comfy_workflow_to_api_converted/",
-              file=sys.stderr)
+        ui_dir = getattr(_BRIDGE, "UI_WORKFLOWS_DIR", "(unknown)")
+        print(
+            f"ERROR: No UI-format workflows found in {ui_dir}/. "
+            f"The catalog is restricted to workflows with a UI source; "
+            f"add a .json there and retry.",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
     raw_files = get_selected_files()

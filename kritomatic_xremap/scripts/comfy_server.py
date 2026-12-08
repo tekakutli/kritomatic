@@ -2,11 +2,23 @@
 """
 ComfyUI img2img workflow runner — caption_server.py analogue.
 
-Discovers workflows from comfy_workflow_to_api_converted/*.json, uploads
-one or more images to a running ComfyUI instance, fills handles
-(image_filename → uploaded file; text handles → user text), queues the
-workflow, waits, and saves outputs next to inputs with an "_output"
-suffix.
+Discovers workflows from both:
+  * comfy_workflow_ui/                 — UI-format source workflows
+  * comfy_workflow_to_api_converted/   — API-format converted workflows
+
+The *catalog* — what `get_workflow_metadata()` returns and what every
+client (Nautilus, future GUIs, the CLI when no --workflow is given)
+uses to pick from — is restricted to UI-source stems. The UI dir is
+the authoritative list of what the pipeline offers; converted files
+are derived artifacts. `ensure_api_workflow` converts on demand and
+caches via a sidecar, so the UI-restricted catalog covers the full
+lifecycle.
+
+Execution still accepts any stem in the union: `run_workflow_for_image`
+resolves through `ensure_api_workflow`, which tries the UI source first
+and falls back to an existing API file. The CLI `--workflow <stem>`
+flag is a deliberate escape hatch — a power user can run a
+previously-converted workflow whose UI source has been removed.
 
 Handle policy:
   - image_filename → auto-filled from the uploaded image
@@ -40,11 +52,15 @@ import requests
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from comfy_bridge import (  # noqa: E402
     WORKFLOWS_DIR,
+    UI_WORKFLOWS_DIR,
     DEFAULT_COMFY_LOG_PATH,
     ERROR_SENTINEL,
     load_comfy_handles,
     discover_workflows,
     build_workflow_options,
+    is_ui_format,
+    ui_workflow_handle_types,
+    ensure_api_workflow,
 )
 
 # ============================================
@@ -66,41 +82,100 @@ TEXT_HANDLE_TYPES = {"text", "string", "prompt"}
 # ============================================
 # DYNAMIC WORKFLOW DISCOVERY
 # ============================================
+#
+# Two views over the same files:
+#
+#   * `_WORKFLOWS` — union of both dirs. Used by execution
+#     (`run_workflow_for_image`, `list_handles`) and by the
+#     handle-type introspection that feeds `_ALL_TEXT_WORKFLOWS`.
+#
+#   * `_WORKFLOW_LABELS` — catalog: UI-source stems only, ordered by
+#     the bridge's preference list. Exposed via `get_workflow_metadata()`
+#     and used as the default when no --workflow is given.
+#
+# Keeping them separate lets the CLI's `--workflow <stem>` flag accept
+# API-only stems (escape hatch) while every *selector UI* only shows
+# stems backed by a UI source.
 
-_WORKFLOWS: dict[str, Path] = discover_workflows(WORKFLOWS_DIR)
-_WORKFLOW_LABELS: List[str] = build_workflow_options(list(_WORKFLOWS.keys()))
-DEFAULT_WORKFLOW_LABEL: str = _WORKFLOW_LABELS[0] if _WORKFLOW_LABELS else ""
+_WORKFLOWS: dict[str, Path] = discover_workflows(WORKFLOWS_DIR, UI_WORKFLOWS_DIR)
+_ALL_WORKFLOW_LABELS: List[str] = build_workflow_options(list(_WORKFLOWS.keys()))
+
+
+def _ui_workflow_stems() -> set[str]:
+    """Stems with a `comfy_workflow_ui/<stem>.json` source.
+
+    Sidecar `.meta.json` cache files are excluded. Empty set if the
+    directory is missing or empty.
+    """
+    d = UI_WORKFLOWS_DIR
+    if not d.is_dir():
+        return set()
+    return {
+        p.stem for p in d.glob("*.json")
+        if p.is_file() and not p.name.endswith(".meta.json")
+    }
+
+
+_UI_STEMS: set[str] = _ui_workflow_stems()
+
+# Catalog — what clients see. Restricted to UI-source stems.
+_WORKFLOW_LABELS: List[str] = [
+    w for w in _ALL_WORKFLOW_LABELS if w in _UI_STEMS
+]
+DEFAULT_WORKFLOW_LABEL: str = (
+    _WORKFLOW_LABELS[0] if _WORKFLOW_LABELS else ""
+)
 
 _COMFY_HANDLES = load_comfy_handles()
 
 
-def _workflow_handle_types(label: str) -> dict[str, list[str]]:
-    """Return {handle_type: [handle_ids]} for a workflow. Empty on error."""
+def _workflow_handle_types(label: str) -> set[str]:
+    """Return the set of handle *types* declared by a workflow.
+
+    Handles both formats:
+      * UI format: scanned via HANDLE_FIELDS in the converter, no
+        conversion needed. Enables text-workflow detection at import
+        time even when the API version has never been generated.
+      * API format: read from each node's _meta.handles block.
+
+    Returns an empty set on any error (missing file, bad JSON, unknown
+    format). Text-workflow detection degrades gracefully.
+    """
     path = _WORKFLOWS.get(label)
     if not path or not path.exists():
-        return {}
+        return set()
     try:
         with open(path, "r", encoding="utf-8") as f:
-            workflow = json.load(f)
-        handles = _COMFY_HANDLES.discover_handles(workflow)
-        result: dict[str, list[str]] = {}
-        for hid, spec in handles.items():
-            result.setdefault(spec["type"], []).append(hid)
-        return result
+            data = json.load(f)
+        if is_ui_format(data):
+            return ui_workflow_handle_types(data)
+        handles = _COMFY_HANDLES.discover_handles(data)
+        return {spec["type"] for spec in handles.values()}
     except Exception:
-        return {}
+        return set()
 
 
 def _compute_text_workflows() -> set[str]:
+    """Union view: labels in either dir whose handles include text types.
+
+    Used by the CLI pre-flight check so an API-only text workflow
+    missing --text errors before execution. The *catalog* view below
+    is filtered separately.
+    """
     needed: set[str] = set()
-    for label in _WORKFLOW_LABELS:
+    for label in _ALL_WORKFLOW_LABELS:
         types = _workflow_handle_types(label)
-        if any(t in TEXT_HANDLE_TYPES for t in types):
+        if types & TEXT_HANDLE_TYPES:
             needed.add(label)
     return needed
 
 
-TEXT_PROMPT_WORKFLOWS: set[str] = _compute_text_workflows()
+_ALL_TEXT_WORKFLOWS: set[str] = _compute_text_workflows()
+
+# Catalog view — what `get_workflow_metadata()` exposes. Only stems a
+# client can select are listed, so the text-requirement set never
+# references an unselectable workflow.
+TEXT_PROMPT_WORKFLOWS: set[str] = _ALL_TEXT_WORKFLOWS & _UI_STEMS
 
 
 # ============================================
@@ -301,9 +376,17 @@ def run_workflow_for_image(image_path: str,
                            output_path: Optional[str] = None,
                            comfy_url: str = COMFYUI_URL,
                            timeout: int = TIMEOUT_SECONDS) -> str:
-    """Run one workflow against one image. Returns output path or raises."""
-    workflow_path = _WORKFLOWS.get(workflow_label)
-    if not workflow_path or not workflow_path.exists():
+    """Run one workflow against one image. Returns output path or raises.
+
+    The workflow file is resolved via `ensure_api_workflow`, which
+    converts UI-format sources on demand (cached) before loading.
+    """
+    try:
+        workflow_path = ensure_api_workflow(workflow_label, url=comfy_url)
+    except Exception as e:
+        raise RuntimeError(f"Workflow not found: {workflow_label} ({e})")
+
+    if not workflow_path.exists():
         raise RuntimeError(f"Workflow not found: {workflow_label}")
 
     with open(workflow_path, "r", encoding="utf-8") as f:
@@ -495,9 +578,11 @@ def process_directory(input_dir: str,
 
 
 def list_handles(workflow_label: str) -> int:
-    workflow_path = _WORKFLOWS.get(workflow_label)
-    if not workflow_path or not workflow_path.exists():
-        print(f"Error: Workflow not found: {workflow_label}", file=sys.stderr)
+    try:
+        workflow_path = ensure_api_workflow(workflow_label)
+    except Exception as e:
+        print(f"Error: Cannot resolve workflow '{workflow_label}': {e}",
+              file=sys.stderr)
         return 1
     with open(workflow_path, "r", encoding="utf-8") as f:
         workflow = json.load(f)
@@ -578,6 +663,13 @@ def main() -> int:
 
     if args.list_handles:
         workflow_label = args.workflow or DEFAULT_WORKFLOW_LABEL
+        if not workflow_label:
+            print(
+                f"ERROR: No UI-format workflows in {UI_WORKFLOWS_DIR}/, "
+                f"and no --workflow given.",
+                file=sys.stderr,
+            )
+            return 1
         return list_handles(workflow_label)
 
     if args.status:
@@ -589,7 +681,11 @@ def main() -> int:
         return 1
 
     if not _WORKFLOWS:
-        print(f"ERROR: No workflows found in {WORKFLOWS_DIR}", file=sys.stderr)
+        print(
+            f"ERROR: No workflows found in {UI_WORKFLOWS_DIR}/ "
+            f"or {WORKFLOWS_DIR}/",
+            file=sys.stderr,
+        )
         return 1
 
     if not check_server_health(args.url):
@@ -597,15 +693,31 @@ def main() -> int:
         return 1
 
     workflow_label = args.workflow or DEFAULT_WORKFLOW_LABEL
+    if not workflow_label:
+        print(
+            f"ERROR: No UI-format workflows in {UI_WORKFLOWS_DIR}/. "
+            f"The catalog is empty, so there is no default. Either add "
+            f"a UI-format .json there, or pass --workflow <stem> to "
+            f"run an existing API-only workflow explicitly.",
+            file=sys.stderr,
+        )
+        return 1
     if workflow_label not in _WORKFLOWS:
-        print(f"ERROR: Workflow '{workflow_label}' not found.", file=sys.stderr)
-        print(f"Available: {', '.join(_WORKFLOW_LABELS)}", file=sys.stderr)
+        print(
+            f"ERROR: Workflow '{workflow_label}' not found.",
+            file=sys.stderr,
+        )
+        avail = ", ".join(_WORKFLOW_LABELS) or "(none)"
+        print(f"Available (UI catalog): {avail}", file=sys.stderr)
         return 1
 
     text_prompt = args.text
-    if workflow_label in TEXT_PROMPT_WORKFLOWS and not text_prompt:
-        print(f"ERROR: Workflow '{workflow_label}' requires --text \"...\"",
-              file=sys.stderr)
+    if workflow_label in _ALL_TEXT_WORKFLOWS and not text_prompt:
+        print(
+            f"ERROR: Workflow '{workflow_label}' requires "
+            f"--text \"...\"",
+            file=sys.stderr,
+        )
         return 1
 
     append_log = not args.no_log
@@ -668,7 +780,6 @@ def main() -> int:
             append_log=append_log, log_path=args.log_file,
         )
         if not output_info.startswith(ERROR_SENTINEL):
-            # stdout: exactly the output path (for the bash wrapper)
             print(output_info)
             return 0
         return 1

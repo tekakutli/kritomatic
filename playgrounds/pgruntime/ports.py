@@ -27,6 +27,7 @@ PLAYGROUND_PORTS: dict[str, int] = {
     # Original 10 in-scope playgrounds.
     "board":        8770,
     "controlnets":  8779,
+    "taggedimages": 8787,
     "inpaint":      8774,
     "interceptor":  8775,
     "layout":       8777,

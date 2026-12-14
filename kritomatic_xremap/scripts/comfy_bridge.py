@@ -22,7 +22,7 @@ ERROR_SENTINEL = "__ERROR__:"
 # Add or remove workflow stems here to control their front-of-list order in
 # dropdowns. Missing labels are skipped safely; duplicates are avoided.
 PREFERRED_WORKFLOWS: list[str] = [
-    "anima_input_turbo",
+    "anima_input_playground_turbo",
     "RMBG",
 ]
 

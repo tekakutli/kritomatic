@@ -84,6 +84,26 @@ def short_path(path):
         return str(path)
 
 
+def unique_output_path(base_path: Path) -> Path:
+    """Return base_path if free, else append _N (N=1,2,...) before the suffix.
+
+    Explicit --output paths bypass this (the user opted into that exact
+    filename); it's only applied to the auto-generated default so that
+    repeated runs on the same input don't clobber earlier generations.
+    """
+    if not base_path.exists():
+        return base_path
+    parent = base_path.parent
+    stem = base_path.stem
+    suffix = base_path.suffix
+    n = 1
+    while True:
+        candidate = parent / f"{stem}_{n}{suffix}"
+        if not candidate.exists():
+            return candidate
+        n += 1
+
+
 # ---------------------------------------------------------------------------
 # Handle value assignment
 # ---------------------------------------------------------------------------
@@ -280,7 +300,9 @@ def main():
         sys.exit(1)
 
     input_path = Path(input_image_path)
-    output_path = args.output or (input_path.parent / f"{input_path.stem}_output.png")
+    output_path = args.output or unique_output_path(
+        input_path.parent / f"{input_path.stem}_output.png"
+    )
 
     if not download_image(images[0], output_path):
         eprint("Error: Failed to download output image")

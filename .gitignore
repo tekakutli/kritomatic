@@ -201,6 +201,7 @@ data/comfy_panel/*
 data/convert/*
 
 kritomatic_xremap/scripts/comfy_workflow_to_api_converted/*
+kritomatic_xremap/scripts/comfy_workflow_ui/*
 
 # LOGS, TRASH
 data/controlnets/last_expansion.json

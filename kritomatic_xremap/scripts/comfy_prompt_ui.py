@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Shared GTK4 workflow + optional text-input selector for ComfyUI GUIs."""
+"""Shared wofi workflow + optional text-input selector for ComfyUI GUIs."""
 from __future__ import annotations
 
 import os
+import shutil
+import subprocess
 import gi
 
 gi.require_version("Gdk", "4.0")
@@ -11,25 +13,86 @@ gi.require_version("Gtk", "4.0")
 from gi.repository import Gio, Gtk  # noqa: E402
 
 
-class WorkflowSelectionDialog(Gtk.ApplicationWindow):
-    def __init__(
-        self,
-        app: Gtk.Application,
-        title_text: str,
-        workflow_options: list[str],
-        text_workflows: set[str],
-        default_workflow: str,
-        workflow_label_text: str = "Workflow",
-        text_placeholder: str = "Enter text prompt for this workflow...",
-    ):
+def _default_preferred_workflows() -> list[str]:
+    """Fetch PREFERRED_WORKFLOWS from comfy_bridge, or [] if unavailable."""
+    try:
+        from comfy_bridge import PREFERRED_WORKFLOWS
+    except Exception:
+        return []
+    return list(PREFERRED_WORKFLOWS)
+
+
+def _ordered_workflows(
+    workflow_options: list[str],
+    preferred: list[str] | None = None,
+    _default_workflow: str = "",
+) -> list[str]:
+    """Preferred workflows first (declared order), remainder sorted A→Z.
+
+    If `preferred` is None, PREFERRED_WORKFLOWS is pulled from
+    comfy_bridge automatically so callers don't need to pass it.
+    """
+    if preferred is None:
+        preferred = _default_preferred_workflows()
+
+    available_set = set(workflow_options)
+    ordered: list[str] = []
+    seen: set[str] = set()
+
+    for label in preferred:
+        if label in available_set and label not in seen:
+            ordered.append(label)
+            seen.add(label)
+
+    for label in sorted(workflow_options, key=str.casefold):
+        if label not in seen:
+            ordered.append(label)
+            seen.add(label)
+
+    return ordered
+
+
+def _run_wofi_dmenu(
+    *,
+    prompt: str,
+    lines: list[str] | None = None,
+    extra_args: list[str] | None = None,
+) -> tuple[int, str]:
+    wofi_bin = shutil.which("wofi")
+    if not wofi_bin:
+        raise FileNotFoundError("wofi not found in PATH")
+
+    cmd = [
+        wofi_bin,
+        "--dmenu",
+        "-i",
+        "--sort-order=default",
+        "-k",
+        "/dev/null",
+        "-p",
+        prompt,
+    ]
+    if extra_args:
+        cmd.extend(extra_args)
+
+    input_payload = "\n".join(lines) + ("\n" if lines else "")
+    proc = subprocess.run(
+        cmd,
+        input=input_payload,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    return proc.returncode, proc.stdout.strip()
+
+
+class _TextPromptDialog(Gtk.ApplicationWindow):
+    def __init__(self, app: Gtk.Application, title_text: str, placeholder: str):
         super().__init__(application=app, title=title_text)
-        self.workflow_options = workflow_options
-        self.text_workflows = text_workflows
         self.set_default_size(420, -1)
         self.set_resizable(False)
         self.submitted = False
-        self.selected_workflow: str | None = None
-        self.text_prompt: str = ""
+        self.text_prompt = ""
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         for margin_fn in (
@@ -41,67 +104,58 @@ class WorkflowSelectionDialog(Gtk.ApplicationWindow):
             margin_fn(16)
         self.set_child(box)
 
-        box.append(Gtk.Label(label=workflow_label_text, xalign=0))
+        box.append(Gtk.Label(label="Text prompt (--text)", xalign=0))
 
-        self.dropdown = Gtk.DropDown.new_from_strings(self.workflow_options)
-        if default_workflow in self.workflow_options:
-            self.dropdown.set_selected(self.workflow_options.index(default_workflow))
-        self.dropdown.connect("notify::selected", self.on_workflow_changed)
-        box.append(self.dropdown)
-
-        self.text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        self.entry = Gtk.Entry(placeholder_text=text_placeholder)
-        self.entry.connect("changed", self.update_submit_state)
-        self.entry.connect("activate", self.on_activate_entry)
-        self.text_box.append(Gtk.Label(label="Text prompt (--text)", xalign=0))
-        self.text_box.append(self.entry)
-        box.append(self.text_box)
+        self.entry = Gtk.Entry(placeholder_text=placeholder)
+        self.entry.connect("changed", self._on_changed)
+        self.entry.connect("activate", self._on_submit)
+        box.append(self.entry)
 
         btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, halign=Gtk.Align.END)
         cancel_btn = Gtk.Button(label="Cancel")
         cancel_btn.connect("clicked", lambda *_: self.close())
 
         self.run_btn = Gtk.Button(label="Run", css_classes=["suggested-action"])
-        self.run_btn.connect("clicked", self.on_run_clicked)
+        self.run_btn.set_sensitive(False)
+        self.run_btn.connect("clicked", self._on_submit)
 
         btn_box.append(cancel_btn)
         btn_box.append(self.run_btn)
         box.append(btn_box)
 
-        self.on_workflow_changed()
+        self.entry.grab_focus()
 
-    def current_workflow(self) -> str:
-        idx = self.dropdown.get_selected()
-        if idx < 0 or idx >= len(self.workflow_options):
-            return self.workflow_options[0] if self.workflow_options else ""
-        return self.workflow_options[idx]
+    def _on_changed(self, *_):
+        self.run_btn.set_sensitive(bool(self.entry.get_text().strip()))
 
-    def needs_text(self) -> bool:
-        return self.current_workflow() in self.text_workflows
-
-    def on_workflow_changed(self, *_):
-        show_t = self.needs_text()
-        self.text_box.set_visible(show_t)
-        if show_t:
-            self.entry.grab_focus()
-        self.update_submit_state()
-
-    def update_submit_state(self, *_):
-        self.run_btn.set_sensitive(
-            True if not self.needs_text() else bool(self.entry.get_text().strip())
-        )
-
-    def on_activate_entry(self, *_):
-        if self.run_btn.get_sensitive():
-            self.on_run_clicked()
-
-    def on_run_clicked(self, *_):
-        self.selected_workflow = self.current_workflow()
-        self.text_prompt = self.entry.get_text().strip()
-        if self.needs_text() and not self.text_prompt:
+    def _on_submit(self, *_):
+        val = self.entry.get_text().strip()
+        if not val:
             return
+        self.text_prompt = val
         self.submitted = True
         self.close()
+
+
+def _prompt_text_gtk(application_id: str, title_text: str, placeholder: str) -> str | None:
+    state: dict[str, _TextPromptDialog] = {}
+
+    def on_activate(app: Gtk.Application):
+        win = _TextPromptDialog(app, title_text=title_text, placeholder=placeholder)
+        state["win"] = win
+        win.present()
+
+    app = Gtk.Application(
+        application_id=application_id,
+        flags=Gio.ApplicationFlags.NON_UNIQUE,
+    )
+    app.connect("activate", on_activate)
+    app.run(None)
+
+    win = state.get("win")
+    if not win or not win.submitted or not win.text_prompt:
+        return None
+    return win.text_prompt
 
 
 def run_workflow_dialog(
@@ -111,12 +165,13 @@ def run_workflow_dialog(
     workflow_options: list[str],
     text_workflows: set[str],
     default_workflow: str,
+    preferred_workflows: list[str] | None = None,
     workflow_label_text: str = "Workflow",
     text_placeholder: str = "Enter text prompt for this workflow...",
     sway_guard_start=None,
     sway_guard_stop=None,
 ) -> tuple[str | None, str]:
-    """Run the workflow selector dialog and return (selected_workflow, text_prompt)."""
+    """Run the workflow selector dialog via wofi and return (selected_workflow, text_prompt)."""
     if not workflow_options:
         return None, ""
 
@@ -126,35 +181,38 @@ def run_workflow_dialog(
     if callable(sway_guard_start):
         stop_event, _ = sway_guard_start()
 
-    state: dict[str, WorkflowSelectionDialog] = {}
-
-    def on_activate(app: Gtk.Application):
-        win = WorkflowSelectionDialog(
-            app,
-            title_text=title_text,
-            workflow_options=workflow_options,
-            text_workflows=text_workflows,
-            default_workflow=default_workflow,
-            workflow_label_text=workflow_label_text,
-            text_placeholder=text_placeholder,
-        )
-        state["win"] = win
-        win.present()
-
-    app = Gtk.Application(
-        application_id=application_id,
-        flags=Gio.ApplicationFlags.NON_UNIQUE,
-    )
-    app.connect("activate", on_activate)
     try:
-        app.run(None)
+        ordered = _ordered_workflows(
+            workflow_options, preferred_workflows, default_workflow
+        )
+        rc, chosen = _run_wofi_dmenu(prompt=workflow_label_text, lines=ordered)
+        if rc != 0 or not chosen:
+            return None, ""
+
+        selected_workflow = chosen if chosen in workflow_options else next(
+            (w for w in workflow_options if w.strip() == chosen),
+            "",
+        )
+        if not selected_workflow:
+            return None, ""
+
+        if selected_workflow not in text_workflows:
+            return selected_workflow, ""
+
+        text_rc, text_val = _run_wofi_dmenu(prompt=text_placeholder, lines=[])
+        if text_rc == 0 and text_val:
+            return selected_workflow, text_val
+        if text_rc != 0:
+            return None, ""
+
+        fallback_val = _prompt_text_gtk(
+            application_id=application_id,
+            title_text=title_text,
+            placeholder=text_placeholder,
+        )
+        if not fallback_val:
+            return None, ""
+        return selected_workflow, fallback_val
     finally:
         if callable(sway_guard_stop):
             sway_guard_stop(stop_event)
-
-    win = state.get("win")
-    if not win or not win.submitted or not win.selected_workflow:
-        return None, ""
-
-    t = win.text_prompt if win.selected_workflow in text_workflows else ""
-    return win.selected_workflow, t

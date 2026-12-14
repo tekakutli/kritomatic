@@ -322,6 +322,27 @@ def output_extension(image_info: dict) -> str:
     return ext if ext else ".png"
 
 
+def unique_output_path(base_path: Path) -> Path:
+    """Return base_path if free, else append _N (N=1,2,...) before the suffix.
+
+    Used for auto-generated output paths so that running the same input
+    image through several workflows / prompts in sequence does not
+    overwrite earlier generations. Explicit `--output` paths are *not*
+    routed through this — the caller opted into that exact filename.
+    """
+    if not base_path.exists():
+        return base_path
+    parent = base_path.parent
+    stem = base_path.stem
+    suffix = base_path.suffix
+    n = 1
+    while True:
+        candidate = parent / f"{stem}_{n}{suffix}"
+        if not candidate.exists():
+            return candidate
+        n += 1
+
+
 # ============================================
 # HANDLE VALUE ASSIGNMENT
 # ============================================
@@ -409,12 +430,27 @@ def run_workflow_for_image(image_path: str,
     if output_path is None:
         inp = Path(image_path)
         ext = output_extension(images[0])
-        output_path = inp.parent / f"{inp.stem}{OUTPUT_SUFFIX}{ext}"
+        output_path = unique_output_path(
+            inp.parent / f"{inp.stem}{OUTPUT_SUFFIX}{ext}"
+        )
 
     if not download_image(images[0], str(output_path), comfy_url=comfy_url):
         raise RuntimeError(f"Failed to download output image to {output_path}")
 
     return str(output_path)
+
+
+def _is_generated_output(path: Path) -> bool:
+    """True for files this pipeline produced, so directory scans skip them.
+
+    Covers both `<stem>_output.<ext>` (legacy) and
+    `<stem>_output_<N>.<ext>` (the unique_output_path suffix).
+    """
+    stem = path.stem
+    if stem.endswith(OUTPUT_SUFFIX):
+        return True
+    head, sep, tail = stem.rpartition("_")
+    return bool(sep) and tail.isdigit() and head.endswith(OUTPUT_SUFFIX)
 
 
 def find_images(input_dir: str, extensions: List[str], recursive: bool = True) -> List[str]:
@@ -428,7 +464,7 @@ def find_images(input_dir: str, extensions: List[str], recursive: bool = True) -
             rel = os.path.relpath(f, input_dir)
             if any(part.startswith('.') for part in Path(rel).parts):
                 continue
-            if Path(f).stem.endswith(OUTPUT_SUFFIX):
+            if _is_generated_output(Path(f)):
                 continue
             images.append(f)
     return sorted(list(set(images)))

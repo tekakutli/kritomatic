@@ -1,11 +1,15 @@
 // kritomatic_nodes/web/save_to_kritomatic.js
 //
-// Frontend extension: adds “Save To Kritomatic” to the File menu.
-// Serializes the current graph in UI format (the same object ComfyUI’s
-// Export produces via `app.graph.serialize()`), prompts for a filename,
-// and POSTs to `/kritomatic/save_workflow`. The backend route lives in
-// `kritomatic_workflows.py` and writes to
-// `<kritomatic repo>/data/comfy_panel/workflows/<filename>.json`.
+// Frontend extension: adds “Save To Kritomatic” and “Save To Deeppeek”
+// to the File menu.
+//
+// Both actions serialize the current graph in UI format (the same object
+// ComfyUI’s Export produces via `app.graph.serialize()`), prompt for a
+// filename, and POST to `/kritomatic/save_workflow`. The backend route
+// lives in `kritomatic_workflows.py` and dispatches on the `target` field:
+//
+//   "kritomatic" -> <kritomatic repo>/data/comfy_panel/workflows/<filename>.json
+//   "deeppeek"   -> <kritomatic repo>/kritomatic_xremap/scripts/comfy_workflow_ui/<filename>.json
 //
 // Loaded automatically because __init__.py exports WEB_DIRECTORY = "./web".
 
@@ -24,14 +28,32 @@ app.registerExtension({
     {
       id: "kritomatic.saveToKritomatic",
       label: "Save To Kritomatic",
-      function: () => saveToKritomatic(),
+      function: () => saveWorkflow({
+        target: "kritomatic",
+        label: "Save To Kritomatic",
+        promptVerb: "Kritomatic",
+      }),
+    },
+    {
+      id: "kritomatic.saveToDeeppeek",
+      label: "Save To Deeppeek",
+      function: () => saveWorkflow({
+        target: "deeppeek",
+        label: "Save To Deeppeek",
+        promptVerb: "Deeppeek",
+      }),
     },
   ],
 
   menuCommands: [
     {
       path: ["File"],
-      commands: ["kritomatic.saveToKritomatic"],
+      // Listing both here makes them appear adjacent in the File menu,
+      // with Kritomatic first and Deeppeek right after it.
+      commands: [
+        "kritomatic.saveToKritomatic",
+        "kritomatic.saveToDeeppeek",
+      ],
     },
   ],
 });
@@ -64,28 +86,28 @@ function defaultFilename() {
 }
 
 
-function notifySuccess(detail) {
+function notifySuccess(label, detail) {
   // Prefer the modern toast API; otherwise just log.
   try {
     const toast = app?.extensionManager?.toast;
     if (toast && typeof toast.add === "function") {
       toast.add({
         severity: "success",
-        summary: "Save To Kritomatic",
+        summary: label,
         detail,
         life: 3000,
       });
       return;
     }
   } catch (_) { /* ignore */ }
-  console.log("[Kritomatic] " + detail);
+  console.log("[Kritomatic] (" + label + ") " + detail);
 }
 
 
-function notifyError(message) {
-  console.error("[Kritomatic] " + message);
+function notifyError(label, message) {
+  console.error("[Kritomatic] (" + label + ") " + message);
   try {
-    alert("Save To Kritomatic failed:\n" + message);
+    alert(label + " failed:\n" + message);
   } catch (_) { /* ignore */ }
 }
 
@@ -94,19 +116,22 @@ function notifyError(message) {
 // Command implementation
 // ---------------------------------------------------------------------------
 
-async function saveToKritomatic() {
+async function saveWorkflow({ target, label, promptVerb }) {
   // 1. Filename prompt (mirrors Export’s “ask the user for a name”).
   let filename;
   try {
-    filename = prompt("Save workflow to kritomatic as:", defaultFilename());
+    filename = prompt(
+      "Save workflow to " + promptVerb + " as:",
+      defaultFilename(),
+    );
   } catch (e) {
-    notifyError("could not open filename prompt: " + e);
+    notifyError(label, "could not open filename prompt: " + e);
     return;
   }
   if (filename === null) return; // user cancelled
   filename = filename.trim();
   if (!filename) {
-    notifyError("filename cannot be empty");
+    notifyError(label, "filename cannot be empty");
     return;
   }
 
@@ -115,24 +140,25 @@ async function saveToKritomatic() {
   try {
     workflow = app.graph.serialize();
   } catch (e) {
-    notifyError("could not serialize graph: " + e);
+    notifyError(label, "could not serialize graph: " + e);
     return;
   }
   if (!workflow || typeof workflow !== "object" || !Array.isArray(workflow.nodes)) {
-    notifyError("serialized workflow is not UI format (missing `nodes` array)");
+    notifyError(label, "serialized workflow is not UI format (missing `nodes` array)");
     return;
   }
 
   // 3. POST to the ComfyUI route registered by kritomatic_workflows.py.
+  //    The `target` field selects the destination directory.
   let resp;
   try {
     resp = await api.fetchApi("/kritomatic/save_workflow", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ filename, workflow }),
+      body: JSON.stringify({ filename, workflow, target }),
     });
   } catch (e) {
-    notifyError("network error: " + e);
+    notifyError(label, "network error: " + e);
     return;
   }
 
@@ -143,9 +169,12 @@ async function saveToKritomatic() {
 
   if (!resp.ok || !data || !data.success) {
     const msg = (data && data.message) || `HTTP ${resp.status}`;
-    notifyError(msg);
+    notifyError(label, msg);
     return;
   }
 
-  notifySuccess(`saved ${data.filename} (${data.nodes} nodes, ${data.links} links)`);
+  notifySuccess(
+    label,
+    `saved ${data.filename} (${data.nodes} nodes, ${data.links} links)`,
+  );
 }

@@ -2,13 +2,18 @@
 """HTTP route for saving workflows into the kritomatic repo.
 
 Registers `POST /kritomatic/save_workflow` on ComfyUI's PromptServer.
-Body: `{ "filename": "name.json", "workflow": {...} }`.
+Body: `{ "filename": "name.json", "workflow": {...}, "target": "kritomatic" }`.
+
+`target` selects the destination directory (default: `kritomatic`):
+
+    "kritomatic" -> <repo>/data/comfy_panel/workflows/<filename>.json
+    "deeppeek"   -> <repo>/kritomatic_xremap/scripts/comfy_workflow_ui/<filename>.json
 
 The workflow is the UI-format graph (exactly what ComfyUI's "Export"
 produces, i.e. `app.graph.serialize()` in the frontend). It is written
-as pretty-printed JSON to:
-
-    <kritomatic repo root>/data/comfy_panel/workflows/<filename>
+as pretty-printed JSON to the chosen directory. The frontend exposes two
+menu items ("Save To Kritomatic" / "Save To Deeppeek") that hit the same
+route with different `target` values.
 
 Repo root is resolved from this file's real path. Because `install.py`
 symlinks `<repo>/playgrounds/kritomatic_nodes` into ComfyUI's
@@ -18,8 +23,9 @@ symlinks `<repo>/playgrounds/kritomatic_nodes` into ComfyUI's
 
 Daemon notification
 ===================
-After a successful write, this module fires a **best-effort** command
-at the kritomatic daemon's command socket (`127.0.0.1:12346`):
+For the `kritomatic` target only, after a successful write this module
+fires a **best-effort** command at the kritomatic daemon's command
+socket (`127.0.0.1:12346`):
 
     {"type": "comfy_reload_if_active", "filename": "<name>.json"}
 
@@ -28,6 +34,11 @@ currently active workflow, the daemon re-reads it, re-extracts slots,
 and republishes the `state` / `panel` events — so the docker (or web
 panel) sees the new graph structure within ~100 ms of the save, without
 needing a manual re-Load.
+
+The `deeppeek` target does **not** notify the daemon: those files are
+consumed by the xremap side of the repo, not by the panel daemon, so
+the comfy_reload_if_active semantics do not apply. The response's
+`daemon_notify` field reports `"skipped"` for that target.
 
 The notification runs on a background thread so the ComfyUI event loop
 is never blocked by a slow or absent daemon.  Failures (daemon not
@@ -60,12 +71,23 @@ from pathlib import Path
 # .parents[2]:   <repo>                            ← repo root
 # ---------------------------------------------------------------------------
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-_WORKFLOWS_DIR = _REPO_ROOT / "data" / "comfy_panel" / "workflows"
+
+# Map of "target" name (selected by the frontend) -> destination directory.
+# Every target must live directly under the repo root; no other layout is
+# assumed.
+_WORKFLOW_TARGETS = {
+    "kritomatic": _REPO_ROOT / "data" / "comfy_panel" / "workflows",
+    "deeppeek":   _REPO_ROOT / "kritomatic_xremap" / "scripts" / "comfy_workflow_ui",
+}
+
+# The legacy single-target path (kept as a named alias because it appears
+# in the module's diagnostics / prior callers).
+_WORKFLOWS_DIR = _WORKFLOW_TARGETS["kritomatic"]
 
 # Filenames are restricted to a conservative character class. The
 # caller supplies a plain name; we append `.json` if missing. Path
 # separators and leading dots are rejected outright — the file must
-# land directly in `_WORKFLOWS_DIR` with no traversal.
+# land directly in the target directory with no traversal.
 _FILENAME_RE = re.compile(r"^[A-Za-z0-9 _\-.]+$")
 
 # Daemon command socket.  Mirrors the constant in
@@ -252,6 +274,25 @@ def _register_route() -> None:
 
         filename_raw = body.get("filename")
         workflow = body.get("workflow")
+        target_name = body.get("target", "kritomatic")
+
+        if not isinstance(target_name, str):
+            return _json(
+                {"success": False, "message": "target must be a string"},
+                status=400,
+            )
+        target_dir = _WORKFLOW_TARGETS.get(target_name)
+        if target_dir is None:
+            return _json(
+                {
+                    "success": False,
+                    "message": (
+                        f"unknown target {target_name!r}; "
+                        f"expected one of {sorted(_WORKFLOW_TARGETS)}"
+                    ),
+                },
+                status=400,
+            )
 
         if not isinstance(filename_raw, str) or not filename_raw.strip():
             return _json(
@@ -279,14 +320,17 @@ def _register_route() -> None:
             return _json({"success": False, "message": str(e)}, status=400)
 
         try:
-            _WORKFLOWS_DIR.mkdir(parents=True, exist_ok=True)
-            target = _WORKFLOWS_DIR / filename
-            target.write_text(
+            target_dir.mkdir(parents=True, exist_ok=True)
+            target_path = target_dir / filename
+            target_path.write_text(
                 json.dumps(workflow, indent=2, ensure_ascii=False),
                 encoding="utf-8",
             )
         except Exception as e:
-            print(f"[kritomatic:workflows] save failed: {e}", flush=True)
+            print(
+                f"[kritomatic:workflows] save failed ({target_name}): {e}",
+                flush=True,
+            )
             return _json(
                 {"success": False, "message": f"save failed: {e}"},
                 status=500,
@@ -295,32 +339,37 @@ def _register_route() -> None:
         n_nodes = len(workflow.get("nodes") or [])
         n_links = len(workflow.get("links") or [])
         print(
-            f"[kritomatic:workflows] saved {target} "
-            f"({n_nodes} nodes, {n_links} links)",
+            f"[kritomatic:workflows] saved {target_path} "
+            f"({target_name}, {n_nodes} nodes, {n_links} links)",
             flush=True,
         )
 
-        # Notify the daemon so it re-reads the file if this was the
-        # currently-active workflow.  Fire-and-forget: the ComfyUI
-        # event loop must not block on a daemon that may be absent,
-        # and the save's success contract does not depend on the
-        # notification succeeding.  See the module docstring,
-        # "Daemon notification".
-        _spawn_daemon_notify(filename)
+        # Daemon notification only makes sense for the kritomatic target:
+        # those files feed the panel daemon, which knows how to reload a
+        # workflow if it is currently active.  The deeppeek target is
+        # consumed by the xremap side of the repo and has no daemon hook.
+        if target_name == "kritomatic":
+            _spawn_daemon_notify(filename)
+            daemon_status = "sent"
+        else:
+            daemon_status = "skipped"
 
         return _json({
             "success": True,
             "filename": filename,
-            "path": str(target),
+            "path": str(target_path),
+            "target": target_name,
             "nodes": n_nodes,
             "links": n_links,
-            "daemon_notify": "sent",
+            "daemon_notify": daemon_status,
         })
 
     _ROUTE_REGISTERED = True
     print(
         f"[kritomatic:workflows] registered /kritomatic/save_workflow "
-        f"(target: {_WORKFLOWS_DIR})",
+        f"(targets: "
+        + ", ".join(f"{k}={v}" for k, v in _WORKFLOW_TARGETS.items())
+        + ")",
         flush=True,
     )
 

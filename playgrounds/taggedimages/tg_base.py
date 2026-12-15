@@ -1,14 +1,53 @@
 """CSS and panel body for the taggedimages playground."""
 
 TG_CSS = r"""
-  /* The panel fills the viewport — this playground is a wide grid,
-     not a canvas-centric tool. */
   #ui {
     width: calc(100vw - 24px) !important;
     max-width: calc(100vw - 24px) !important;
     max-height: calc(100vh - 24px) !important;
   }
   #collapseBtn { display: none !important; }
+
+  /* Primary state row: Save state / Load state.  The `#ui` prefix is
+     REQUIRED — pgkit/styles.py's base rule is `#ui button` (an ID
+     selector, specificity 1,0,1).  A bare `.tg-primary-actions
+     button` (class selector, specificity 0,1,1) LOSES to it, and the
+     buttons keep the neutral default styling.  Adding `#ui` brings
+     our selector to 1,1,1 which matches the base rule's specificity
+     and then exceeds it via the extra class. */
+  #ui .tg-primary-actions button {
+    border-color: rgba(0,229,255,0.55);
+    color: #00e5ff;
+    padding: 6px 12px;
+    font-size: 11px;
+    letter-spacing: 0.14em;
+  }
+  #ui .tg-primary-actions button:hover:not(:disabled) {
+    border-color: rgba(0,229,255,1.00);
+    background: rgba(0,229,255,0.08);
+    color: #b8ecff;
+  }
+  #ui .tg-primary-actions button:active:not(:disabled) {
+    background: rgba(0,229,255,0.14);
+  }
+
+  /* Secondary state row: Save to file… / Load from file….  Same
+     specificity fix applies here. */
+  .tg-file-actions {
+    margin-top: 2px;
+  }
+  #ui .tg-file-actions button {
+    font-size: 9px;
+    letter-spacing: 0.08em;
+    color: #6d7a8a;
+    border-color: #1e2836;
+    padding: 3px 6px;
+  }
+  #ui .tg-file-actions button:hover {
+    color: #b8c4d2;
+    border-color: #34445a;
+    background: rgba(220,230,242,0.03);
+  }
 
   .tag-grid {
     display: grid;
@@ -96,27 +135,13 @@ TG_CSS = r"""
   .tag-cell .tag-input:focus { border-color: #00e5ff; }
   .tag-cell .tag-input:hover:not(:focus) { border-color: #34445a; }
 
-  /* Row-actions — two-row layout.  Four buttons do not fit on one
-     line at the cell's minimum 180px width without elliding the
-     labels to uselessness ("Load…", "hist…", "Cle…"), so the grid
-     wraps:
-
-       row 1: [ Load image ]                  (full width — primary)
-       row 2: [ history ] [ Clear ] [ × ]      (three compact peers)
-
-     flex-wrap + flex-basis: 100% on Load image forces the wrap;
-     the three remaining buttons share row 2 at flex: 1 1 0 with ×
-     pinned at a fixed compact width.  min-width: 0 on each button
-     (overriding flex's default "auto") lets them shrink if a
-     future narrow viewport ever needs it; ellipsis catches the
-     edge case rather than a hard clip. */
   .tag-cell .row-actions {
     display: flex;
     flex-wrap: wrap;
     gap: 4px;
     min-width: 0;
   }
-  .tag-cell .row-actions button {
+  #ui .tag-cell .row-actions button {
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -125,34 +150,30 @@ TG_CSS = r"""
     font-size: 9px;
     letter-spacing: 0.06em;
   }
-  .tag-cell .row-actions button[data-action="load"] {
+  #ui .tag-cell .row-actions button[data-action="load"] {
     flex: 1 1 100%;
   }
-  .tag-cell .row-actions .hist-btn,
-  .tag-cell .row-actions button[data-action="clear"] {
+  #ui .tag-cell .row-actions .hist-btn,
+  #ui .tag-cell .row-actions button[data-action="clear"] {
     flex: 1 1 0;
   }
-  .tag-cell .row-actions .hist-btn:disabled {
+  #ui .tag-cell .row-actions .hist-btn:disabled {
     opacity: 0.28;
     cursor: not-allowed;
   }
-  .tag-cell .row-actions button.del {
+  #ui .tag-cell .row-actions button.del {
     flex: 0 0 auto;
     min-width: 22px;
     padding: 3px 0;
     color: #d48590;
     border-color: #4a2830;
   }
-  .tag-cell .row-actions button.del:hover {
+  #ui .tag-cell .row-actions button.del:hover {
     background: rgba(212,133,144,0.10);
     border-color: #7a3e4a;
     color: #e8a0a8;
   }
 
-  /* History popover.  Position, top, left, width and max-height
-     are all set by tg_panel.py's _toggleHistoryPopover() — the
-     popover is position:fixed so it escapes the panel-body's
-     overflow clip.  Only visual styling lives here. */
   .hist-popover {
     box-sizing: border-box;
     z-index: 100;
@@ -204,6 +225,7 @@ TG_CSS = r"""
   }
   .hist-thumb.missing:hover { border-color: #4a2830; }
 
+  #ui .tag-add,
   .tag-add {
     display: flex;
     align-items: center;
@@ -222,6 +244,7 @@ TG_CSS = r"""
     transition: color 0.1s ease, border-color 0.1s ease;
     min-height: 100px;
   }
+  #ui .tag-add:hover,
   .tag-add:hover {
     color: #00e5ff;
     border-color: #00e5ff;
@@ -243,10 +266,30 @@ TG_CSS = r"""
 
 TG_BODY = r"""
 <div id="tgWarn" class="tg-warn" hidden></div>
-<div class="row" style="margin-bottom:8px;">
+<div class="row" style="margin-bottom:4px;">
   <button id="tgRefreshBtn" style="flex:1;"
           title="Re-fetch the current slot list from the server.">
     ↻ Refresh state
+  </button>
+</div>
+<div class="row tg-primary-actions" style="margin-bottom:4px;">
+  <button id="tgSaveBtn" style="flex:1;"
+          title="Save the current slot state (including images) to the default JSON file on disk.">
+    Save state
+  </button>
+  <button id="tgLoadBtn" style="flex:1;"
+          title="Load the saved slot state from the default save file.">
+    Load state
+  </button>
+</div>
+<div class="row tg-file-actions" style="margin-bottom:8px;">
+  <button id="tgSaveFileBtn" style="flex:1;"
+          title="Download the current slot state (including images) as a JSON file to your machine.  Does not touch the default save file.">
+    Save to file…
+  </button>
+  <button id="tgLoadFileBtn" style="flex:1;"
+          title="Pick a JSON state file from your filesystem to load (replaces current slots).  Does not read the default save file.">
+    Load from file…
   </button>
 </div>
 <div id="tgGrid" class="tag-grid"></div>

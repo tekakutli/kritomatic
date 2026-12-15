@@ -3,19 +3,28 @@
 Routes
 ======
 
-    POST /state                 get (browser) or set (browser)
-                                returns {slots, recent_missing, version}
-    POST /version               version only (for the node's IS_CHANGED)
-    POST /upload_image          {image_b64} -> {hash, width, height}
-    POST /get_image_by_hash     {hash} -> {b64, width, height}
-                                Lazy byte fetch for history thumbnails;
-                                the browser calls this only when a
-                                history popover is opened, so the
-                                /state payload stays small.
-    POST /get_image_by_tag      {tag} -> {b64, hash, width, height}
-                                Records a "missing tag" when not found;
-                                consumed by the ComfyUI node.
-    POST /playground_reregister single-shot re-register with the daemon
+    POST /state                    get (browser) or set (browser)
+                                   returns {slots, recent_missing, version}
+    POST /version                  version only (for the node's IS_CHANGED)
+    POST /upload_image             {image_b64} -> {hash, width, height}
+    POST /get_image_by_hash        {hash} -> {b64, width, height}
+    POST /get_image_by_tag         {tag} -> {b64, hash, width, height}
+    POST /save_state               Dump slots + image bytes to the
+                                   default JSON file at
+                                   <repo>/data/taggedimages/state.json.
+    POST /load_state               Read the default JSON file and
+                                   rebuild _state + _preprocessed.
+    POST /export_state             Return the same save-file payload
+                                   as JSON *text* in the response,
+                                   without writing to disk.  The
+                                   browser wraps it in a Blob and
+                                   triggers a download — this is the
+                                   "Save to file…" path.
+    POST /load_state_from_content  Same rebuild as /load_state, but
+                                   the JSON comes from the browser
+                                   (a picked file).  The "Load from
+                                   file…" path.
+    POST /playground_reregister    single-shot re-register with daemon
 """
 
 import base64
@@ -24,6 +33,7 @@ import json
 import threading
 import time
 from io import BytesIO
+from pathlib import Path
 
 from PIL import Image
 
@@ -35,35 +45,48 @@ PLAYGROUND_ID   = "taggedimages"
 PLAYGROUND_NAME = "Tagged Images"
 PLAYGROUND_PORT = port_for(PLAYGROUND_ID)
 
-LAYER_SLOTS = []  # no Krita slot — image source is the local filesystem
+LAYER_SLOTS = []
 
 
 _state_lock = threading.RLock()
 _state      = None
 _version    = ""
 
-# Image byte store.  Keyed by 16-char sha256 prefix.  In-memory only:
-# restarting the playground loses every image, matching the behaviour
-# of the other image-bearing playgrounds.
-#
-# _PREPROCESSED_MAX caps the LRU.  It has to be large enough that a
-# slot's history (up to 12 entries per slot, capped client-side) does
-# not evict the current image of a different slot on a busy session.
-# 128 is 10 slots × 12 history + current — comfortable headroom.
 _preprocessed_lock = threading.Lock()
 _preprocessed      = {}
 _PREPROCESSED_MAX  = 128
 
-# Tags the ComfyUI node asked for that were not registered.  Shown
-# in the UI as a warning banner; capped and expires.
 _RECENT_MISSING_TTL_S = 600.0
 _RECENT_MISSING_MAX   = 20
 _recent_missing_lock  = threading.Lock()
-_recent_missing       = {}   # tag -> unix_ts
+_recent_missing       = {}
+
+_save_lock = threading.Lock()
+
+SAVE_FORMAT_VERSION = "1"
 
 
 def _log(msg):
     print(f"[taggedimages] {msg}", flush=True)
+
+
+# ---------------------------------------------------------------------------
+#  Save-file path discovery
+# ---------------------------------------------------------------------------
+
+def _find_save_path():
+    p = Path(__file__).resolve().parent
+    for _ in range(8):
+        data_dir = p / "data"
+        if data_dir.is_dir():
+            return data_dir / "taggedimages" / "state.json"
+        if p == p.parent:
+            break
+        p = p.parent
+    return (
+        Path(__file__).resolve().parents[2]
+        / "data" / "taggedimages" / "state.json"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -149,11 +172,6 @@ def _lookup_preprocessed(hash_hex):
 
 
 def _slots_for_state_response():
-    """Snapshot each slot.  Current image includes dataUrl (the cell
-    needs it to render); history entries include only hash + dims —
-    the browser lazy-loads history thumbnails via
-    `/get_image_by_hash` when a popover is opened.
-    """
     with _state_lock:
         snap = dict(_state) if _state else _default_state()
 
@@ -182,8 +200,8 @@ def _slots_for_state_response():
             for h in (slot.get("history") or [])
         ]
         out.append({
-            "tag": slot.get("tag", ""),
-            "image": img_out,
+            "tag":     slot.get("tag", ""),
+            "image":   img_out,
             "history": hist_out,
         })
     return out
@@ -248,7 +266,7 @@ def handle_upload_image(payload):
 
     h_hex = hashlib.sha256(raw).hexdigest()[:16]
     with _preprocessed_lock:
-        if len(_preprocessed) >= _PREPROCESSED_MAX:
+        while len(_preprocessed) >= _PREPROCESSED_MAX:
             oldest = next(iter(_preprocessed))
             _preprocessed.pop(oldest, None)
         _preprocessed[h_hex] = {
@@ -358,6 +376,271 @@ def handle_get_image_by_tag(payload):
 
 
 # ---------------------------------------------------------------------------
+#  Save / export / load state
+# ---------------------------------------------------------------------------
+
+def _build_save_payload():
+    """Build the save-file dict from current state + image cache.
+
+    Returns (payload_dict, missing_count).  `missing_count` is the
+    number of image hashes referenced by slots (current or history)
+    whose bytes are no longer in `_preprocessed` — evicted by the
+    cache cap, or lost to a server restart.  Those hashes still go
+    into the payload (so the slot references stay intact), but their
+    bytes don't, and the count lets the caller report the loss to
+    the user.
+
+    Callers should hold `_save_lock` for a consistent snapshot across
+    concurrent save/export calls.
+    """
+    with _state_lock:
+        snap = dict(_state) if _state else _default_state()
+
+    referenced = set()
+    for slot in (snap.get("slots") or []):
+        img = slot.get("image")
+        if img and img.get("hash"):
+            referenced.add(img["hash"])
+        for h in (slot.get("history") or []):
+            if h and h.get("hash"):
+                referenced.add(h["hash"])
+
+    images_out = {}
+    missing = 0
+    with _preprocessed_lock:
+        for h in referenced:
+            entry = _preprocessed.get(h)
+            if entry is None:
+                missing += 1
+                continue
+            images_out[h] = {
+                "width":  entry["width"],
+                "height": entry["height"],
+                "b64":    base64.b64encode(
+                    entry["png_bytes"]
+                ).decode("ascii"),
+            }
+
+    slots_out = []
+    for slot in (snap.get("slots") or []):
+        s = {"tag": slot.get("tag", "")}
+        img = slot.get("image")
+        if img and img.get("hash"):
+            s["image"] = {
+                "hash":   img["hash"],
+                "width":  img.get("width", 0),
+                "height": img.get("height", 0),
+            }
+        else:
+            s["image"] = None
+        s["history"] = [
+            {
+                "hash":   h["hash"],
+                "width":  h.get("width", 0),
+                "height": h.get("height", 0),
+            }
+            for h in (slot.get("history") or [])
+            if h and h.get("hash")
+        ]
+        slots_out.append(s)
+
+    payload = {
+        "version":  SAVE_FORMAT_VERSION,
+        "saved_at": time.strftime(
+            "%Y-%m-%dT%H:%M:%SZ", time.gmtime(),
+        ),
+        "slots":    slots_out,
+        "images":   images_out,
+    }
+    return payload, missing
+
+
+def handle_save_state(_payload):
+    """Write the save-file payload to the default disk path."""
+    path = _find_save_path()
+
+    with _save_lock:
+        payload, missing = _build_save_payload()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                json.dumps(payload, indent=2, sort_keys=False),
+                encoding="utf-8",
+            )
+        except OSError as e:
+            return {"success": False, "message": f"write failed: {e}"}
+
+    slots_out  = payload["slots"]
+    images_out = payload["images"]
+    msg = f"saved {len(slots_out)} slot(s), {len(images_out)} image(s)"
+    if missing:
+        msg += f" ({missing} image(s) were already lost in cache)"
+    _log(f"save_state: {msg} → {path}")
+    return {
+        "success":       True,
+        "path":          str(path),
+        "slot_count":    len(slots_out),
+        "image_count":   len(images_out),
+        "missing_count": missing,
+        "message":       msg,
+    }
+
+
+def handle_export_state(_payload):
+    """Return the save-file JSON as a string for browser download.
+
+    Same payload that /save_state writes to disk, but returned in
+    the HTTP response instead of being written.  The browser wraps
+    it in a Blob and triggers a download.  Nothing is written to
+    disk on the server; the user's chosen save location (via the
+    browser's download dialog) is entirely theirs.
+
+    The suggested filename uses a timestamp so consecutive exports
+    don't overwrite each other in the browser's download directory.
+    """
+    with _save_lock:
+        payload, missing = _build_save_payload()
+
+    timestamp = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
+    filename  = f"taggedimages_state_{timestamp}.json"
+    json_str  = json.dumps(payload, indent=2, sort_keys=False)
+
+    _log(f"export_state: {len(payload['slots'])} slot(s), "
+         f"{len(payload['images'])} image(s) → {filename}")
+    return {
+        "success":       True,
+        "json":          json_str,
+        "filename":      filename,
+        "slot_count":    len(payload["slots"]),
+        "image_count":   len(payload["images"]),
+        "missing_count": missing,
+    }
+
+
+def _apply_state_data(data):
+    """Apply a parsed save-file dict to `_state` + `_preprocessed`.
+
+    Shared by both load paths:
+
+      · /load_state              — reads the default save file, then
+                                   calls this
+      · /load_state_from_content — the browser picked a file, sent
+                                   the JSON content, calls this
+
+    Callers hold `_save_lock`.  Returns a response dict without the
+    file-specific `path`/`message` fields; each caller adds those.
+    """
+    global _state, _version
+
+    if not isinstance(data, dict):
+        return {"success": False, "message": "malformed save file"}
+
+    if data.get("version") != SAVE_FORMAT_VERSION:
+        return {
+            "success": False,
+            "message": (
+                f"unsupported save format version "
+                f"{data.get('version')!r} "
+                f"(expected {SAVE_FORMAT_VERSION!r})"
+            ),
+        }
+
+    raw_slots  = data.get("slots")  or []
+    raw_images = data.get("images") or {}
+
+    restored_images = 0
+    with _preprocessed_lock:
+        _preprocessed.clear()
+        for h, entry in raw_images.items():
+            if not isinstance(entry, dict):
+                continue
+            b64 = entry.get("b64")
+            if not b64 or not isinstance(b64, str):
+                continue
+            try:
+                png_bytes = base64.b64decode(b64)
+            except Exception:
+                continue
+            _preprocessed[h] = {
+                "png_bytes": png_bytes,
+                "width":     max(0, int(entry.get("width")  or 0)),
+                "height":    max(0, int(entry.get("height") or 0)),
+            }
+            restored_images += 1
+
+    new_state   = _normalize_state({"slots": raw_slots})
+    new_version = _compute_version(new_state)
+
+    with _state_lock:
+        _state   = new_state
+        _version = new_version
+
+    slots_response = _slots_for_state_response()
+
+    _log(f"load_state: {len(new_state['slots'])} slot(s), "
+         f"{restored_images} image(s) restored, v{new_version[:8]}")
+    return {
+        "success":     True,
+        "slot_count":  len(new_state["slots"]),
+        "image_count": restored_images,
+        "version":     new_version,
+        "slots":       slots_response,
+    }
+
+
+def handle_load_state(_payload):
+    """Load the default save file."""
+    path = _find_save_path()
+
+    with _save_lock:
+        if not path.is_file():
+            return {
+                "success": False,
+                "message": f"no save file at {path}",
+            }
+
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as e:
+            return {"success": False, "message": f"read failed: {e}"}
+
+        result = _apply_state_data(data)
+
+    if result.get("success"):
+        result["path"] = str(path)
+        result["message"] = (
+            f"loaded {result['slot_count']} slot(s), "
+            f"{result['image_count']} image(s)"
+        )
+    return result
+
+
+def handle_load_state_from_content(payload):
+    """Load state from JSON content picked by the browser."""
+    if not isinstance(payload, dict):
+        return {"success": False, "message": "expected a JSON object"}
+    raw = payload.get("json")
+    if not isinstance(raw, str) or not raw:
+        return {"success": False, "message": "json content required"}
+
+    filename = payload.get("filename") or "(uploaded)"
+    try:
+        data = json.loads(raw)
+    except Exception as e:
+        return {"success": False, "message": f"invalid JSON: {e}"}
+
+    with _save_lock:
+        result = _apply_state_data(data)
+
+    if result.get("success"):
+        result["message"] = (
+            f"loaded {result['slot_count']} slot(s), "
+            f"{result['image_count']} image(s) from {filename}"
+        )
+    return result
+
+
+# ---------------------------------------------------------------------------
 #  Daemon registration
 # ---------------------------------------------------------------------------
 
@@ -373,6 +656,10 @@ ROUTES = {
     "/upload_image":             handle_upload_image,
     "/get_image_by_hash":        handle_get_image_by_hash,
     "/get_image_by_tag":         handle_get_image_by_tag,
+    "/save_state":               handle_save_state,
+    "/export_state":             handle_export_state,
+    "/load_state":               handle_load_state,
+    "/load_state_from_content":  handle_load_state_from_content,
     "/playground_reregister":    handle_playground_reregister,
 }
 

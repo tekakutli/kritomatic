@@ -32,4 +32,23 @@ export function uploadImage(imageB64) {
 export function fetchImageByHash(hash) {
     return _post("/get_image_by_hash", { hash });
 }
+
+export function saveState() {
+    return _post("/save_state", {});
+}
+
+export function exportState() {
+    return _post("/export_state", {});
+}
+
+export function loadState() {
+    return _post("/load_state", {});
+}
+
+export function loadStateFromJson(jsonText, filename) {
+    return _post("/load_state_from_content", {
+        json:     jsonText,
+        filename: filename || "",
+    });
+}
 """

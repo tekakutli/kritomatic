@@ -3,6 +3,7 @@
 TG_PANEL_JS = r"""
 import {
     fetchState, setState, uploadImage, fetchImageByHash,
+    saveState, exportState, loadState, loadStateFromJson,
 } from "./tg_client.js";
 import { flashStatus } from "./pgkit/panel_core.js";
 
@@ -16,10 +17,20 @@ let _version             = "";
 let _syncTimer           = null;
 let _lastSyncedJson      = "";
 let _dragHighlightedCell = null;
+let _saveInProgress      = false;
+let _exportInProgress    = false;
+let _loadInProgress      = false;
 
 /* History thumbnail cache: hash -> dataUrl string, or null for
    "server no longer has these bytes".  Populated on first view. */
 let _historyCache = {};
+
+/* Cells already in the grid, parallel to `_slots`.  Used by render()
+   to avoid rebuilding DOM that hasn't changed — see render()'s
+   docstring for the diff rules.  Entries are either the live cell
+   element (in the grid), or null for a slot that doesn't have a
+   cell yet (created on first render after this slot appeared). */
+let _cellEls = [];
 
 /* ============================================================
    Install
@@ -28,6 +39,14 @@ let _historyCache = {};
 export async function installPanel() {
     document.getElementById("tgRefreshBtn")
         .addEventListener("click", refreshFromServer);
+    document.getElementById("tgSaveBtn")
+        .addEventListener("click", saveStateAction);
+    document.getElementById("tgLoadBtn")
+        .addEventListener("click", loadStateAction);
+    document.getElementById("tgSaveFileBtn")
+        .addEventListener("click", saveStateToFileAction);
+    document.getElementById("tgLoadFileBtn")
+        .addEventListener("click", loadStateFromFileAction);
 
     const grid = document.getElementById("tgGrid");
     grid.addEventListener("click",  onGridClick);
@@ -42,18 +61,8 @@ export async function installPanel() {
    Server → local
    ============================================================ */
 
-async function refreshFromServer() {
-    flashStatus("Refreshing\u2026", "");
-    const data = await fetchState();
-    if (!data || !data.success) {
-        flashStatus(
-            "Refresh failed: " + ((data && data.message) || "unknown"),
-            "bad",
-        );
-        return;
-    }
-
-    _slots = (data.slots || []).map(s => ({
+function _applySlotsResponse(slotsRaw) {
+    _slots = (slotsRaw || []).map(s => ({
         tag:   String(s.tag || ""),
         image: s.image ? {
             hash:    s.image.hash,
@@ -67,12 +76,174 @@ async function refreshFromServer() {
             height: h.height || 0,
         })),
     }));
+    _lastSyncedJson = _snapshotJson();
+}
+
+async function refreshFromServer() {
+    flashStatus("Refreshing\u2026", "");
+    const data = await fetchState();
+    if (!data || !data.success) {
+        flashStatus(
+            "Refresh failed: " + ((data && data.message) || "unknown"),
+            "bad",
+        );
+        return;
+    }
+
+    _applySlotsResponse(data.slots);
     _recentMissing = data.recent_missing || [];
     _version       = data.version || "";
-    _lastSyncedJson = _snapshotJson();
 
     render();
     flashStatus("Loaded " + _slots.length + " slot(s)", "ok");
+}
+
+/* ============================================================
+   Save / export / load
+   ============================================================ */
+
+async function saveStateAction() {
+    if (_saveInProgress) return;
+    _saveInProgress = true;
+    flashStatus("Saving state\u2026", "");
+    try {
+        const resp = await saveState();
+        if (!resp || !resp.success) {
+            flashStatus(
+                "Save failed: " + ((resp && resp.message) || "unknown"),
+                "bad",
+            );
+            return;
+        }
+        if (resp.path) {
+            try { console.log("[tg] saved to", resp.path); } catch (_) {}
+        }
+        flashStatus(resp.message || "Saved", "ok");
+    } catch (e) {
+        flashStatus("Save failed: " + (e && e.message || e), "bad");
+    } finally {
+        _saveInProgress = false;
+    }
+}
+
+async function saveStateToFileAction() {
+    if (_exportInProgress) return;
+    _exportInProgress = true;
+    flashStatus("Preparing download\u2026", "");
+    try {
+        const resp = await exportState();
+        if (!resp || !resp.success) {
+            flashStatus(
+                "Export failed: "
+                + ((resp && resp.message) || "unknown"),
+                "bad",
+            );
+            return;
+        }
+        const filename = resp.filename || "taggedimages_state.json";
+        const blob = new Blob(
+            [resp.json],
+            { type: "application/json" },
+        );
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+
+        flashStatus(
+            "Downloaded " + filename
+            + " (" + resp.slot_count + " slot(s), "
+            + resp.image_count + " image(s))",
+            "ok",
+        );
+    } catch (e) {
+        flashStatus("Export failed: " + (e && e.message || e), "bad");
+    } finally {
+        _exportInProgress = false;
+    }
+}
+
+async function loadStateAction() {
+    if (_loadInProgress) return;
+    if (!confirm(
+        "Load the saved state?\n\n"
+        + "This replaces the current slots (including their images "
+        + "and history) with what's in the default save file."
+    )) {
+        return;
+    }
+    _loadInProgress = true;
+    flashStatus("Loading state\u2026", "");
+    try {
+        const resp = await loadState();
+        if (!resp || !resp.success) {
+            flashStatus(
+                "Load failed: " + ((resp && resp.message) || "unknown"),
+                "bad",
+            );
+            return;
+        }
+        if (resp.slots) {
+            _applySlotsResponse(resp.slots);
+        }
+        if (resp.version) _version = resp.version;
+        render();
+        flashStatus(resp.message || "Loaded", "ok");
+    } catch (e) {
+        flashStatus("Load failed: " + (e && e.message || e), "bad");
+    } finally {
+        _loadInProgress = false;
+    }
+}
+
+async function loadStateFromFileAction() {
+    if (_loadInProgress) return;
+
+    const fileInput = document.createElement("input");
+    fileInput.type = "file";
+    fileInput.accept = ".json,application/json";
+    fileInput.addEventListener("change", async () => {
+        const file = fileInput.files && fileInput.files[0];
+        if (!file) return;
+
+        if (!confirm(
+            "Load state from:\n\n" + file.name + "\n\n"
+            + "This replaces the current slots (including their images "
+            + "and history) with what's in that file."
+        )) {
+            return;
+        }
+
+        _loadInProgress = true;
+        flashStatus("Loading state from " + file.name + "\u2026", "");
+        try {
+            const text = await file.text();
+            const resp = await loadStateFromJson(text, file.name);
+            if (!resp || !resp.success) {
+                flashStatus(
+                    "Load failed: "
+                    + ((resp && resp.message) || "unknown"),
+                    "bad",
+                );
+                return;
+            }
+            if (resp.slots) {
+                _applySlotsResponse(resp.slots);
+            }
+            if (resp.version) _version = resp.version;
+            render();
+            flashStatus(resp.message || "Loaded from file", "ok");
+        } catch (e) {
+            flashStatus("Load failed: " + (e && e.message || e), "bad");
+        } finally {
+            _loadInProgress = false;
+        }
+    });
+    fileInput.click();
 }
 
 /* ============================================================
@@ -185,13 +356,93 @@ async function _restoreFromHistory(index, histIdx) {
 }
 
 /* ============================================================
-   Rendering
+   Slot signature for render diffing
+   ============================================================
+   A cheap string that captures everything about a slot that affects
+   how its cell renders.  If a cell already exists at position `i`
+   with the same signature as `_slots[i]` now has, we skip the
+   rebuild — the DOM is already correct.
+
+   Included:
+     · tag              — if changed, input's default value must
+                          update (though tag edits normally go
+                          through onGridInput without render; the
+                          sig is what catches server-side or
+                          load-state changes)
+     · image hash       — a different image needs a new <img>
+     · image state      — 'u' = dataUrl present (render as <img>),
+                          'n' = dataUrl null (render as placeholder),
+                          '-' = no image
+     · history length   — controls the history button's enabled
+                          state; a length change flips it
+     · history[0].hash  — catches the rare case where history
+                          content changed without length changing
+                          (defensive; not reachable from current
+                          call paths)
+   ============================================================ */
+
+function _slotSig(slot) {
+    const img  = slot.image;
+    const hist = slot.history || [];
+    return [
+        slot.tag || "",
+        img ? img.hash : "",
+        img ? (img.dataUrl ? "u" : "n") : "-",
+        hist.length,
+        hist.length > 0 ? hist[0].hash : "",
+    ].join("|");
+}
+
+/* ============================================================
+   Rendering — diff-based
+   ============================================================
+   Previously this function did `grid.innerHTML = ""` and rebuilt
+   every cell on every mutation.  That meant uploading one image
+   into a 30-slot grid re-set 30 <img src=…> attributes, forcing
+   the browser to re-decode 30 images (even cached ones) — the
+   dominant cost of any single-slot edit.
+
+   The diff rules:
+
+     · Structure shrink — extra cells beyond `_slots.length` are
+       detached from the grid and popped off `_cellEls`.
+     · Structure grow   — nulls are pushed to `_cellEls`; the
+       rebuild loop below fills them in.
+     · Per-cell         — if `_cellEls[i]` exists AND its stored
+       `.dataset.sig` matches `_slotSig(_slots[i])`, the cell is
+       left alone (no DOM touch, no image re-decode).
+     · Otherwise        — the cell is rebuilt via makeCell() and
+       swapped in via replaceChild (or inserted before the
+       "+ Add slot" button when it's a new slot).
+
+   Correctness notes:
+
+     · The `+ Add slot` button stays as the last child of the grid
+       — it's cached once per render and used as the insertion
+       anchor for new cells, so cell ordering in the DOM matches
+       `_slots` ordering even after adds/deletes.
+     · Focus: user-driven tag edits go through onGridInput, which
+       does not call render().  Focus on a tag input is therefore
+       preserved across renders triggered by other slots' activity.
+       When a cell DOES rebuild (because its slot content actually
+       changed), the input is re-created with `value = slot.tag`
+       — the current value, including anything the user typed —
+       so no edit is lost even if focus is.
+     · History popover: if a cell with an open popover is rebuilt,
+       the popover (child of the cell) goes away with it.  The
+       document/window listeners attached by _toggleHistoryPopover
+       stay until the next outside-click or scroll, then self-clean
+       via `pop.remove()` + `removeEventListener` in closePopover.
+       Self-healing, no leak that outlives one interaction.
+     · Drag highlight: `_dragHighlightedCell` may reference a
+       detached cell after a rebuild.  classList.remove on a
+       detached element is a no-op, and the next dragover reassigns
+       the highlight — safe.
    ============================================================ */
 
 function render() {
     const grid = document.getElementById("tgGrid");
     if (!grid) return;
-    grid.innerHTML = "";
 
     const warnEl = document.getElementById("tgWarn");
     if (warnEl) {
@@ -208,22 +459,66 @@ function render() {
         }
     }
 
-    _slots.forEach((slot, i) => grid.appendChild(makeCell(slot, i)));
+    // ---- Structure: match _cellEls.length to _slots.length ----
+    // Trim trailing cells first (they come off the grid too), then
+    // add nulls for any new slots — the loop below fills them in.
+    while (_cellEls.length > _slots.length) {
+        const old = _cellEls.pop();
+        if (old && old.parentNode) old.parentNode.removeChild(old);
+    }
+    while (_cellEls.length < _slots.length) {
+        _cellEls.push(null);
+    }
 
-    const add = document.createElement("button");
-    add.type = "button";
-    add.className = "tag-add";
-    add.textContent = "+ Add slot";
-    add.addEventListener("click", () => {
-        _slots.push({
-            tag: DEFAULT_TAG_PREFIX + (_slots.length + 1),
-            image: null,
-            history: [],
+    // ---- Locate (or create) the "+ Add slot" button once ----
+    // It stays at the end of the grid.  New cells are inserted
+    // before it, so slot order in the DOM tracks _slots order.
+    let addBtn = grid.querySelector(".tag-add");
+    if (!addBtn) {
+        addBtn = document.createElement("button");
+        addBtn.type = "button";
+        addBtn.className = "tag-add";
+        addBtn.textContent = "+ Add slot";
+        addBtn.addEventListener("click", () => {
+            _slots.push({
+                tag: DEFAULT_TAG_PREFIX + (_slots.length + 1),
+                image: null,
+                history: [],
+            });
+            scheduleSync();
+            render();
         });
-        scheduleSync();
-        render();
+        grid.appendChild(addBtn);
+    }
+
+    // ---- Per-cell rebuild loop ----
+    _slots.forEach((slot, i) => {
+        const sig  = _slotSig(slot);
+        const cell = _cellEls[i];
+
+        if (cell && cell.dataset.sig === sig
+                  && cell.parentNode === grid) {
+            // Reuse as-is.  No DOM work, no img.src re-set.
+            return;
+        }
+
+        const fresh = makeCell(slot, i);
+        fresh.dataset.sig = sig;
+
+        if (cell && cell.parentNode === grid) {
+            grid.replaceChild(fresh, cell);
+        } else {
+            grid.insertBefore(fresh, addBtn);
+        }
+        _cellEls[i] = fresh;
     });
-    grid.appendChild(add);
+
+    // ---- Ensure addBtn is last (it may have been reordered by an
+    // insertBefore into a grid whose children were reordered).  Only
+    // touches the DOM when it actually needs to move. ----
+    if (addBtn !== grid.lastElementChild) {
+        grid.appendChild(addBtn);
+    }
 }
 
 function makeCell(slot, index) {
@@ -354,31 +649,12 @@ function onGridInput(ev) {
 /* ============================================================
    History popover
    ============================================================
-   The popover is position:fixed so it escapes the panel-body's
-   overflow:auto clipping.  Position, size, and visibility are all
-   computed at open time from the CELL's own bounding rect.
-
-   CRITICAL ORDERING: the cell's rect must be measured BEFORE the
-   popover is appended.  `.tag-cell` is display:flex (column), so a
-   `position: static` child inflates the cell's height by its own
-   size — including the popover we just created.  If we appended
-   first and measured second, `cellRect.bottom` would point at the
-   POPOVER's bottom, not the cell's, and `top = cellRect.bottom + 4`
-   would park the popover far below where it belongs — with the gap
-   growing as the popover's content grows.  Measuring first, then
-   appending + applying `position: fixed` (which takes the popover
-   out of the cell's flex flow), keeps the position correct.
-
-   Preference is to open below the cell; if there is not enough
-   viewport space below (or more above), the popover flips to open
-   above.  max-height is capped to the available space on whichever
-   side it opens.
-
-   Fixed coordinates go stale on scroll or resize, so the popover
-   closes on either.  Clicking outside also closes it.  Clicking the
-   hist-btn itself is treated as a toggle: the outside-mousedown
-   handler ignores hist-btn clicks, and the grid-click handler then
-   toggles the popover off.
+   Position:fixed — escapes panel-body's overflow clip.  Cell rect
+   is measured BEFORE the popover is appended (a static child
+   inflates the flex cell and would push cellRect.bottom far down).
+   Flips above if there's no room below.  Closes on scroll/resize/
+   outside-click.  Toggling via hist-btn skips outside-mousedown by
+   recognizing the button element.
    ============================================================ */
 
 function _toggleHistoryPopover(cell, histBtn, index) {
@@ -466,10 +742,6 @@ function _toggleHistoryPopover(cell, histBtn, index) {
         pop.appendChild(thumb);
     });
 
-    // ---- position: fixed, viewport-relative ----
-    // See the docstring above: the cell's rect MUST be captured
-    // BEFORE the popover is appended, or the popover's own height
-    // inflates the cell and pushes cellRect.bottom far down.
     const cellRect = cell.getBoundingClientRect();
 
     cell.appendChild(pop);
@@ -584,18 +856,6 @@ function _copyImageToSlot(srcIdx, dstIdx) {
 
 /* ============================================================
    Drag-and-drop — two kinds of drag, one set of listeners
-   ============================================================
-   Two drags land on the same cells:
-
-     · External file drag (OS file manager): dataTransfer.types
-       contains "Files".  On drop we read dataTransfer.files[0]
-       and upload it via /upload_image.
-
-     · Internal image drag: click-and-drag the <img> in a filled
-       cell.  dragstart sets a custom MIME
-       "application/x-tagged-image" carrying the source slot index.
-       On drop we copy that image (hash + dims) into the target
-       slot, pushing the target's previous image into its history.
    ============================================================ */
 
 function _installDropTargets() {
@@ -612,12 +872,21 @@ function _setDragHighlight(cell) {
     if (cell) cell.classList.add("drag-over");
 }
 
+/* _dragKind is called on every dragover event (~60 Hz during an
+   active drag).  Iterating `dt.types` in place avoids the array
+   allocation `Array.from(dt.types || [])` used to perform per
+   event — same logic, no GC churn.  Returns "none" / "file" /
+   "internal". */
 function _dragKind(ev) {
     const dt = ev.dataTransfer;
     if (!dt) return "none";
-    const types = Array.from(dt.types || []);
-    if (types.includes("application/x-tagged-image")) return "internal";
-    if (types.includes("Files")) return "file";
+    const types = dt.types;
+    if (!types || types.length === 0) return "none";
+    for (let i = 0; i < types.length; i++) {
+        const t = types[i];
+        if (t === "application/x-tagged-image") return "internal";
+        if (t === "Files") return "file";
+    }
     return "none";
 }
 

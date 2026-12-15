@@ -15,7 +15,9 @@ Nodes exposed:
                                 replacement for the "ControlNets"
                                 subgraph
   * MagiLoader                  (MAGI_CROP_EMBEDDER)
-  * TaggedImageProvider         (IMAGE) — pulls a single image from
+  * TaggedImageProvider         (IMAGE) — pull a single image from
+                                the `taggedimages` playground by tag
+  * TaggedImageSink             (IMAGE) — push a single image into
                                 the `taggedimages` playground by tag
 
 HTTP routes registered on import:
@@ -32,7 +34,7 @@ Layout:
   playground_resolution.py  PlaygroundResolutionSelect
   multimask/                MultiAreaConditioning
   controlnets/              ControlNetsConditioning
-  taggedimages/             TaggedImageProvider (grid of tag → image)
+  taggedimages/             TaggedImageProvider + TaggedImageSink
   PixArt/                   drawatoon transformer port (unchanged)
   Magi/                     ViT-MAE crop embedder (feed for DrawatoonSetIP)
   kritomatic_workflows.py   HTTP route for saving UI workflows into repo
@@ -70,24 +72,26 @@ from .multimask import MultiAreaConditioning
 from .controlnets import ControlNetsConditioning
 from .Magi.nodes import MagiLoader
 
-# TaggedImageProvider is a leaf node.  If its import fails (missing
-# port entry, broken playground package, whatever), keep the rest of
-# the pack loadable — a broken leaf should not disable Drawatoon /
-# ControlNets / Magi.  The traceback is printed so the failure is
-# still visible in ComfyUI's log.
+# TaggedImageProvider and TaggedImageSink are leaf nodes.  If their
+# import fails (missing port entry, broken playground package,
+# whatever), keep the rest of the pack loadable — a broken leaf
+# should not disable Drawatoon / ControlNets / Magi.  The traceback
+# is printed so the failure is still visible in ComfyUI's log.
 try:
-    from .taggedimages import TaggedImageProvider
+    from .taggedimages import TaggedImageProvider, TaggedImageSink
     _TAGGED_IMAGE_PROVIDER = TaggedImageProvider
+    _TAGGED_IMAGE_SINK = TaggedImageSink
 except Exception as _e:
     import traceback
     traceback.print_exc()
     print(
-        f"[kritomatic_nodes] TaggedImageProvider not registered: {_e}\n"
+        f"[kritomatic_nodes] taggedimages nodes not registered: {_e}\n"
         f"  (rest of the pack still loaded; fix the error above and "
         f"restart ComfyUI)",
         file=sys.stderr, flush=True,
     )
     _TAGGED_IMAGE_PROVIDER = None
+    _TAGGED_IMAGE_SINK = None
 
 # Importing `kritomatic_workflows` registers
 # `POST /kritomatic/save_workflow` on the ComfyUI PromptServer as a
@@ -112,6 +116,8 @@ class KritomaticExtension(ComfyExtension):
         ]
         if _TAGGED_IMAGE_PROVIDER is not None:
             nodes.append(_TAGGED_IMAGE_PROVIDER)
+        if _TAGGED_IMAGE_SINK is not None:
+            nodes.append(_TAGGED_IMAGE_SINK)
         return nodes
 
 

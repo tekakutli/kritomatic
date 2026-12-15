@@ -11,6 +11,14 @@ const SYNC_DEBOUNCE_MS   = 250;
 const DEFAULT_TAG_PREFIX = "slot_";
 const HISTORY_MAX        = 12;
 
+/* Version-poll interval.  A ComfyUI sink push (TaggedImageSink) can
+   land any time; without polling, the browser stays stale until the
+   user clicks Refresh state — looks like "the push failed" even
+   though the server has the new slot.  2 s is the sweet spot: low
+   enough to feel responsive when a workflow finishes, high enough
+   not to hammer the server with a request per animation frame. */
+const VERSION_POLL_MS    = 2000;
+
 let _slots               = [];
 let _recentMissing       = [];
 let _version             = "";
@@ -20,16 +28,15 @@ let _dragHighlightedCell = null;
 let _saveInProgress      = false;
 let _exportInProgress    = false;
 let _loadInProgress      = false;
+let _refreshInProgress   = false;
+let _versionPollTimer    = null;
 
 /* History thumbnail cache: hash -> dataUrl string, or null for
    "server no longer has these bytes".  Populated on first view. */
 let _historyCache = {};
 
 /* Cells already in the grid, parallel to `_slots`.  Used by render()
-   to avoid rebuilding DOM that hasn't changed — see render()'s
-   docstring for the diff rules.  Entries are either the live cell
-   element (in the grid), or null for a slot that doesn't have a
-   cell yet (created on first render after this slot appeared). */
+   to avoid rebuilding DOM that hasn't changed. */
 let _cellEls = [];
 
 /* ============================================================
@@ -55,6 +62,7 @@ export async function installPanel() {
     _installDropTargets();
 
     await refreshFromServer();
+    _startVersionPolling();
 }
 
 /* ============================================================
@@ -80,22 +88,110 @@ function _applySlotsResponse(slotsRaw) {
 }
 
 async function refreshFromServer() {
-    flashStatus("Refreshing\u2026", "");
-    const data = await fetchState();
-    if (!data || !data.success) {
+    if (_refreshInProgress) return;
+    _refreshInProgress = true;
+    try {
+        flashStatus("Refreshing\u2026", "");
+        const data = await fetchState();
+        if (!data || !data.success) {
+            flashStatus(
+                "Refresh failed: "
+                + ((data && data.message) || "unknown"),
+                "bad",
+            );
+            return;
+        }
+
+        _applySlotsResponse(data.slots);
+        _recentMissing = data.recent_missing || [];
+        _version       = data.version || "";
+
+        render();
+        flashStatus("Loaded " + _slots.length + " slot(s)", "ok");
+    } catch (e) {
         flashStatus(
-            "Refresh failed: " + ((data && data.message) || "unknown"),
+            "Refresh failed: " + (e && e.message || e),
             "bad",
         );
-        return;
+    } finally {
+        _refreshInProgress = false;
     }
+}
 
-    _applySlotsResponse(data.slots);
-    _recentMissing = data.recent_missing || [];
-    _version       = data.version || "";
+/* ============================================================
+   Version polling — auto-refresh on external state changes
+   ============================================================
+   The ComfyUI TaggedImageSink node pushes to the playground from
+   outside this browser tab.  Without polling, the browser doesn't
+   know about those pushes until the user clicks Refresh state —
+   the server has the new slot but the grid never shows it, which
+   looks exactly like "the push failed".
 
-    render();
-    flashStatus("Loaded " + _slots.length + " slot(s)", "ok");
+   Every VERSION_POLL_MS we POST /version (cheap — one locked read
+   on the server, returns the same SHA the browser already stores
+   in `_version`).  A mismatch means something changed externally;
+   we call refreshFromServer() to fetch the full state.
+
+   Safety guards — skip the poll when:
+
+     · A save / export / load is in progress.  Those operations
+       own the state mutation; polling mid-flight would compete.
+
+     · A refresh is already in progress.  No point stacking a
+       second fetch on top of one that's about to complete.
+
+     · A sync is pending (_syncTimer set).  The user's debounced
+       local edit hasn't committed yet; the server still has the
+       old value.  Refreshing now would clobber the edit with
+       the stale server state.
+
+     · Unsaved local edits (_snapshotJson() !== _lastSyncedJson).
+       Same reason, more generally.  This is THE guard that keeps
+       typing in a tag field from being overwritten.  Once the
+       debounced sync completes, this guard clears and polling
+       resumes on the next tick.
+
+     · A history popover is open.  A refresh would tear down the
+       open popover (grid rebuild) — harmless but jarring.  Wait
+       for the next tick; user typically closes popovers quickly.
+
+     · The tab is hidden.  Nothing to update — resume on the next
+       visible tick.
+
+   The tradeoff: an external push arriving during a typing session
+   won't be seen until the typing+sync finishes.  That's the right
+   call — the user's in-flight edit is worth more than showing the
+   push 200ms earlier.
+   ============================================================ */
+
+function _startVersionPolling() {
+    if (_versionPollTimer) return;
+    _versionPollTimer = setInterval(_pollVersion, VERSION_POLL_MS);
+}
+
+async function _pollVersion() {
+    if (document.hidden) return;
+    if (_saveInProgress || _exportInProgress || _loadInProgress) return;
+    if (_refreshInProgress) return;
+    if (_syncTimer) return;
+    if (_snapshotJson() !== _lastSyncedJson) return;
+    if (document.querySelector(".hist-popover")) return;
+
+    try {
+        const res = await fetch("/version", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: "{}",
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!data || !data.success) return;
+        if (data.version && data.version !== _version) {
+            await refreshFromServer();
+        }
+    } catch (_) {
+        /* network hiccup — poll again next tick */
+    }
 }
 
 /* ============================================================
@@ -357,28 +453,6 @@ async function _restoreFromHistory(index, histIdx) {
 
 /* ============================================================
    Slot signature for render diffing
-   ============================================================
-   A cheap string that captures everything about a slot that affects
-   how its cell renders.  If a cell already exists at position `i`
-   with the same signature as `_slots[i]` now has, we skip the
-   rebuild — the DOM is already correct.
-
-   Included:
-     · tag              — if changed, input's default value must
-                          update (though tag edits normally go
-                          through onGridInput without render; the
-                          sig is what catches server-side or
-                          load-state changes)
-     · image hash       — a different image needs a new <img>
-     · image state      — 'u' = dataUrl present (render as <img>),
-                          'n' = dataUrl null (render as placeholder),
-                          '-' = no image
-     · history length   — controls the history button's enabled
-                          state; a length change flips it
-     · history[0].hash  — catches the rare case where history
-                          content changed without length changing
-                          (defensive; not reachable from current
-                          call paths)
    ============================================================ */
 
 function _slotSig(slot) {
@@ -395,49 +469,6 @@ function _slotSig(slot) {
 
 /* ============================================================
    Rendering — diff-based
-   ============================================================
-   Previously this function did `grid.innerHTML = ""` and rebuilt
-   every cell on every mutation.  That meant uploading one image
-   into a 30-slot grid re-set 30 <img src=…> attributes, forcing
-   the browser to re-decode 30 images (even cached ones) — the
-   dominant cost of any single-slot edit.
-
-   The diff rules:
-
-     · Structure shrink — extra cells beyond `_slots.length` are
-       detached from the grid and popped off `_cellEls`.
-     · Structure grow   — nulls are pushed to `_cellEls`; the
-       rebuild loop below fills them in.
-     · Per-cell         — if `_cellEls[i]` exists AND its stored
-       `.dataset.sig` matches `_slotSig(_slots[i])`, the cell is
-       left alone (no DOM touch, no image re-decode).
-     · Otherwise        — the cell is rebuilt via makeCell() and
-       swapped in via replaceChild (or inserted before the
-       "+ Add slot" button when it's a new slot).
-
-   Correctness notes:
-
-     · The `+ Add slot` button stays as the last child of the grid
-       — it's cached once per render and used as the insertion
-       anchor for new cells, so cell ordering in the DOM matches
-       `_slots` ordering even after adds/deletes.
-     · Focus: user-driven tag edits go through onGridInput, which
-       does not call render().  Focus on a tag input is therefore
-       preserved across renders triggered by other slots' activity.
-       When a cell DOES rebuild (because its slot content actually
-       changed), the input is re-created with `value = slot.tag`
-       — the current value, including anything the user typed —
-       so no edit is lost even if focus is.
-     · History popover: if a cell with an open popover is rebuilt,
-       the popover (child of the cell) goes away with it.  The
-       document/window listeners attached by _toggleHistoryPopover
-       stay until the next outside-click or scroll, then self-clean
-       via `pop.remove()` + `removeEventListener` in closePopover.
-       Self-healing, no leak that outlives one interaction.
-     · Drag highlight: `_dragHighlightedCell` may reference a
-       detached cell after a rebuild.  classList.remove on a
-       detached element is a no-op, and the next dragover reassigns
-       the highlight — safe.
    ============================================================ */
 
 function render() {
@@ -459,9 +490,6 @@ function render() {
         }
     }
 
-    // ---- Structure: match _cellEls.length to _slots.length ----
-    // Trim trailing cells first (they come off the grid too), then
-    // add nulls for any new slots — the loop below fills them in.
     while (_cellEls.length > _slots.length) {
         const old = _cellEls.pop();
         if (old && old.parentNode) old.parentNode.removeChild(old);
@@ -470,9 +498,6 @@ function render() {
         _cellEls.push(null);
     }
 
-    // ---- Locate (or create) the "+ Add slot" button once ----
-    // It stays at the end of the grid.  New cells are inserted
-    // before it, so slot order in the DOM tracks _slots order.
     let addBtn = grid.querySelector(".tag-add");
     if (!addBtn) {
         addBtn = document.createElement("button");
@@ -491,14 +516,12 @@ function render() {
         grid.appendChild(addBtn);
     }
 
-    // ---- Per-cell rebuild loop ----
     _slots.forEach((slot, i) => {
         const sig  = _slotSig(slot);
         const cell = _cellEls[i];
 
         if (cell && cell.dataset.sig === sig
                   && cell.parentNode === grid) {
-            // Reuse as-is.  No DOM work, no img.src re-set.
             return;
         }
 
@@ -513,9 +536,6 @@ function render() {
         _cellEls[i] = fresh;
     });
 
-    // ---- Ensure addBtn is last (it may have been reordered by an
-    // insertBefore into a grid whose children were reordered).  Only
-    // touches the DOM when it actually needs to move. ----
     if (addBtn !== grid.lastElementChild) {
         grid.appendChild(addBtn);
     }
@@ -648,13 +668,6 @@ function onGridInput(ev) {
 
 /* ============================================================
    History popover
-   ============================================================
-   Position:fixed — escapes panel-body's overflow clip.  Cell rect
-   is measured BEFORE the popover is appended (a static child
-   inflates the flex cell and would push cellRect.bottom far down).
-   Flips above if there's no room below.  Closes on scroll/resize/
-   outside-click.  Toggling via hist-btn skips outside-mousedown by
-   recognizing the button element.
    ============================================================ */
 
 function _toggleHistoryPopover(cell, histBtn, index) {
@@ -872,11 +885,6 @@ function _setDragHighlight(cell) {
     if (cell) cell.classList.add("drag-over");
 }
 
-/* _dragKind is called on every dragover event (~60 Hz during an
-   active drag).  Iterating `dt.types` in place avoids the array
-   allocation `Array.from(dt.types || [])` used to perform per
-   event — same logic, no GC churn.  Returns "none" / "file" /
-   "internal". */
 function _dragKind(ev) {
     const dt = ev.dataTransfer;
     if (!dt) return "none";

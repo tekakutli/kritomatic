@@ -51,8 +51,7 @@ SERVER_URL  = "http://127.0.0.1:6006/v1/chat/completions"
 MODELS_URL  = "http://127.0.0.1:6006/v1/models"
 HEALTH_URL  = "http://127.0.0.1:6006/health"
 
-#DEFAULT_MODEL = "qwen4-35b-a3b-unbound-vision"
-DEFAULT_MODEL = "qwen4-35b-a3b-unbound-vision-nothink"
+DEFAULT_MODEL = "qwen4-35b-a3b-unbound-vision"
 CAPTION_LOG_PATH = "/tmp/captions.txt"
 
 # ============================================
@@ -63,8 +62,8 @@ CAPTION_LOG_PATH = "/tmp/captions.txt"
 # Any module in ./prompts/ that defines PROMPT_LABEL + PROMPT_TEXT is
 # auto-discovered and merged into PROMPTS below.  A module that also
 # declares PROMPT_IS_JSON = True contributes its label to JSON_PROMPTS
-# (used downstream for auto token-budget bumping and auto JSON
-# validation in caption_run.py).
+# (used downstream for auto token-budget bumping, auto JSON validation,
+# and auto-viz generation).
 from prompts import PROMPT_REGISTRY, JSON_PROMPT_LABELS
 
 PROMPTS = {
@@ -93,12 +92,7 @@ PROMPTS = {
 QUESTION_PROMPTS = {"Questionary", "Interpretation"}
 
 # Prompts whose expected output is a single JSON object.  Derived from
-# the `PROMPT_IS_JSON = True` marker in ./prompts/*.py — do NOT hardcode
-# labels here; drop a new prompt module into ./prompts/ and it will be
-# picked up automatically.
-#
-# Used by _caption_parse_ok() to detect truncated/invalid JSON downstream
-# and by format_output() to attach a `parse_ok` field in jsonl records.
+# the `PROMPT_IS_JSON = True` marker in ./prompts/*.py.
 JSON_PROMPTS = set(JSON_PROMPT_LABELS)
 
 # ============================================
@@ -114,6 +108,7 @@ DEFAULT_PROMPT_LABEL = "e621 tag list"
 EXTENSIONS = ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp']
 TEMP = 0.2
 DEFAULT_MAX_TOKENS = 300
+JSON_MAX_TOKENS = 8192
 TIMEOUT = 120
 
 RETRY_COUNT = 1
@@ -221,14 +216,96 @@ def get_mime_type(image_path: str) -> str:
     return mime_types.get(ext, 'image/jpeg')
 
 
+def _is_json_prompt_text(prompt_text: str) -> bool:
+    """True if prompt_text corresponds to a JSON-output prompt.
+
+    Matches by exact text OR base text followed by a modification suffix
+    (\\n, " ", ...). The suffix separators correspond to how
+    get_prompt_text() and main() append --question, --append, and
+    --word-limit to the base text.
+
+    Used as a fallback when callers don't pass prompt_label explicitly
+    (e.g. legacy nautilus / browser scripts that call
+    caption_image_via_server directly with just (image, prompt_text)).
+    """
+    if not prompt_text:
+        return False
+    for label in JSON_PROMPTS:
+        base = PROMPTS.get(label)
+        if not base:
+            continue
+        if prompt_text == base:
+            return True
+        if prompt_text.startswith(base + "\n"):
+            return True
+        if prompt_text.startswith(base + " "):
+            return True
+    return False
+
+
+def _is_json_prompt(prompt_label: Optional[str], prompt_text: str) -> bool:
+    """True if this call resolves to a JSON-output prompt."""
+    if prompt_label and prompt_label in JSON_PROMPTS:
+        return True
+    return _is_json_prompt_text(prompt_text)
+
+
+def resolve_max_tokens(prompt_label: Optional[str],
+                        prompt_text: str = "",
+                        explicit: Optional[int] = None) -> int:
+    """Resolve the max_tokens budget for a call.
+
+    Resolution order:
+      1. `explicit` if not None — the caller's explicit override always wins
+      2. prompt_label in JSON_PROMPTS -> JSON_MAX_TOKENS
+      3. prompt_text matches a JSON prompt (prefix fallback, for callers
+         that didn't pass prompt_label) -> JSON_MAX_TOKENS
+      4. DEFAULT_MAX_TOKENS
+    """
+    if explicit is not None:
+        return explicit
+    if prompt_label and prompt_label in JSON_PROMPTS:
+        return JSON_MAX_TOKENS
+    if _is_json_prompt_text(prompt_text):
+        return JSON_MAX_TOKENS
+    return DEFAULT_MAX_TOKENS
+
+
 def caption_image_via_server(image_path: str, prompt_text: str,
                               server_url: str = SERVER_URL,
                               model: str = DEFAULT_MODEL,
                               temp: float = TEMP,
-                              max_tokens: int = DEFAULT_MAX_TOKENS,
+                              max_tokens: Optional[int] = None,
                               timeout: int = TIMEOUT,
-                              retries: int = RETRY_COUNT) -> str:
-    """Send image to llama-swap (which proxies to llama-server) and return caption."""
+                              retries: int = RETRY_COUNT,
+                              prompt_label: Optional[str] = None,
+                              auto_viz: bool = True,
+                              open_browser: bool = True,
+                              on_viz=None) -> str:
+    """Send image to llama-swap (which proxies to llama-server) and return caption.
+
+    max_tokens resolution:
+      - explicit int -> use as-is
+      - None + prompt_label in JSON_PROMPTS -> JSON_MAX_TOKENS (8192)
+      - None + prompt_text matches a JSON prompt -> JSON_MAX_TOKENS
+      - None otherwise -> DEFAULT_MAX_TOKENS (300)
+
+    Auto-viz (when auto_viz=True, the default):
+      After a successful caption for a JSON-output prompt, an annotated
+      HTML is written next to the source image at
+      <image_stem>_<schema_type>_viz.html. With open_browser=True
+      (default) the HTML is opened in the default browser via
+      webbrowser.open(). The path is also printed to stderr (`viz: ...`)
+      and passed to on_viz(path) if that callable is supplied.
+
+      The actual viz work lives in caption_autoviz.viz_caption_json,
+      imported lazily on first use so caption_server has no hard
+      dependency on caption_autoviz.py being present.
+
+    For non-JSON prompts, or when auto_viz=False, no viz is generated.
+    For batch callers (process_directory, multi-file loops), pass
+    auto_viz=False to avoid one HTML per image.
+    """
     if not os.path.exists(image_path):
         return f"{ERROR_SENTINEL} File not found: {image_path}"
 
@@ -242,6 +319,8 @@ def caption_image_via_server(image_path: str, prompt_text: str,
         return f"{ERROR_SENTINEL} Could not read image: {e}"
 
     mime_type = get_mime_type(image_path)
+
+    max_tokens = resolve_max_tokens(prompt_label, prompt_text, max_tokens)
 
     payload = {
         "model": model,
@@ -283,9 +362,30 @@ def caption_image_via_server(image_path: str, prompt_text: str,
             try:
                 result = response.json()
                 caption = result['choices'][0]['message']['content'].strip()
-                return caption if caption else "(empty response from model)"
+                if not caption:
+                    caption = "(empty response from model)"
             except (KeyError, IndexError, ValueError) as e:
                 return f"{ERROR_SENTINEL} Malformed response: {e}"
+
+            # Auto-viz for JSON prompts on success. Lazy import so
+            # caption_server has no hard dependency on caption_autoviz.
+            if (auto_viz
+                    and not caption.startswith(ERROR_SENTINEL)
+                    and _is_json_prompt(prompt_label, prompt_text)):
+                try:
+                    from caption_autoviz import viz_caption_json as _viz
+                    viz_path = _viz(image_path, caption, open_browser=open_browser)
+                    if viz_path:
+                        print(f"viz: {viz_path}", file=sys.stderr)
+                        if callable(on_viz):
+                            try:
+                                on_viz(viz_path)
+                            except Exception:
+                                pass
+                except Exception as e:
+                    print(f"WARNING: auto-viz failed: {e}", file=sys.stderr)
+
+            return caption
 
         if 500 <= response.status_code < 600 and attempt < retries:
             last_error = f"HTTP {response.status_code}: {response.text[:200]}"
@@ -322,9 +422,6 @@ def is_image_file(filepath: str) -> bool:
 def _caption_parse_ok(caption: str, label: str) -> Optional[bool]:
     """Return True if caption is valid JSON for a JSON-format prompt,
     False if not, or None if the label is not a JSON prompt.
-
-    Used to detect truncated model output (e.g. when max_tokens runs out
-    mid-string) so downstream consumers can skip bad records.
     """
     if label not in JSON_PROMPTS:
         return None
@@ -376,19 +473,28 @@ def process_single_image(image_path: str, prompt_text: str,
                          prompt_label: str = None,
                          model: str = DEFAULT_MODEL,
                          temp: float = TEMP,
-                         max_tokens: int = DEFAULT_MAX_TOKENS,
+                         max_tokens: Optional[int] = None,
                          fmt: str = "txt",
                          question: Optional[str] = None,
                          append_log: bool = True,
-                         log_path: str = CAPTION_LOG_PATH) -> str:
-    """Process a single image, append to /tmp/captions.txt if requested, and return caption."""
+                         log_path: str = CAPTION_LOG_PATH,
+                         auto_viz: bool = True,
+                         open_browser: bool = True) -> str:
+    """Process a single image, append to /tmp/captions.txt if requested, and return caption.
+
+    auto_viz / open_browser are passed through to caption_image_via_server —
+    see that function's docstring for the resolution rules.
+    """
     filename = Path(image_path).name
     label = prompt_label if prompt_label else DEFAULT_PROMPT_LABEL
 
     print(f"Processing: {filename}")
     caption = caption_image_via_server(image_path, prompt_text,
                                         model=model, temp=temp,
-                                        max_tokens=max_tokens)
+                                        max_tokens=max_tokens,
+                                        prompt_label=label,
+                                        auto_viz=auto_viz,
+                                        open_browser=open_browser)
 
     if append_log and log_path:
         append_caption_log(caption, image_path, label, question=question, log_path=log_path)
@@ -436,12 +542,18 @@ def process_directory(input_dir: str, prompt_text: str, output_path: str,
                       prompt_label: str = None,
                       model: str = DEFAULT_MODEL,
                       temp: float = TEMP,
-                      max_tokens: int = DEFAULT_MAX_TOKENS,
+                      max_tokens: Optional[int] = None,
                       fmt: str = "txt",
                       question: Optional[str] = None,
                       append_log: bool = True,
-                      log_path: str = CAPTION_LOG_PATH) -> Tuple[int, int]:
-    """Process all images in a directory"""
+                      log_path: str = CAPTION_LOG_PATH,
+                      auto_viz: bool = False) -> Tuple[int, int]:
+    """Process all images in a directory.
+
+    Batch mode: auto_viz defaults False so we don't generate one HTML
+    per image in a large directory. Callers wanting per-image viz can
+    pass auto_viz=True explicitly.
+    """
     label = prompt_label if prompt_label else DEFAULT_PROMPT_LABEL
 
     print(f"Scanning for images in: {input_dir}")
@@ -475,7 +587,10 @@ def process_directory(input_dir: str, prompt_text: str, output_path: str,
 
             caption = caption_image_via_server(image_path, prompt_text,
                                                 model=model, temp=temp,
-                                                max_tokens=max_tokens)
+                                                max_tokens=max_tokens,
+                                                prompt_label=label,
+                                                auto_viz=auto_viz,
+                                                open_browser=False)
 
             if append_log and log_path:
                 append_caption_log(caption, image_path, label, question=question, log_path=log_path)
@@ -585,7 +700,9 @@ def main():
     parser.add_argument('--temperature', '-t', type=float, default=TEMP,
                         help=f'Sampling temperature (default: {TEMP})')
     parser.add_argument('--max-tokens', '-n', type=int, default=None,
-                        help=f'Maximum tokens to generate (default: {DEFAULT_MAX_TOKENS})')
+                        help=f'Maximum tokens to generate. If omitted, auto-resolved '
+                             f'from prompt label ({JSON_MAX_TOKENS} for JSON prompts, '
+                             f'{DEFAULT_MAX_TOKENS} otherwise).')
 
     args = parser.parse_args()
 
@@ -593,7 +710,6 @@ def main():
         print(json.dumps(get_prompt_metadata(), ensure_ascii=False))
         return 0
 
-    max_tokens = args.max_tokens if args.max_tokens is not None else DEFAULT_MAX_TOKENS
     append_log = not args.no_log
 
     if args.status:
@@ -622,6 +738,8 @@ def main():
         word_instruction = f" Keep your response under {args.word_limit} words."
         prompt_text = f"{prompt_text}{word_instruction}"
 
+    max_tokens = resolve_max_tokens(prompt_label, prompt_text, args.max_tokens)
+
     targets = resolve_targets(args.files, args.input_path)
 
     if not targets:
@@ -639,6 +757,7 @@ def main():
             return 1
 
     if len(resolved_targets) > 1:
+        # Multi-file: batch-like, no per-file browser open.
         for single_path in resolved_targets:
             if not (os.path.isfile(single_path) and is_image_file(single_path)):
                 print(f"ERROR: Expected image file when passing multiple inputs, got: {single_path}")
@@ -657,7 +776,8 @@ def main():
                 single_path, prompt_text, out_path, args.print_only,
                 prompt_label, args.model, args.temperature,
                 max_tokens, args.output_format,
-                question=args.question, append_log=append_log, log_path=args.log_file
+                question=args.question, append_log=append_log, log_path=args.log_file,
+                auto_viz=False, open_browser=False
             )
         return 0
 
@@ -697,7 +817,8 @@ def main():
             input_path, prompt_text, output_path, args.print_only,
             prompt_label, args.model, args.temperature,
             max_tokens, args.output_format,
-            question=args.question, append_log=append_log, log_path=args.log_file
+            question=args.question, append_log=append_log, log_path=args.log_file,
+            auto_viz=True, open_browser=True
         )
     else:
         if not os.path.isdir(input_path):
@@ -718,7 +839,8 @@ def main():
             input_path, prompt_text, output_path,
             prompt_label, args.model, args.temperature,
             max_tokens, args.output_format,
-            question=args.question, append_log=append_log, log_path=args.log_file
+            question=args.question, append_log=append_log, log_path=args.log_file,
+            auto_viz=False
         )
 
         print("\n" + "=" * 50)

@@ -8,7 +8,8 @@ Usage:
 The schema is auto-discovered: every top-level array whose items contain
 a `bbox` field gets rendered. Works for any prompt that emits a `bbox`-
 based schema — Layout JSON, Text Placement, Manga Panels, Faces, Text
-Blobs, and any future prompt you add — with no edits to this file.
+Blobs, Content Bounds, and any future prompt you add — with no edits to
+this file.
 
 The `--layout` flag is legacy (originally for Layout JSON) and now
 accepts any caption JSON output. `--json` is an alias.
@@ -22,18 +23,24 @@ Opportunistic visual features (activate when the field is present):
     "avoid"                 -> red hatched (dashed border + diagonal fill)
   parent_id / parent_panel  -> parent drawn first, child on top (z-order)
   reading_order             -> "#N" prefix in the label
-  document.reading_direction, eye_path, face_count,
-  color_mode, page_notes, notes  -> shown in the header
+  document.reading_direction, eye_path, face_count, text_blob_count,
+  color_mode, primary_language, page_notes, notes
+                            -> shown in the header
 
-Interactive:
-  * Hover a box: browser tooltip shows the descriptive field, a ⧉ copy
-    icon appears in the top-right corner of the box.
-  * Click a box: copies its data-copy string to the clipboard (the
-    `text` field if present — bubble transcriptions, dialogue — else
-    the tooltip), shows a toast at the bottom, briefly highlights the
-    box in green.
-  * .avoid zones show the tooltip on hover but are NOT clickable (they
-    are informational markers, not text to copy).
+Interactive (click behavior):
+  * Box with a `text` field → click box body → copy text to clipboard.
+  * Box with NO `text` field → click box body → crop the region (download
+    PNG). This is the default for content_bounds, faces, text_placement,
+    manga_panels (panels/embedded_images), and non-text layout regions.
+  * Any box → click the ✂ button → crop the region, regardless of text.
+  * .avoid zones are informational only (not clickable).
+  * Hover → tooltip with descriptive field; ⧉ hint on copyable boxes;
+    ✂ button on boxes ≥ 0.5% of canvas.
+
+Crop is synchronous — canvas.toDataURL() → anchor.click() happens inside
+the user click handler with no awaits in between, so the download is
+never blocked by the browser's user-gesture policy. File lands in
+Downloads as <image_stem>_<region_id>.png.
 
 Default output filename uses the JSON's `schema_type` (or first array
 name if missing): <image_stem>_<schema>_viz.html.
@@ -54,7 +61,6 @@ from pathlib import Path
 # ------------------------------------------------------------------ presets
 
 PRESET_TYPE_COLORS = {
-    # layout types
     "title":        "#e11d48",
     "subtitle":     "#f97316",
     "body":         "#eab308",
@@ -71,15 +77,11 @@ PRESET_TYPE_COLORS = {
     "button":       "#fb923c",
     "cta":          "#fbbf24",
     "decorative":   "#94a3b8",
-
-    # text placement roles
     "headline":     "#e11d48",
     "subheadline":  "#f97316",
     "tagline":      "#a855f7",
     "credit":       "#94a3b8",
     "pull_quote":   "#06b6d4",
-
-    # manga panel kinds
     "regular":      "#3b82f6",
     "spillover":    "#06b6d4",
     "flashback":    "#f59e0b",
@@ -93,8 +95,6 @@ PRESET_TYPE_COLORS = {
     "footnote":     "#94a3b8",
     "chapter_title":"#ec4899",
     "page_number":  "#64748b",
-
-    # manga embedded image kinds
     "phone_screen":     "#ec4899",
     "tv_screen":        "#06b6d4",
     "mirror":           "#a855f7",
@@ -105,8 +105,6 @@ PRESET_TYPE_COLORS = {
     "social_media_ui":  "#ec4899",
     "flashback_frame":  "#f59e0b",
     "inset_frame":      "#8b5cf6",
-
-    # face source / angle
     "direct":       "#3b82f6",
     "reflection":   "#a855f7",
     "displayed":    "#ec4899",
@@ -114,19 +112,27 @@ PRESET_TYPE_COLORS = {
     "three_quarter":"#06b6d4",
     "profile":      "#8b5cf6",
     "back":         "#64748b",
-
-    # text_blobs kinds
     "label":        "#f97316",
     "sign":         "#3b82f6",
     "watermark":    "#64748b",
     "subtitle":     "#22c55e",
     "ui_text":      "#ec4899",
     "handwriting":  "#a855f7",
-
-    # avoid zones (overridden by .avoid CSS class in HTML; used in legend)
+    "content":      "#22c55e",
+    "empty":        "#64748b",
+    "letterbox":    "#64748b",
+    "pillarbox":    "#64748b",
+    "white_margin": "#94a3b8",
+    "black_bar":    "#475569",
+    "solid_color":  "#64748b",
+    "transparent":  "#94a3b8",
+    "scan_edge":    "#94a3b8",
+    "frame":        "#f59e0b",
+    "composition_border": "#f59e0b",
+    "vignette":     "#64748b",
+    "background":   "#64748b",
+    "shadow":       "#475569",
     "avoid":        "#ef4444",
-
-    # generic
     "unknown":      "#64748b",
     "other":        "#64748b",
 }
@@ -143,6 +149,11 @@ PREVIEW_TEXT = {
 }
 
 _PREVIEW_SIZE = {"large": 15, "medium": 11, "small": 9, "tiny": 7}
+
+# Minimum normalized area (in 0-1000² units; canvas = 1,000,000) for a
+# box to show a ✂ button. Click-to-crop works regardless of size when
+# there's no text — the button is only about visual discoverability.
+_CROP_BTN_MIN_AREA = 5000  # 0.5% of canvas
 
 
 # ------------------------------------------------------------------ helpers
@@ -363,24 +374,30 @@ def _build_tooltip(item: dict) -> str:
     if face_parts:
         return " | ".join(face_parts)
 
+    cb_parts = []
+    for field in ("edge", "kind", "color", "uniform"):
+        v = item.get(field)
+        if v is None or v == "" or isinstance(v, (dict, list)):
+            continue
+        cb_parts.append(f"{field}={v}")
+    if cb_parts:
+        return " | ".join(cb_parts)
+
     return ""
 
 
 def _build_copy_text(item: dict) -> str:
-    """Return the string copied on click.
+    """Return the string copied on click. Empty if there's no text.
 
-    Prefers the `text` field (bubble transcriptions, dialogue, captions,
-    etc.) because that's the most useful content to paste somewhere.
-    Falls back to `_build_tooltip` when no `text` field is present
-    (e.g. regions, faces, panels without dialogue).
-
-    Newlines are preserved verbatim — the model's `\n` line breaks in
-    speech bubbles survive into the clipboard.
+    Only the `text` field is copyable. When absent or empty, the click
+    on the box body triggers a crop instead. Tooltip fallback (which
+    produced useless strings like "kind=content | uniform=True") was
+    removed on purpose.
     """
     t = item.get("text")
     if isinstance(t, str) and t.strip():
         return t
-    return _build_tooltip(item)
+    return ""
 
 
 def _draw_order(items: list[dict]) -> list[dict]:
@@ -476,6 +493,7 @@ def _render_html(image_path: Path, layout: dict, out_path: Path) -> None:
 
             label = _build_label(arr_name, item, idx)
             tooltip = _build_tooltip(item)
+            rid = _pick_id(arr_name, item, idx)
 
             label_transform = "translateY(0)" if y1 < 40 else "translateY(-100%)"
 
@@ -500,7 +518,6 @@ def _render_html(image_path: Path, layout: dict, out_path: Path) -> None:
                 )
                 continue
 
-            # Copyable text — only for .box elements (avoid zones excluded)
             copy_text = _build_copy_text(item)
             copy_attr = (
                 f' data-copy="{esc(copy_text)}"' if copy_text else ''
@@ -528,14 +545,22 @@ def _render_html(image_path: Path, layout: dict, out_path: Path) -> None:
             else:
                 border_color = color_hex
 
+            area = (x2 - x1) * (y2 - y1)
+            crop_btn = ""
+            if area >= _CROP_BTN_MIN_AREA:
+                crop_btn = '<button class="crop-btn" title="Crop this region">✂</button>'
+
             box_bits.append(
                 f'<div class="box{copyable_class}"{copy_attr} '
+                f'data-region="{esc(rid)}" '
+                f'data-bbox="{x1},{y1},{x2},{y2}" '
                 f'style="{pos_style};border-color:{border_color}" '
                 f'title="{esc(tooltip)}">'
                 f'<span class="lbl" '
                 f'style="color:{color_hex};transform:{label_transform}">'
                 f'{esc(label)}{scrim_badge}</span>'
                 f'{preview_html}'
+                f'{crop_btn}'
                 f'</div>'
             )
 
@@ -556,6 +581,7 @@ def _render_html(image_path: Path, layout: dict, out_path: Path) -> None:
         eyepath_html = f'<p class="eyepath">👁 {esc(eye_path)}</p>'
 
     raw_json = esc(json.dumps(layout, ensure_ascii=False, indent=2))
+    image_stem_js = json.dumps(image_path.stem)
 
     html = f"""<!doctype html>
 <html lang="en">
@@ -610,7 +636,7 @@ def _render_html(image_path: Path, layout: dict, out_path: Path) -> None:
     pointer-events: none;
   }}
 
-  /* Copy affordance — visible on hover for copyable boxes only */
+  /* Copy affordance — visible on hover for copyable boxes */
   .box.copyable:hover::after {{
     content: '⧉';
     position: absolute;
@@ -624,9 +650,34 @@ def _render_html(image_path: Path, layout: dict, out_path: Path) -> None:
     pointer-events: none;
     font-weight: 700;
   }}
-  .box.copied {{
-    animation: pulse 0.45s ease;
+
+  /* Crop button — real clickable target, bottom-right, on hover */
+  .crop-btn {{
+    position: absolute;
+    bottom: 0; right: 0;
+    background: rgba(15,23,42,0.94);
+    color: #fbbf24;
+    border: none;
+    padding: 3px 8px;
+    font-size: 14px;
+    line-height: 1;
+    cursor: pointer;
+    opacity: 0;
+    transition: opacity 0.1s, background 0.1s, color 0.1s;
+    border-radius: 3px 0 3px 0;
+    font-weight: 700;
+    font-family: inherit;
+    z-index: 5;
   }}
+  .box:hover .crop-btn,
+  .crop-btn:focus,
+  .crop-btn:hover {{ opacity: 1; }}
+  .crop-btn:hover {{
+    background: rgba(15,23,42,1);
+    color: #f59e0b;
+  }}
+
+  .box.copied, .box.saved {{ animation: pulse 0.45s ease; }}
   @keyframes pulse {{
     0%   {{ background: rgba(34,197,94,0.55); }}
     100% {{ background: rgba(255,255,255,0.03); }}
@@ -649,7 +700,6 @@ def _render_html(image_path: Path, layout: dict, out_path: Path) -> None:
     border-radius: 3px; white-space: nowrap;
   }}
 
-  /* Copy toast */
   #toast {{
     position: fixed;
     left: 50%; bottom: 24px;
@@ -689,7 +739,7 @@ def _render_html(image_path: Path, layout: dict, out_path: Path) -> None:
 {eyepath_html}
 {extras_html}
 <div class="legend">{legend_html}</div>
-<p class="hint">💡 Click any box to copy its text. Hover for a tooltip.</p>
+<p class="hint">💡 Click a box to copy text if it has any, otherwise to crop the region. Click ✂ to always crop. Hover for a tooltip.</p>
 <div class="viz">
   <img alt="" src="data:{mime};base64,{b64}">
   {''.join(box_bits)}
@@ -700,6 +750,8 @@ def _render_html(image_path: Path, layout: dict, out_path: Path) -> None:
 </details>
 <div id="toast"></div>
 <script>
+var IMAGE_STEM = {image_stem_js};
+
 (function () {{
   const toast = document.getElementById('toast');
   let toastTimer = null;
@@ -709,17 +761,18 @@ def _render_html(image_path: Path, layout: dict, out_path: Path) -> None:
     toast.textContent = msg;
     toast.classList.add('show');
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => toast.classList.remove('show'), 2200);
+    toastTimer = setTimeout(() => toast.classList.remove('show'), 2800);
   }}
 
-  async function copyText(text) {{
-    if (!text) return false;
-    try {{
-      if (navigator.clipboard && window.isSecureContext) {{
-        await navigator.clipboard.writeText(text);
-        return true;
-      }}
-    }} catch (e) {{ /* fall through to legacy path */ }}
+  function flashBox(box, cls) {{
+    if (!box) return;
+    box.classList.add(cls);
+    setTimeout(() => box.classList.remove(cls), 600);
+  }}
+
+  // ---- sync legacy copy (works on file:// where navigator.clipboard
+  //      is unavailable because it's not a secure context)
+  function legacyCopy(text) {{
     try {{
       const ta = document.createElement('textarea');
       ta.value = text;
@@ -737,22 +790,105 @@ def _render_html(image_path: Path, layout: dict, out_path: Path) -> None:
     }}
   }}
 
-  document.addEventListener('click', async (e) => {{
-    const el = e.target.closest('.box.copyable');
-    if (!el) return;
-    const text = el.dataset.copy;
-    if (!text) return;
-
-    const ok = await copyText(text);
-    if (!ok) {{
-      showToast('✗ Copy failed');
-      return;
+  // ---- copy text to clipboard. Called SYNCHRONOUSLY from the click
+  //      handler so the user gesture is preserved when we call
+  //      navigator.clipboard.writeText (which needs gesture context).
+  function copyTextToClipboard(text) {{
+    if (!text) return Promise.resolve(false);
+    if (navigator.clipboard && window.isSecureContext) {{
+      try {{
+        return navigator.clipboard.writeText(text).then(
+          () => true,
+          () => legacyCopy(text)
+        );
+      }} catch (e) {{
+        return Promise.resolve(legacyCopy(text));
+      }}
     }}
-    const flat = text.replace(/\\n/g, ' ⏎ ');
-    const preview = flat.length > 70 ? flat.slice(0, 67) + '…' : flat;
-    showToast('✓ Copied: ' + preview);
-    el.classList.add('copied');
-    setTimeout(() => el.classList.remove('copied'), 500);
+    return Promise.resolve(legacyCopy(text));
+  }}
+
+  // ---- synchronous crop download. No Promises, no awaits: everything
+  //      runs inside the click handler's user-gesture context, so the
+  //      browser's "must be user-initiated" policy for downloads is
+  //      satisfied. Uses canvas.toDataURL (synchronous) — NOT toBlob
+  //      which would break the gesture context.
+  function canvasCropSync(bbox, filename) {{
+    const img = document.querySelector('.viz img');
+    if (!img) throw new Error('no source image');
+    if (!img.complete) throw new Error('image not loaded yet');
+    const W = img.naturalWidth, H = img.naturalHeight;
+    if (!W || !H) throw new Error('image has no dimensions');
+    const [x1, y1, x2, y2] = bbox;
+    const px1 = Math.max(0, Math.round(x1 / 1000 * W));
+    const py1 = Math.max(0, Math.round(y1 / 1000 * H));
+    const px2 = Math.min(W, Math.round(x2 / 1000 * W));
+    const py2 = Math.min(H, Math.round(y2 / 1000 * H));
+    const w = px2 - px1, h = py2 - py1;
+    if (w <= 0 || h <= 0) throw new Error('empty bbox');
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(img, px1, py1, w, h, 0, 0, w, h);
+    const dataUrl = canvas.toDataURL('image/png');
+    const a = document.createElement('a');
+    a.href = dataUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    return {{ w: w, h: h }};
+  }}
+
+  function doCrop(box) {{
+    const bbox = box.dataset.bbox.split(',').map(Number);
+    const id = box.dataset.region || 'crop';
+    const filename = IMAGE_STEM + '_' + id + '.png';
+    try {{
+      const res = canvasCropSync(bbox, filename);
+      showToast('✓ Saved: ' + filename + ' (' + res.w + '×' + res.h + ')');
+      flashBox(box, 'saved');
+    }} catch (e) {{
+      showToast('✗ Crop failed: ' + (e && e.message ? e.message : 'unknown'));
+    }}
+  }}
+
+  // ---- click handler. NOT async — everything up to the gesture-needing
+  //      operations runs synchronously.
+  document.addEventListener('click', (e) => {{
+    // Explicit crop button — always crops.
+    const cropBtn = e.target.closest('.crop-btn');
+    if (cropBtn) {{
+      const box = cropBtn.closest('.box');
+      if (box) {{
+        doCrop(box);
+        return;
+      }}
+    }}
+
+    // Box body click.
+    const box = e.target.closest('.box');
+    if (!box) return;
+
+    const copyText = box.dataset.copy;
+    if (copyText) {{
+      // Has text — copy it.
+      copyTextToClipboard(copyText).then(ok => {{
+        if (!ok) {{
+          showToast('✗ Copy failed');
+          return;
+        }}
+        const flat = copyText.replace(/\\n/g, ' ⏎ ');
+        const preview = flat.length > 70 ? flat.slice(0, 67) + '…' : flat;
+        showToast('✓ Copied: ' + preview);
+        flashBox(box, 'copied');
+      }});
+    }} else {{
+      // No text — crop the region (default action for content_bounds,
+      // faces, text_placement, panels, and non-text layout regions).
+      doCrop(box);
+    }}
   }});
 }})();
 </script>
@@ -875,10 +1011,8 @@ def main():
         prog="caption_viz.py",
         description=(
             "Render any caption JSON output as an annotated image. "
-            "Every top-level array whose items have a bbox is rendered — "
-            "works for Layout JSON, Text Placement, Manga Panels, Faces, "
-            "Text Blobs, and any future prompt. Click any box to copy "
-            "its text."
+            "Every top-level array whose items have a bbox is rendered. "
+            "Click a box to copy text or crop the region."
         ),
     )
     p.add_argument("image", help="Source image path.")

@@ -5,21 +5,30 @@ caption_run.py — direct runner for the caption pipeline.
 Usage:
     python3 caption_run.py <image_path> --prompt <prompt_label> [options]
 
-    python3 caption_run.py photo.jpg --prompt "Layout JSON" > layout.json
+    python3 caption_run.py photo.jpg --prompt "Layout JSON"
     python3 caption_run.py photo.jpg --prompt "Questionary" --question "what color is the hat?"
+    python3 caption_run.py photo.jpg --prompt "Layout JSON" --no-open
 
 Stdout:  the caption text, nothing else.
-Stderr:  only errors.
+Stderr:  diagnostics — including `viz: <html path>` for JSON prompts.
 Exit:    0 on success, 1 on failure (including JSON-parse failures
          for prompts whose output is expected to be JSON).
 
-For JSON-output prompts (e.g. "Layout JSON"):
-  * max_tokens is auto-bumped to JSON_MAX_TOKENS (8192) so the
-    response won't truncate mid-string,
-  * the caption is JSON-parsed before printing — a truncated answer
-    exits 1 with a hint instead of dumping garbage to stdout.
+Token budget for JSON prompts is auto-resolved by
+caption_server.resolve_max_tokens — 8192 for JSON prompts, 300
+otherwise. Any explicit --max-tokens overrides the auto resolution.
+The same resolution applies to nautilus / browser callers that hit
+caption_server.caption_image_via_server directly.
 
-For everything else, caption_server's own defaults apply.
+Auto-viz is handled inside caption_server.caption_image_via_server:
+for JSON-output prompts, an annotated HTML is written next to the
+source image at <image_stem>_<schema_type>_viz.html and opened in the
+default browser. Use --no-open to suppress the browser popup (the
+HTML is still written).
+
+For JSON-output prompts the caption is also JSON-parsed before
+printing — a truncated answer exits 1 with a hint instead of dumping
+garbage to stdout.
 """
 
 import argparse
@@ -37,10 +46,10 @@ from caption_server import (   # noqa: E402
     get_prompt_metadata,
     DEFAULT_MODEL,
     DEFAULT_PROMPT_LABEL,
-    DEFAULT_MAX_TOKENS,
     TEMP,
     ERROR_SENTINEL,
     JSON_PROMPTS,
+    resolve_max_tokens,
 )
 
 # ===== CONFIGURABLE SETTINGS =====
@@ -48,7 +57,6 @@ PROMPT_LABEL    = "Layout JSON"     # default when --prompt is omitted
 IMAGE_PATH      = "path/to/image.png"  # default when image arg is omitted
 MODEL           = DEFAULT_MODEL
 TEMPERATURE     = TEMP
-JSON_MAX_TOKENS = 8192              # auto-applied for JSON-output prompts
 # =================================
 
 
@@ -73,8 +81,14 @@ def main():
                         help="Question text (required for Q&A prompts).")
     parser.add_argument("--model", "-m", default=MODEL)
     parser.add_argument("--max-tokens", "-n", type=int, default=None,
-                        help="Override the auto token budget.")
+                        help="Explicit token budget. If omitted, auto-resolved "
+                             "from the prompt label (8192 for JSON prompts, "
+                             "300 otherwise).")
     parser.add_argument("--temperature", "-t", type=float, default=TEMPERATURE)
+    parser.add_argument("--no-open", dest="no_open", action="store_true",
+                        help="Don't open the auto-generated viz HTML in the "
+                             "browser. The HTML is still written next to "
+                             "the image; only the browser popup is suppressed.")
     args = parser.parse_args()
 
     # -- Validate inputs before touching the server.
@@ -95,32 +109,33 @@ def main():
         eprint(f"error: prompt '{args.prompt_label}' requires --question")
         return 1
 
-    # -- Auto-pick token budget.
-    if args.max_tokens is not None:
-        max_tokens = args.max_tokens
-    elif is_json:
-        max_tokens = JSON_MAX_TOKENS
-    else:
-        max_tokens = DEFAULT_MAX_TOKENS
-
     prompt_text = get_prompt_text(args.prompt_label, question=args.question)
     if prompt_text is None:
         return 1
 
-    # -- Run.
+    max_tokens = resolve_max_tokens(args.prompt_label, prompt_text, args.max_tokens)
+
+    open_browser = not args.no_open
+
+    # -- Run. Auto-viz happens inside caption_image_via_server for JSON
+    # prompts on success; no explicit call needed here.
     caption = caption_image_via_server(
         args.image_path,
         prompt_text,
         model=args.model,
         temp=args.temperature,
         max_tokens=max_tokens,
+        prompt_label=args.prompt_label,
+        auto_viz=True,
+        open_browser=open_browser,
     )
 
     if caption.startswith(ERROR_SENTINEL):
         eprint(f"error: {caption[len(ERROR_SENTINEL):].strip()}")
         return 1
 
-    # -- Auto-validate JSON-output prompts.
+    # -- Local JSON validation for JSON prompts. Auto-viz already
+    # succeeded or failed silently inside caption_image_via_server.
     if is_json:
         try:
             json.loads(caption)

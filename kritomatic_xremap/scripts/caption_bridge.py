@@ -18,6 +18,7 @@ DEFAULT_CAPTION_LOG_PATH = "/tmp/captions.txt"
 # Missing labels in caption_server.py are skipped safely; duplicates are avoided.
 PREFERRED_PROMPTS: list[str] = [
     "Text Extractor",
+    "Layout JSON",
     "Questionary",
     "Text Extractor Translate English",
     "Text Extractor Translate Spanish",
@@ -243,3 +244,74 @@ def start_sway_focus_guard() -> tuple[threading.Event | None, threading.Thread |
 def stop_sway_focus_guard(stop_event: threading.Event | None) -> None:
     if stop_event is not None:
         stop_event.set()
+
+
+# ============================================
+# CAPTION + AUTO-VIZ ORCHESTRATOR
+# ============================================
+
+def caption_and_viz(
+    image_path: str,
+    prompt_label: str,
+    *,
+    question: str | None = None,
+    open_browser: bool = True,
+    append_log: bool = True,
+    model: str | None = None,
+    temperature: float | None = None,
+    max_tokens: int | None = None,
+) -> tuple[str, str | None]:
+    """Run a caption + auto-viz in one call.
+
+    Returns (caption_text, html_path_or_None).
+
+    Auto-viz happens inside caption_server.caption_image_via_server for
+    JSON-output prompts — this function captures the resulting HTML
+    path via the on_viz callback and returns it. The actual viz work
+    lives in caption_autoviz.viz_caption_json (called by caption_server).
+
+    Non-JSON prompts return (caption, None).
+
+    Raises RuntimeError if the caption itself fails. Viz failures are
+    warnings only and don't fail the whole call.
+    """
+    server = load_caption_server()
+
+    prompt_text = server.get_prompt_text(prompt_label, question=question)
+    if prompt_text is None:
+        raise ValueError(
+            f"Cannot resolve prompt '{prompt_label}' — "
+            f"maybe --question is required"
+        )
+
+    viz_paths: list[str] = []
+
+    def on_viz(p: str) -> None:
+        viz_paths.append(p)
+
+    caption = server.caption_image_via_server(
+        image_path,
+        prompt_text,
+        model=model if model is not None else server.DEFAULT_MODEL,
+        temp=temperature if temperature is not None else server.TEMP,
+        max_tokens=max_tokens,
+        prompt_label=prompt_label,
+        auto_viz=True,
+        open_browser=open_browser,
+        on_viz=on_viz,
+    )
+
+    if caption.startswith(server.ERROR_SENTINEL):
+        err = caption[len(server.ERROR_SENTINEL):].strip()
+        raise RuntimeError(f"caption failed: {err}")
+
+    if append_log:
+        try:
+            server.append_caption_log(
+                caption, image_path, prompt_label, question=question
+            )
+        except Exception as e:
+            print(f"WARNING: could not append to log: {e}", file=sys.stderr)
+
+    html_path = viz_paths[0] if viz_paths else None
+    return caption, html_path

@@ -26,7 +26,7 @@ PREFERRED_WORKFLOWS: list[str] = [
     "anima_input_turbo_lineart",
     "QWEN-Manga",
     "RMBG",
-    "SDXLStyle",
+    "qwen_image_edit",
 ]
 
 

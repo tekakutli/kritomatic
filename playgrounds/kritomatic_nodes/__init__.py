@@ -19,6 +19,10 @@ Nodes exposed:
                                 the `taggedimages` playground by tag
   * TaggedImageSink             (IMAGE) — push a single image into
                                 the `taggedimages` playground by tag
+  * TaggedTextProvider          (STRING) — pull a text from the
+                                `taggedtexts` playground by tag
+  * TaggedTextSink              (STRING) — push a text into the
+                                `taggedtexts` playground by tag
 
 HTTP routes registered on import:
   * POST /magi/crop_embed           (magi playground → ViT-MAE → 768-d)
@@ -35,6 +39,7 @@ Layout:
   multimask/                MultiAreaConditioning
   controlnets/              ControlNetsConditioning
   taggedimages/             TaggedImageProvider + TaggedImageSink
+  taggedtexts/              TaggedTextProvider + TaggedTextSink
   PixArt/                   drawatoon transformer port (unchanged)
   Magi/                     ViT-MAE crop embedder (feed for DrawatoonSetIP)
   kritomatic_workflows.py   HTTP route for saving UI workflows into repo
@@ -93,6 +98,24 @@ except Exception as _e:
     _TAGGED_IMAGE_PROVIDER = None
     _TAGGED_IMAGE_SINK = None
 
+# TaggedTextProvider and TaggedTextSink are leaf nodes, same
+# isolation policy as the image pair above.
+try:
+    from .taggedtexts import TaggedTextProvider, TaggedTextSink
+    _TAGGED_TEXT_PROVIDER = TaggedTextProvider
+    _TAGGED_TEXT_SINK = TaggedTextSink
+except Exception as _e:
+    import traceback
+    traceback.print_exc()
+    print(
+        f"[kritomatic_nodes] taggedtexts nodes not registered: {_e}\n"
+        f"  (rest of the pack still loaded; fix the error above and "
+        f"restart ComfyUI)",
+        file=sys.stderr, flush=True,
+    )
+    _TAGGED_TEXT_PROVIDER = None
+    _TAGGED_TEXT_SINK = None
+
 # Importing `kritomatic_workflows` registers
 # `POST /kritomatic/save_workflow` on the ComfyUI PromptServer as a
 # side effect (same pattern as `Magi.nodes`). No further action needed.
@@ -118,6 +141,10 @@ class KritomaticExtension(ComfyExtension):
             nodes.append(_TAGGED_IMAGE_PROVIDER)
         if _TAGGED_IMAGE_SINK is not None:
             nodes.append(_TAGGED_IMAGE_SINK)
+        if _TAGGED_TEXT_PROVIDER is not None:
+            nodes.append(_TAGGED_TEXT_PROVIDER)
+        if _TAGGED_TEXT_SINK is not None:
+            nodes.append(_TAGGED_TEXT_SINK)
         return nodes
 
 

@@ -7,12 +7,15 @@ Serves a grid-of-slots UI at http://127.0.0.1:<port>/ .
 Each slot is one "tag": a name + an image loaded from the local
 filesystem.  The `TaggedImageProvider` ComfyUI node picks a tag by
 name and pulls that tag's image at execution time from
-`/get_image_by_tag`.
+`/get_image_by_tag`.  The `TaggedImageSink` node pushes images under
+tags from a workflow.
 
-The playground is the source of truth for which tags exist and what
-image each one holds.  The node just says "give me tag X"; if X is
-not registered the playground records the miss (visible in the UI as
-a warning banner) and returns a failure.
+On startup, if a save file exists at
+`<repo>/data/taggedimages/state.json`, its contents are loaded into
+the server before the first HTTP request is served — the browser's
+initial `/state` call and any workflow node that runs against the
+playground both see the restored state automatically.  See
+`taggedimages_server.autoload_state_if_present`.
 """
 
 import os
@@ -55,6 +58,16 @@ def descriptor():
 
 
 def main():
+    # Auto-load the saved state file BEFORE the HTTP server starts.
+    # By the time any request lands — a browser tab's /state poll, a
+    # ComfyUI node's /get_image_by_tag, or /set_image_by_tag from a
+    # TaggedImageSink — the server already has the restored slots.
+    #
+    # No flag to disable this.  If the user wants an empty startup,
+    # rename or delete the save file at
+    # <repo>/data/taggedimages/state.json.
+    taggedimages_server.autoload_state_if_present()
+
     serve_playground(
         playground_id    = PLAYGROUND_ID,
         playground_name  = PLAYGROUND_NAME,

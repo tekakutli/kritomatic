@@ -21,6 +21,18 @@ Routes
     POST /load_state               Read the default file, rebuild state.
     POST /load_state_from_content  Rebuild from JSON the browser sent.
     POST /playground_reregister    single-shot re-register with daemon
+
+Startup autoload
+================
+
+`autoload_state_if_present()` is called by `taggedimages_playground.py`'s
+`main()` before the server starts serving.  It uses the same core
+(`_apply_state_data`) as `/load_state` — the file is read, parsed, and
+applied to `_state` + `_preprocessed` — so a browser tab's first
+`/state` poll and any ComfyUI node's first request both see the
+restored slots.  A missing file is the ordinary "first run" case and
+is logged at INFO; a corrupt file is logged and the playground starts
+empty (the user can still fix or delete the file and restart).
 """
 
 import base64
@@ -77,6 +89,9 @@ def _log(msg):
 # ---------------------------------------------------------------------------
 
 def _find_save_path():
+    """Walk up from this file looking for a `data/` directory.  The
+    save file lives at `<repo-root>/data/taggedimages/state.json`.
+    """
     p = Path(__file__).resolve().parent
     for _ in range(8):
         data_dir = p / "data"
@@ -251,15 +266,6 @@ def handle_version(_payload):
 # ---------------------------------------------------------------------------
 
 def _store_image_bytes(raw):
-    """Decode + validate + store a PNG-encoded image; return metadata
-    (hash, width, height) or raise on failure.
-
-    Caller passes the raw bytes (after base64 decode if needed).  We
-    re-parse with PIL to get dimensions — the client-supplied dims,
-    if any, are ignored so a buggy/malicious client cannot mislabel
-    an image.  The cache cap is respected via a while loop (not if)
-    so a load that pushes the cache above the cap recovers cleanly.
-    """
     pil = Image.open(BytesIO(raw))
     w, h = pil.size
     h_hex = hashlib.sha256(raw).hexdigest()[:16]
@@ -305,7 +311,7 @@ def handle_upload_image(payload):
 
 
 # ---------------------------------------------------------------------------
-#  /get_image_by_hash — lazy history thumbnail fetch
+#  /get_image_by_hash
 # ---------------------------------------------------------------------------
 
 def handle_get_image_by_hash(payload):
@@ -401,38 +407,6 @@ def handle_get_image_by_tag(payload):
 # ---------------------------------------------------------------------------
 
 def handle_set_image_by_tag(payload):
-    """Push an image to the playground under `tag`.
-
-    Two cases, one code path:
-
-      · Slot with this tag exists  → its image is replaced; the
-        previous image is pushed onto the slot's history (same
-        dedupe-and-cap rule the browser's upload path uses).  Slot
-        stays in its current position in the slots array.
-
-      · No slot with this tag      → new slot appended at the end
-        with this tag and image (empty history), same as the
-        browser's "+ Add slot" + upload.  `created: true` in the
-        response distinguishes the two.
-
-    The image bytes land in `_preprocessed` so subsequent
-    /get_image_by_tag pulls by this or another workflow see it,
-    until eviction or a server restart.  Unlike /upload_image,
-    which only stores bytes and leaves `_state` untouched (the
-    browser separately PUTs state), this endpoint does both in one
-    call — because the caller is a node, not a browser, and has no
-    second round trip to make.
-
-    Concurrency: `_preprocessed_lock` for the store, then
-    `_state_lock` for the state mutation.  Sequential — no lock is
-    held across both — so no deadlock with the other handlers, all
-    of which also acquire them one at a time.  A tiny window exists
-    where the bytes are in `_preprocessed` but not yet referenced by
-    `_state`; harmless because reads of `_preprocessed` are always
-    gated on `_state` (via the slot's image hash) except for the
-    /get_image_by_hash lookup, which is only ever called on hashes
-    the browser knows about (from /state).
-    """
     global _state, _version
 
     if not isinstance(payload, dict):
@@ -682,6 +656,55 @@ def _apply_state_data(data):
         "version":     new_version,
         "slots":       slots_response,
     }
+
+
+def autoload_state_if_present():
+    """Load the saved state file on startup, if present.
+
+    Called from `taggedimages_playground.py`'s `main()` BEFORE the
+    HTTP server starts.  By the time the first request lands — a
+    browser tab's `/state` poll, a ComfyUI node's `/get_image_by_tag`,
+    or a `TaggedImageSink`'s `/set_image_by_tag` — `_state` and
+    `_preprocessed` already hold the restored data.
+
+    Same core as `POST /load_state` (`_apply_state_data`), plus
+    `_save_lock` for consistency — nothing else is contending at
+    startup, but holding the lock makes autoload indistinguishable
+    from a manual Load from the state machine's perspective.
+
+    Returns True if the file existed and was loaded; False otherwise.
+    A missing file is the ordinary first-run case (logged at INFO).
+    A corrupt or unreadable file logs the reason and returns False —
+    the playground starts empty, and the user can still fix or delete
+    the file and restart.  Never raises — a broken save file must not
+    prevent the playground from starting.
+    """
+    path = _find_save_path()
+    if not path.is_file():
+        _log(f"autoload: no save file at {path}; starting empty")
+        return False
+
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as e:
+        _log(f"autoload: could not read {path}: {e}; starting empty")
+        return False
+
+    with _save_lock:
+        result = _apply_state_data(data)
+
+    if result.get("success"):
+        _log(
+            f"autoload: loaded {result['slot_count']} slot(s), "
+            f"{result['image_count']} image(s) from {path}"
+        )
+        return True
+
+    _log(
+        f"autoload: {path} could not be applied: "
+        f"{result.get('message', 'unknown')}; starting empty"
+    )
+    return False
 
 
 def handle_load_state(_payload):

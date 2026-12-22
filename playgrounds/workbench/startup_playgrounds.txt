@@ -1,4 +1,5 @@
 taggedimages
+taggedtexts
 workflows
 # interceptor
 # inpaint

@@ -34,6 +34,15 @@ from pathlib import Path
 from datetime import datetime
 from typing import List, Tuple, Optional
 
+# ------------------------------------------------------------
+# Ensure sibling `prompts/` package is importable whether this
+# file is executed directly (`python3 caption_server.py`) or
+# loaded dynamically via importlib from caption_bridge.py.
+# ------------------------------------------------------------
+_THIS_DIR = Path(__file__).resolve().parent
+if str(_THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(_THIS_DIR))
+
 # ============================================
 # CONFIGURATION (EDIT THESE)
 # ============================================
@@ -42,12 +51,21 @@ SERVER_URL  = "http://127.0.0.1:6006/v1/chat/completions"
 MODELS_URL  = "http://127.0.0.1:6006/v1/models"
 HEALTH_URL  = "http://127.0.0.1:6006/health"
 
-DEFAULT_MODEL = "qwen4-35b-a3b-unbound-vision"
+#DEFAULT_MODEL = "qwen4-35b-a3b-unbound-vision"
+DEFAULT_MODEL = "qwen4-35b-a3b-unbound-vision-nothink"
 CAPTION_LOG_PATH = "/tmp/captions.txt"
 
 # ============================================
 # PROMPT MAPPING - LONG TEXTS (YOU FILL THESE IN)
 # ============================================
+
+# Long prompts live in ./prompts/ so this file stays readable.
+# Any module in ./prompts/ that defines PROMPT_LABEL + PROMPT_TEXT is
+# auto-discovered and merged into PROMPTS below.  A module that also
+# declares PROMPT_IS_JSON = True contributes its label to JSON_PROMPTS
+# (used downstream for auto token-budget bumping and auto JSON
+# validation in caption_run.py).
+from prompts import PROMPT_REGISTRY, JSON_PROMPT_LABELS
 
 PROMPTS = {
     "Descriptive": "Write a long detailed description for this image.",
@@ -67,9 +85,21 @@ PROMPTS = {
     "Questionary": "You are a precise image Q&A system. Answer the user's question about this image with the minimum words necessary. Use only factual information visible in the image. If the answer is yes/no, respond with only 'yes' or 'no'. If asking for a quantity, respond with only the number. If asking for a color, object, or attribute, respond with only the name. If the requested information is not visible in the image, respond with 'not visible'. Do not add explanations, complete sentences, or any extra text. Do not describe the image. Answer only what was asked.",
     "Interpretation": "You are an analytical image Q&A system. Answer the user's question about this image with clear, direct statements. Use evidence visible in the image to support your answer. Provide brief explanations when helpful. Use complete but concise sentences. If the answer involves ambiguity or artistic interpretation, acknowledge it briefly. If the requested information is not visible, state 'not visible' and suggest what might be inferred. Answer the question directly before adding any explanation.",
     "LLM": "You are describing this image to another language model that cannot see it. Your goal is to convey enough visual and contextual information so the other LLM understands the scene as if it had seen it. Focus on: the relationship between any text present (speech bubbles, signs, labels) and the visual elements. Explain abstract situations, implied actions, emotional tone, narrative tension, and any subtext that can be inferred. Describe character expressions, body language, spatial relationships, and environmental details. Connect the dots between what is seen and what it means. Assume the other LLM is intelligent but blind to the image. Be thorough but concise. Use natural language.",
+    # Auto-discovered from ./prompts/*.py — each module must define
+    # PROMPT_LABEL (str) and PROMPT_TEXT (str).
+    **PROMPT_REGISTRY,
 }
 
 QUESTION_PROMPTS = {"Questionary", "Interpretation"}
+
+# Prompts whose expected output is a single JSON object.  Derived from
+# the `PROMPT_IS_JSON = True` marker in ./prompts/*.py — do NOT hardcode
+# labels here; drop a new prompt module into ./prompts/ and it will be
+# picked up automatically.
+#
+# Used by _caption_parse_ok() to detect truncated/invalid JSON downstream
+# and by format_output() to attach a `parse_ok` field in jsonl records.
+JSON_PROMPTS = set(JSON_PROMPT_LABELS)
 
 # ============================================
 # DEFAULT PROMPT - UNCOMMENT THE ONE YOU WANT
@@ -289,6 +319,24 @@ def is_image_file(filepath: str) -> bool:
     return any(filepath.lower().endswith(ext) for ext in EXTENSIONS)
 
 
+def _caption_parse_ok(caption: str, label: str) -> Optional[bool]:
+    """Return True if caption is valid JSON for a JSON-format prompt,
+    False if not, or None if the label is not a JSON prompt.
+
+    Used to detect truncated model output (e.g. when max_tokens runs out
+    mid-string) so downstream consumers can skip bad records.
+    """
+    if label not in JSON_PROMPTS:
+        return None
+    if caption.startswith(ERROR_SENTINEL):
+        return False
+    try:
+        json.loads(caption)
+        return True
+    except (ValueError, TypeError):
+        return False
+
+
 def format_output(caption: str, image_path: str, rel_path: str,
                   label: str, model: str, max_tokens: int,
                   fmt: str) -> str:
@@ -306,6 +354,11 @@ def format_output(caption: str, image_path: str, rel_path: str,
             "generated_at": datetime.now().isoformat(timespec="seconds"),
             "error": caption.startswith(ERROR_SENTINEL),
         }
+        parse_ok = _caption_parse_ok(caption, label)
+        if parse_ok is not None:
+            record["parse_ok"] = parse_ok
+            if parse_ok is False:
+                record["error"] = True
         return json.dumps(record, ensure_ascii=False) + "\n"
 
     return (
@@ -339,6 +392,10 @@ def process_single_image(image_path: str, prompt_text: str,
 
     if append_log and log_path:
         append_caption_log(caption, image_path, label, question=question, log_path=log_path)
+
+    if _caption_parse_ok(caption, label) is False:
+        print(f"⚠ JSON parse failed for label '{label}' — likely truncated; "
+              f"try higher --max-tokens", file=sys.stderr)
 
     if print_only:
         print("\n" + "=" * 50)
@@ -435,6 +492,9 @@ def process_directory(input_dir: str, prompt_text: str, output_path: str,
                 preview = caption[:60] + "..." if len(caption) > 60 else caption
                 preview = preview.replace('\n', ' ')
                 print(f"  ✓ {preview}")
+                if _caption_parse_ok(caption, label) is False:
+                    print(f"  ⚠ JSON parse failed for label '{label}' — likely truncated; "
+                          f"try higher --max-tokens", file=sys.stderr)
 
         if fmt == "txt":
             out.write("=" * 60 + "\n")

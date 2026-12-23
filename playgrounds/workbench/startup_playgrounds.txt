@@ -1,5 +1,6 @@
 taggedimages
 taggedtexts
+taggedloras
 workflows
 # interceptor
 # inpaint

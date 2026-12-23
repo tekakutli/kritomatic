@@ -621,7 +621,19 @@ function _toggleHistoryPopover(cell, histBtn, index) {
         closePopover();
     }
 
-    function onScroll() {
+    function onScroll(ev) {
+        // Ignore scroll events that originate inside the popover
+        // itself.  Without this guard, dragging the popover's own
+        // scrollbar (or wheeling over the entries) fires a scroll
+        // event which this capture-phase listener sees first, and
+        // closes the popover instantly.
+        //
+        // The guard also has to be safe for the shared `resize`
+        // listener below: on resize, ev.target is `window`, which
+        // is not a Node, so `pop.contains(window)` would throw.
+        // Checking `t.nodeType` filters that out.
+        const t = ev && ev.target;
+        if (t && t.nodeType && pop.contains(t)) return;
         closePopover();
     }
 

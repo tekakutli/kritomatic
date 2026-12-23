@@ -186,6 +186,11 @@ TG_CSS = r"""
     flex-wrap: wrap;
     gap: 4px;
     overflow-y: auto;
+    /* Stop wheel/touch scroll from chaining to the page once the
+       popover hits its top/bottom.  Without this, an over-scroll
+       fires a `scroll` event on the page, which the popover's
+       capture-phase listener sees and reacts to by closing. */
+    overscroll-behavior: contain;
   }
   .hist-popover::-webkit-scrollbar { width: 4px; }
   .hist-popover::-webkit-scrollbar-thumb {

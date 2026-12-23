@@ -204,6 +204,7 @@ kritomatic_xremap/scripts/comfy_workflow_to_api_converted/*
 kritomatic_xremap/scripts/comfy_workflow_ui/*
 data/taggedimages/state.json
 data/taggedtexts/state.json
+data/taggedloras/state.json
 
 # LOGS, TRASH
 data/controlnets/last_expansion.json

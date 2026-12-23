@@ -29,6 +29,7 @@ PLAYGROUND_PORTS: dict[str, int] = {
     "controlnets":  8779,
     "taggedimages": 8787,
     "taggedtexts":  8789,
+    "taggedloras":  8790,
     "workflows":    8788,
     "inpaint":      8774,
     "interceptor":  8775,

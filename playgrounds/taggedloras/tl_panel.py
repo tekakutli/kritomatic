@@ -1,27 +1,15 @@
 """Panel logic for the taggedloras playground.
 
-Slots are grouped by `tag`.  The UI has no per-slot tag input; instead:
-
-  · A section header per group shows the group's name (editable) and
-    its slot count.  Clicking the name enters rename mode — on commit,
-    every slot with the old tag is renamed in one operation.
-  · Each slot has a "wire to:" dropdown showing its current group and
-    letting the user reassign it to a different group or to "(unwired)".
-  · "+ Add slot" per section creates an unwired slot at the bottom.
-  · "+ Add group" at the top is redundant with the wire-to dropdown
-    (typing a new group name in any slot's dropdown creates it) — kept
-    as a discoverability affordance.
-  · Unwired slots (tag == "") are shown in their own section at the
-    bottom; the node ignores them.
-
-Everything else (history, save/load, autoload, version polling, drop
-handling, drag-to-copy) is unchanged from taggedtexts.
+Slots are grouped by `tag`.  Group rename propagates to all slots with
+that tag.  A "+ LoRA" button per slot opens a filterable picker of
+ComfyUI's LoRA list; clicking an entry replaces the textarea content
+with that LoRA's name.
 """
 
 TL_PANEL_JS = r"""
 import {
     fetchState, setState, saveState, exportState, loadState,
-    loadStateFromJson, version,
+    loadStateFromJson, version, listLoras, newState,
 } from "./tl_client.js";
 import { flashStatus } from "./pgkit/panel_core.js";
 
@@ -29,6 +17,7 @@ const SYNC_DEBOUNCE_MS   = 250;
 const VERSION_POLL_MS    = 2000;
 const DEFAULT_TAG_PREFIX = "group_";
 const HISTORY_MAX        = 12;
+const LORA_LIST_LIMIT    = 100;
 
 let _slots               = [];
 let _recentMissing       = [];
@@ -39,10 +28,13 @@ let _dragHighlightedCell = null;
 let _saveInProgress      = false;
 let _exportInProgress    = false;
 let _loadInProgress      = false;
+let _newInProgress       = false;
 let _refreshInProgress   = false;
 let _versionPollTimer    = null;
 let _groupEditInProgress = false;
 let _groupNameEditing    = null;
+let _loras               = [];
+let _loraFetchError      = null;
 
 /* ============================================================
    Install
@@ -51,6 +43,8 @@ let _groupNameEditing    = null;
 export async function installPanel() {
     document.getElementById("tlRefreshBtn")
         .addEventListener("click", refreshFromServer);
+    document.getElementById("tlNewStateBtn")
+        .addEventListener("click", newStateAction);
     document.getElementById("tlSaveBtn")
         .addEventListener("click", saveStateAction);
     document.getElementById("tlLoadBtn")
@@ -61,6 +55,10 @@ export async function installPanel() {
         .addEventListener("click", loadStateFromFileAction);
     document.getElementById("tlAddGroupBtn")
         .addEventListener("click", _addGroupAction);
+    const loraStatus = document.getElementById("tlLoraStatus");
+    if (loraStatus) {
+        loraStatus.addEventListener("click", _refreshLorasAction);
+    }
 
     const grid = document.getElementById("tlGrid");
     grid.addEventListener("click",  onGridClick);
@@ -95,19 +93,31 @@ async function refreshFromServer() {
     _refreshInProgress = true;
     try {
         flashStatus("Refreshing\u2026", "");
-        const data = await fetchState();
-        if (!data || !data.success) {
+        const [stateResp, loraResp] = await Promise.all([
+            fetchState(),
+            listLoras(),
+        ]);
+        if (!stateResp || !stateResp.success) {
             flashStatus(
                 "Refresh failed: "
-                + ((data && data.message) || "unknown"),
+                + ((stateResp && stateResp.message) || "unknown"),
                 "bad",
             );
             return;
         }
 
-        _applySlotsResponse(data.slots);
-        _recentMissing = data.recent_missing || [];
-        _version       = data.version || "";
+        _applySlotsResponse(stateResp.slots);
+        _recentMissing = stateResp.recent_missing || [];
+        _version       = stateResp.version || "";
+
+        if (loraResp && loraResp.success) {
+            _loras = loraResp.loras || [];
+            _loraFetchError = null;
+        } else {
+            _loras = [];
+            _loraFetchError = (loraResp && loraResp.message) || "unknown";
+        }
+        _renderLoraStatus();
 
         render();
         flashStatus("Loaded " + _slots.length + " slot(s)", "ok");
@@ -118,6 +128,42 @@ async function refreshFromServer() {
         );
     } finally {
         _refreshInProgress = false;
+    }
+}
+
+async function _refreshLorasAction(ev) {
+    if (ev) ev.stopPropagation();
+    const el = document.getElementById("tlLoraStatus");
+    if (el) {
+        el.textContent = "LoRAs: refreshing\u2026";
+        el.className = "tl-lora-status";
+    }
+    const resp = await listLoras();
+    if (resp && resp.success) {
+        _loras = resp.loras || [];
+        _loraFetchError = null;
+    } else {
+        _loras = [];
+        _loraFetchError = (resp && resp.message) || "unknown";
+    }
+    _renderLoraStatus();
+    render();
+}
+
+function _renderLoraStatus() {
+    const el = document.getElementById("tlLoraStatus");
+    if (!el) return;
+    if (_loraFetchError) {
+        el.className = "tl-lora-status bad";
+        el.textContent = "LoRAs: unavailable \u2014 " + _loraFetchError
+            + " (click to retry)";
+        el.title = "ComfyUI at the configured URL is not reachable. "
+            + "Start ComfyUI, then click here to retry.";
+    } else {
+        el.className = "tl-lora-status ok";
+        el.textContent = "LoRAs: " + _loras.length
+            + " available (click to refresh)";
+        el.title = "Click to refresh the LoRA list from ComfyUI.";
     }
 }
 
@@ -132,6 +178,7 @@ function _isEditingSomething() {
     if (el.tagName === "TEXTAREA" && el.closest(".tag-cell")) return true;
     if (el.classList && el.classList.contains("wire-select")) return true;
     if (el.classList && el.classList.contains("group-name-edit")) return true;
+    if (el.classList && el.classList.contains("tl-lora-filter")) return true;
     return false;
 }
 
@@ -142,12 +189,14 @@ function _startVersionPolling() {
 
 async function _pollVersion() {
     if (document.hidden) return;
-    if (_saveInProgress || _exportInProgress || _loadInProgress) return;
+    if (_saveInProgress || _exportInProgress || _loadInProgress
+        || _newInProgress) return;
     if (_refreshInProgress) return;
     if (_syncTimer) return;
     if (_isEditingSomething()) return;
     if (_snapshotJson() !== _lastSyncedJson) return;
     if (document.querySelector(".tl-hist-popover")) return;
+    if (document.querySelector(".tl-lora-popover")) return;
 
     try {
         const resp = await version();
@@ -268,8 +317,42 @@ function _beginGroupRename(oldName, nameBtn) {
 }
 
 /* ============================================================
-   Save / export / load
+   Save / export / load / new state
    ============================================================ */
+
+async function newStateAction() {
+    if (_newInProgress) return;
+    if (!confirm(
+        "Clear all slots?\n\n"
+        + "This empties the current working state.  The save file "
+        + "on disk is not touched — Save state overwrites it, "
+        + "Load state restores it."
+    )) {
+        return;
+    }
+    _newInProgress = true;
+    flashStatus("Clearing state\u2026", "");
+    try {
+        const resp = await newState();
+        if (!resp || !resp.success) {
+            flashStatus(
+                "New state failed: "
+                + ((resp && resp.message) || "unknown"),
+                "bad",
+            );
+            return;
+        }
+        _applySlotsResponse([]);
+        _recentMissing = [];
+        if (resp.version) _version = resp.version;
+        render();
+        flashStatus("Cleared state", "ok");
+    } catch (e) {
+        flashStatus("New state failed: " + (e && e.message || e), "bad");
+    } finally {
+        _newInProgress = false;
+    }
+}
 
 async function saveStateAction() {
     if (_saveInProgress) return;
@@ -460,18 +543,8 @@ function _pushTextHistory(slot, text) {
     }
 }
 
-function _slotSig(slot) {
-    const hist = slot.history || [];
-    return [
-        slot.tag || "",
-        slot.text || "",
-        hist.length,
-        hist.length > 0 ? hist[0].text : "",
-    ].join("\u0001");
-}
-
 /* ============================================================
-   Rendering — diff-based, grouped by tag
+   Rendering
    ============================================================ */
 
 function _renderWarn() {
@@ -496,8 +569,6 @@ function render() {
 
     _renderWarn();
 
-    /* Build per-group lists.  Slots within a group keep their
-       original order (index order in `_slots`). */
     const groups = _computeGroups();
     const buckets = new Map();
     for (const g of groups) buckets.set(g, []);
@@ -535,7 +606,7 @@ function _makeGroupSection(name, items) {
     nameBtn.type = "button";
     nameBtn.className = "group-name";
     nameBtn.textContent = name;
-    nameBtn.title = "Click to rename — updates all " + items.length
+    nameBtn.title = "Click to rename \u2014 updates all " + items.length
         + " slot(s) in this group";
     nameBtn.addEventListener("click", () => {
         _beginGroupRename(name, nameBtn);
@@ -596,7 +667,7 @@ function _makeUnwiredSection(items) {
 
     const hint = document.createElement("span");
     hint.className = "group-hint";
-    hint.textContent = "— no node pulls from these until wired";
+    hint.textContent = "\u2014 no node pulls from these until wired";
     header.appendChild(hint);
 
     section.appendChild(header);
@@ -684,6 +755,21 @@ function makeCell(slot, index) {
     loadBtn.dataset.action = "load";
     actions.appendChild(loadBtn);
 
+    const loraBtn = document.createElement("button");
+    loraBtn.type = "button";
+    loraBtn.className = "lora-btn";
+    loraBtn.textContent = "+ LoRA";
+    loraBtn.dataset.action = "add-lora";
+    loraBtn.disabled = _loras.length === 0;
+    loraBtn.title = _loras.length > 0
+        ? "Pick a LoRA from the " + _loras.length
+          + " available (replaces textarea content)"
+        : (_loraFetchError
+            ? "LoRAs not available \u2014 click the LoRAs status "
+              + "above to retry"
+            : "Loading LoRA list\u2026");
+    actions.appendChild(loraBtn);
+
     const histBtn = document.createElement("button");
     histBtn.type = "button";
     histBtn.className = "hist-btn";
@@ -743,6 +829,8 @@ function onGridClick(ev) {
         _handleLoadTextFile(idx);
     } else if (action === "history") {
         _toggleHistoryPopover(cell, btn, idx);
+    } else if (action === "add-lora") {
+        _openLoraPicker(cell, idx);
     }
 }
 
@@ -792,7 +880,178 @@ function onGridFocusOut(ev) {
 }
 
 /* ============================================================
-   History popover (unchanged shape from taggedtexts)
+   LoRA picker
+   ============================================================
+   _replaceLoraInSlot takes the cell element directly rather than
+   looking it up through an index array.  taggedloras' render() is a
+   full innerHTML rebuild every time (no _cellEls diffing like
+   taggedtexts has), so there is no cell cache to look up from —
+   passing the cell around avoids the temptation and the bug class.
+
+   Semantics: clicking a LoRA entry REPLACES the textarea content
+   with that LoRA's name.
+   ============================================================ */
+
+function _replaceLoraInSlot(cell, index, name) {
+    const slot = _slots[index];
+    if (!slot) return;
+    slot.text = name;
+    scheduleSync();
+    if (cell) {
+        const ta = cell.querySelector(".text-area");
+        if (ta) {
+            ta.value = slot.text;
+            ta.scrollTop = 0;
+            ta.scrollLeft = 0;
+        }
+    }
+    flashStatus("Set " + name, "ok");
+}
+
+function _openLoraPicker(cell, index) {
+    /* Toggle: if a picker is already open on this cell, close it. */
+    const existing = cell.querySelector(".tl-lora-popover");
+    if (existing) {
+        existing.remove();
+        return;
+    }
+    document.querySelectorAll(".tl-lora-popover").forEach(p => p.remove());
+
+    if (_loras.length === 0) {
+        flashStatus(
+            "No LoRAs available \u2014 click the LoRAs status above to retry",
+            "warn",
+        );
+        return;
+    }
+
+    const pop = document.createElement("div");
+    pop.className = "tl-lora-popover";
+
+    const filterInput = document.createElement("input");
+    filterInput.type = "text";
+    filterInput.className = "tl-lora-filter";
+    filterInput.placeholder = "filter\u2026";
+    filterInput.autocomplete = "off";
+    filterInput.spellcheck = false;
+    pop.appendChild(filterInput);
+
+    const listEl = document.createElement("div");
+    listEl.className = "tl-lora-list";
+    pop.appendChild(listEl);
+
+    let visible = _loras.slice();
+
+    function renderList() {
+        listEl.innerHTML = "";
+        if (visible.length === 0) {
+            const empty = document.createElement("div");
+            empty.className = "tl-lora-empty";
+            empty.textContent = "no matches";
+            listEl.appendChild(empty);
+            return;
+        }
+        const toShow = visible.slice(0, LORA_LIST_LIMIT);
+        for (const name of toShow) {
+            const entry = document.createElement("button");
+            entry.type = "button";
+            entry.className = "tl-lora-entry";
+            entry.textContent = name;
+            entry.title = "Click to set textarea to this LoRA";
+            entry.addEventListener("click", () => {
+                _replaceLoraInSlot(cell, index, name);
+                filterInput.focus();
+            });
+            listEl.appendChild(entry);
+        }
+        if (visible.length > LORA_LIST_LIMIT) {
+            const more = document.createElement("div");
+            more.className = "tl-lora-empty";
+            more.textContent = "\u2026 " + (visible.length - LORA_LIST_LIMIT)
+                + " more \u2014 refine the filter";
+            listEl.appendChild(more);
+        }
+    }
+
+    filterInput.addEventListener("input", () => {
+        const q = filterInput.value.trim().toLowerCase();
+        if (!q) visible = _loras.slice();
+        else visible = _loras.filter(
+            l => l.toLowerCase().indexOf(q) !== -1
+        );
+        renderList();
+    });
+
+    filterInput.addEventListener("keydown", (ev) => {
+        if (ev.key === "Escape") {
+            ev.preventDefault();
+            closePopover();
+        }
+    });
+
+    renderList();
+
+    function closePopover() {
+        pop.remove();
+        document.removeEventListener("mousedown", onOutside, true);
+        window.removeEventListener("scroll", onScroll, true);
+        window.removeEventListener("resize", onScroll, true);
+    }
+
+    function onOutside(ev) {
+        if (pop.contains(ev.target)) return;
+        if (ev.target.closest
+            && ev.target.closest('[data-action="add-lora"]')) {
+            return;
+        }
+        closePopover();
+    }
+
+    function onScroll(ev) {
+        const t = ev && ev.target;
+        if (t && t.nodeType && pop.contains(t)) return;
+        closePopover();
+    }
+
+    /* Measure BEFORE appendChild — the popover is a flex child of
+       .tag-cell, so a static child would inflate the cell's height
+       and skew cellRect.bottom.  Same fix as the history popover. */
+    const cellRect = cell.getBoundingClientRect();
+
+    cell.appendChild(pop);
+
+    const maxPopH    = 340;
+    const spaceBelow = window.innerHeight - cellRect.bottom - 8;
+    const spaceAbove = cellRect.top - 8;
+    const openBelow  = spaceBelow >= maxPopH
+                       || spaceBelow >= spaceAbove;
+
+    pop.style.position = "fixed";
+    pop.style.width    = Math.max(cellRect.width, 280) + "px";
+    pop.style.left     = cellRect.left  + "px";
+    pop.style.zIndex   = "2147483000";
+
+    if (openBelow) {
+        pop.style.top       = (cellRect.bottom + 4) + "px";
+        pop.style.bottom    = "auto";
+        pop.style.maxHeight = Math.min(maxPopH, spaceBelow) + "px";
+    } else {
+        pop.style.top       = "auto";
+        pop.style.bottom    = (window.innerHeight - cellRect.top + 4) + "px";
+        pop.style.maxHeight = Math.min(maxPopH, spaceAbove) + "px";
+    }
+
+    setTimeout(() => filterInput.focus(), 0);
+
+    setTimeout(() => {
+        document.addEventListener("mousedown", onOutside, true);
+        window.addEventListener("scroll", onScroll, true);
+        window.addEventListener("resize", onScroll, true);
+    }, 0);
+}
+
+/* ============================================================
+   History popover (unchanged)
    ============================================================ */
 
 function _toggleHistoryPopover(cell, histBtn, index) {
@@ -830,16 +1089,6 @@ function _toggleHistoryPopover(cell, histBtn, index) {
     }
 
     function onScroll(ev) {
-        // Ignore scroll events that originate inside the popover
-        // itself.  Without this guard, dragging the popover's own
-        // scrollbar (or wheeling over the entries) fires a scroll
-        // event which this capture-phase listener sees first, and
-        // closes the popover instantly.
-        //
-        // The guard also has to be safe for the shared `resize`
-        // listener below: on resize, ev.target is `window`, which
-        // is not a Node, so `pop.contains(window)` would throw.
-        // Checking `t.nodeType` filters that out.
         const t = ev && ev.target;
         if (t && t.nodeType && pop.contains(t)) return;
         closePopover();

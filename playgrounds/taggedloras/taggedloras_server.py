@@ -16,14 +16,23 @@ Routes
                                    Concatenation of all slots with
                                    that tag, in slot order.
     POST /set_text_by_tag          {tag, text} -> {created}
-                                   Updates the first slot with that
-                                   tag, or creates one.  No node uses
-                                   this today; kept symmetric with
-                                   taggedtexts.
+    POST /list_loras               Proxy to ComfyUI's
+                                   /object_info/LoraLoader — returns
+                                   the lora_name enum so the browser
+                                   can offer a picker.  Cached for
+                                   30s.
     POST /save_state / /export_state / /load_state /
       /load_state_from_content      — store.handle_*
     POST /playground_reregister    single-shot re-register with daemon
 """
+
+import json
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
 
 from pgruntime.daemon_registry import reregister_handler
 from pgruntime.ports import port_for
@@ -38,9 +47,27 @@ LAYER_SLOTS = []
 
 HISTORY_MAX = 12
 
+_LORA_CACHE_TTL_S = 30.0
+_lora_cache_lock = threading.Lock()
+_lora_cache = {"value": None, "at": 0.0}
+
 
 def _log(msg):
     print(f"[taggedloras] {msg}", flush=True)
+
+
+# Try to pick up the same ComfyUI URL the workflow scripts use.
+_COMFYUI_URL_DEFAULT = "http://127.0.0.1:8188"
+try:
+    _SCRIPTS_DIR = (
+        Path(__file__).resolve().parents[2]
+        / "kritomatic_xremap" / "scripts"
+    )
+    if str(_SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(_SCRIPTS_DIR))
+    from comfy_server import COMFYUI_URL as _COMFYUI_URL_DEFAULT  # noqa: E402
+except Exception:
+    pass
 
 
 # ---------------------------------------------------------------------------
@@ -88,18 +115,6 @@ def autoload_state_if_present():
 # ---------------------------------------------------------------------------
 #  /get_text_by_tag — TaggedLoRAChain's intake
 # ---------------------------------------------------------------------------
-#
-# Slots can share a `tag`.  All slots with this tag contribute their
-# text, joined with `\n`, in their order in `_state["slots"]`.  The
-# node's parser skips blank lines, so a trailing newline in one slot's
-# text or an empty slot contributes no stray entries — the concat is
-# forgiving.
-#
-# Backward compat: with one slot per tag, this returns exactly that
-# slot's text.  With zero slots, behaves as before (missing-tag
-# recorded, success: false).  The only new case is two-or-more slots
-# with the same tag, where previously only the first would have been
-# served.
 
 def handle_get_text_by_tag(payload):
     if not isinstance(payload, dict):
@@ -131,8 +146,7 @@ def handle_get_text_by_tag(payload):
 
 
 # ---------------------------------------------------------------------------
-#  /set_text_by_tag — symmetric with taggedtexts; no node uses it today
-#  but the endpoint is here if a sink node is ever wanted.
+#  /set_text_by_tag
 # ---------------------------------------------------------------------------
 
 def _push_text_history(slot, text):
@@ -184,6 +198,101 @@ def handle_set_text_by_tag(payload):
 
 
 # ---------------------------------------------------------------------------
+#  /list_loras — proxy to ComfyUI's /object_info/LoraLoader
+# ---------------------------------------------------------------------------
+
+def _fetch_loras_from_comfy(comfy_url):
+    """Query ComfyUI's /object_info/LoraLoader and extract the lora_name
+    enum.  Returns (list_of_names, None) on success, or
+    (None, error_message) on failure.
+    """
+    url = comfy_url.rstrip("/") + "/object_info/LoraLoader"
+    req = urllib.request.Request(url)
+    with urllib.request.urlopen(req, timeout=5.0) as r:
+        data = json.loads(r.read())
+
+    try:
+        node = data.get("LoraLoader")
+        if not isinstance(node, dict):
+            return None, (
+                f"unexpected schema: no LoraLoader node in response "
+                f"(got keys {list(data.keys())[:5]})"
+            )
+        required = node.get("input", {}).get("required", {})
+        lora_entry = required.get("lora_name")
+        if not isinstance(lora_entry, list) or not lora_entry:
+            return None, (
+                "unexpected schema: no lora_name in "
+                "LoraLoader.input.required"
+            )
+        loras = lora_entry[0]
+        if not isinstance(loras, list):
+            return None, (
+                "unexpected schema: lora_name[0] is not a list "
+                f"(got {type(loras).__name__})"
+            )
+    except Exception as e:
+        return None, f"failed to parse ComfyUI response: {e}"
+
+    names = [str(x) for x in loras if isinstance(x, str)]
+    return names, None
+
+
+def handle_list_loras(payload):
+    """Return the list of LoRA names known to ComfyUI.
+
+    Proxies to `/object_info/LoraLoader` and extracts the
+    `lora_name` enum from the input schema.  Cached for
+    `_LORA_CACHE_TTL_S` seconds so opening/closing the picker
+    repeatedly does not hammer ComfyUI.
+
+    Accepts an optional `comfy_url` in the payload to override the
+    server default (handy for debugging or non-standard setups).
+    """
+    if not isinstance(payload, dict):
+        payload = {}
+    comfy_url = (
+        payload.get("comfy_url") or _COMFYUI_URL_DEFAULT
+    ).strip()
+    if not comfy_url:
+        return {"success": False, "message": "no ComfyUI URL configured"}
+
+    now = time.time()
+    with _lora_cache_lock:
+        cached = _lora_cache["value"]
+        cached_at = _lora_cache["at"]
+    if cached is not None and (now - cached_at) < _LORA_CACHE_TTL_S:
+        return {
+            "success": True,
+            "loras":   cached,
+            "count":   len(cached),
+            "cached":  True,
+        }
+
+    try:
+        loras, err = _fetch_loras_from_comfy(comfy_url)
+    except Exception as e:
+        return {
+            "success": False,
+            "message": f"failed to reach ComfyUI at {comfy_url}: {e}",
+        }
+
+    if err is not None:
+        return {"success": False, "message": err}
+
+    with _lora_cache_lock:
+        _lora_cache["value"] = loras
+        _lora_cache["at"] = now
+
+    _log(f"list_loras: {len(loras)} LoRA(s) from {comfy_url}")
+    return {
+        "success": True,
+        "loras":   loras,
+        "count":   len(loras),
+    }
+
+
+# ---------------------------------------------------------------------------
 #  Daemon registration + ROUTES
 # ---------------------------------------------------------------------------
 
@@ -196,8 +305,10 @@ handle_playground_reregister = reregister_handler(
 ROUTES = {
     "/state":                    store.handle_state,
     "/version":                  store.handle_version,
+    "/new_state":                store.handle_new_state,
     "/get_text_by_tag":          handle_get_text_by_tag,
     "/set_text_by_tag":          handle_set_text_by_tag,
+    "/list_loras":               handle_list_loras,
     "/save_state":               store.handle_save_state,
     "/export_state":             store.handle_export_state,
     "/load_state":               store.handle_load_state,

@@ -47,4 +47,12 @@ export function loadStateFromJson(jsonText, filename) {
 export function version() {
     return _post("/version", {});
 }
+
+export function listLoras() {
+    return _post("/list_loras", {});
+}
+
+export function newState() {
+    return _post("/new_state", {});
+}
 """

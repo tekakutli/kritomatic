@@ -3,7 +3,7 @@
 TT_PANEL_JS = r"""
 import {
     fetchState, setState, saveState, exportState, loadState,
-    loadStateFromJson, version,
+    loadStateFromJson, version, newState,
 } from "./tt_client.js";
 import { flashStatus } from "./pgkit/panel_core.js";
 
@@ -21,6 +21,7 @@ let _dragHighlightedCell = null;
 let _saveInProgress      = false;
 let _exportInProgress    = false;
 let _loadInProgress      = false;
+let _newInProgress       = false;
 let _refreshInProgress   = false;
 let _versionPollTimer    = null;
 
@@ -34,6 +35,8 @@ let _cellEls = [];
 export async function installPanel() {
     document.getElementById("ttRefreshBtn")
         .addEventListener("click", refreshFromServer);
+    document.getElementById("ttNewStateBtn")
+        .addEventListener("click", newStateAction);
     document.getElementById("ttSaveBtn")
         .addEventListener("click", saveStateAction);
     document.getElementById("ttLoadBtn")
@@ -105,10 +108,10 @@ async function refreshFromServer() {
    Version polling — auto-refresh on external state changes
    ============================================================
    Same guard rail as taggedimages: skip the poll when a sync is
-   pending, a save/load is in flight, or the user is mid-edit in a
-   textarea.  The mid-edit guard is essential for text — a refresh
-   arriving while the user is typing would silently discard their
-   unsaved keystrokes.
+   pending, a save/load/new-state is in flight, or the user is
+   mid-edit in a textarea.  The mid-edit guard is essential for
+   text — a refresh arriving while the user is typing would
+   silently discard their unsaved keystrokes.
    ============================================================ */
 
 function _isEditingTextarea() {
@@ -125,7 +128,8 @@ function _startVersionPolling() {
 
 async function _pollVersion() {
     if (document.hidden) return;
-    if (_saveInProgress || _exportInProgress || _loadInProgress) return;
+    if (_saveInProgress || _exportInProgress || _loadInProgress
+        || _newInProgress) return;
     if (_refreshInProgress) return;
     if (_syncTimer) return;
     if (_isEditingTextarea()) return;
@@ -142,8 +146,42 @@ async function _pollVersion() {
 }
 
 /* ============================================================
-   Save / export / load
+   Save / export / load / new state
    ============================================================ */
+
+async function newStateAction() {
+    if (_newInProgress) return;
+    if (!confirm(
+        "Clear all slots?\n\n"
+        + "This empties the current working state.  The save file "
+        + "on disk is not touched — Save state overwrites it, "
+        + "Load state restores it."
+    )) {
+        return;
+    }
+    _newInProgress = true;
+    flashStatus("Clearing state\u2026", "");
+    try {
+        const resp = await newState();
+        if (!resp || !resp.success) {
+            flashStatus(
+                "New state failed: "
+                + ((resp && resp.message) || "unknown"),
+                "bad",
+            );
+            return;
+        }
+        _applySlotsResponse([]);
+        _recentMissing = [];
+        if (resp.version) _version = resp.version;
+        render();
+        flashStatus("Cleared state", "ok");
+    } catch (e) {
+        flashStatus("New state failed: " + (e && e.message || e), "bad");
+    } finally {
+        _newInProgress = false;
+    }
+}
 
 async function saveStateAction() {
     if (_saveInProgress) return;

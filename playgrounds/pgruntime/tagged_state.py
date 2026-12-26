@@ -1,68 +1,26 @@
 """pgruntime.tagged_state — shared state store for "tagged" playgrounds.
 
 A "tagged" playground holds a list of {tag -> value} slots with per-slot
-history.  `taggedimages` and `taggedtexts` are the first two members; any
-future sibling that wants the same semantics (pasteboard, palette, prompt
-bank, …) can adopt this store and inherit:
+history.  `taggedimages`, `taggedtexts`, `taggedloras` are members; any
+future sibling that wants the same semantics can adopt this store.
 
-    · POST /state            get + set (`op:"set"` replaces the whole
-                             slot list)
-    · POST /version          a hash of the current state, for IS_CHANGED
-                             sweeps and for the browser's version poll
-    · POST /save_state / /export_state / /load_state /
-      /load_state_from_content  — save-file CRUD
-    · autoload()             — restore from the default save file at
-                             startup
-    · missing-tag tracker    — records tags a node asked for that
-                             aren't registered, so the browser can
-                             show a warning banner
+State machinery: state get/set, version, save/load, autoload,
+missing-tag tracker, and reset.
 
 Playground-specific bits stay in each playground:
 
-    · the shape of a slot (image vs text vs …) — provided via
+    · the shape of a slot — provided via
       `normalize_slots(slot_list) -> slot_list`
-    · extra top-level keys in the save file (e.g. images' `images`
-      map) — provided via `extra_save_payload(slots) -> dict`
-    · restoring anything extra on load (images: repopulate the
-      `_preprocessed` byte cache) — provided via
-      `extra_load_hook(save_data: dict) -> None`
-    · response-slot enrichment (images: add `dataUrl` to each image
-      entry from the byte cache) — provided via
-      `enrich_slots(slot_list) -> slot_list`
-    · extra response stats for save/export (images: `image_count`,
-      `missing_count`, a custom `message`) — provided via
-      `extra_save_stats(payload: dict) -> dict`
+    · extra top-level keys in the save file — `extra_save_payload(slots)`
+    · restoring anything extra on load (e.g. taggedimages' byte cache)
+      — `extra_load_hook(save_data: dict) -> None`
+    · response-slot enrichment — `enrich_slots(slot_list) -> slot_list`
+    · extra response stats for save/export — `extra_save_stats(payload)`
 
-The optional `enrich_slots` / `extra_save_payload` / `extra_load_hook`
-/ `extra_save_stats` callbacks can be omitted entirely — texts omits
-all four, images uses all four.
-
-`update_or_create_slot(tag, create, update)` is a convenience for the
-sink-style endpoints (TaggedImageSink / TaggedTextSink / future):
-"find the slot with this tag and mutate it, or append a new one" —
-atomic under the state lock, returns (created: bool, new_version: str).
-
-USAGE
-=====
-
-    store = TaggedStateStore(
-        save_subdir="myplayground",
-        normalize_slots=my_normalize,
-        # optional callbacks as needed
-    )
-    ROUTES = {
-        "/state":                   store.handle_state,
-        "/version":                 store.handle_version,
-        "/save_state":              store.handle_save_state,
-        "/export_state":            store.handle_export_state,
-        "/load_state":              store.handle_load_state,
-        "/load_state_from_content": store.handle_load_state_from_content,
-        # plus playground-specific endpoints
-    }
-
-    # In the playground's main():
-    store.autoload()
-    serve_playground(..., routes=ROUTES, ...)
+`reset()` uses the `extra_load_hook` with an empty dict to clear any
+playground-specific cache: for taggedimages, its `_preprocessed` map
+clears when given `{}` (nothing to iterate over after `clear()`).
+Playgrounds without an extra cache simply don't pass that hook.
 """
 from __future__ import annotations
 
@@ -231,6 +189,44 @@ class TaggedStateStore:
     def handle_version(self, _payload):
         with self._lock:
             return {"success": True, "version": self._version}
+
+    # ---- /new_state handler ----
+
+    def reset(self) -> dict:
+        """Clear the current state.
+
+        Sets `_state` to an empty slots list, recomputes `_version`,
+        clears the missing-tag tracker, and invokes the load hook with
+        an empty dict so playgrounds with extra caches (taggedimages'
+        `_preprocessed`) clear them too.  Playgrounds without an extra
+        cache leave the hook unset — nothing to clear.
+
+        The save file on disk is NOT touched.  A user who wants the
+        empty state to persist across restarts must click Save state
+        afterwards; Load state remains available as recovery.
+        """
+        if self._extra_load_hook is not None:
+            try:
+                self._extra_load_hook({})
+            except Exception as e:
+                self._log(f"reset: extra_load_hook failed: {e}")
+
+        new_state = {"slots": []}
+        new_version = self._compute_version(new_state)
+        with self._lock:
+            self._state = new_state
+            self._version = new_version
+        with self._recent_missing_lock:
+            self._recent_missing.clear()
+
+        self._log(f"state reset: empty v{new_version[:8]}")
+        return {
+            "success": True,
+            "version": new_version,
+        }
+
+    def handle_new_state(self, _payload):
+        return self.reset()
 
     # ---- save / export / load ----
 
@@ -415,18 +411,6 @@ class TaggedStateStore:
         create: Callable[[], dict],
         update: Callable[[dict], None],
     ) -> tuple:
-        """Find a slot by tag and mutate it, or append a new one.
-
-        Args:
-          tag: the tag to look for.
-          create: a zero-arg callable that returns a new slot dict
-            when the tag doesn't exist.
-          update: a callable that mutates an existing slot dict in
-            place.
-
-        Returns (created: bool, new_version: str).  Runs under the
-        state lock — atomic relative to other state operations.
-        """
         with self._lock:
             if self._state is None:
                 self._state = {"slots": []}

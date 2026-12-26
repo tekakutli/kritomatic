@@ -267,6 +267,10 @@ TT_BODY = r"""
           title="Re-fetch the current slot list from the server.">
     ↻ Refresh state
   </button>
+  <button id="ttNewStateBtn" class="accent-red" style="flex:1;"
+          title="Clear all slots.  The save file on disk is not touched — use Save state to overwrite it, or Load state to recover.">
+    New state
+  </button>
 </div>
 <div class="row tt-primary-actions" style="margin-bottom:4px;">
   <button id="ttSaveBtn" style="flex:1;"

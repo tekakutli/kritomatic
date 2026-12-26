@@ -172,6 +172,7 @@ handle_playground_reregister = reregister_handler(
 ROUTES = {
     "/state":                    store.handle_state,
     "/version":                  store.handle_version,
+    "/new_state":                store.handle_new_state,
     "/get_text_by_tag":          handle_get_text_by_tag,
     "/set_text_by_tag":          handle_set_text_by_tag,
     "/save_state":               store.handle_save_state,

@@ -40,6 +40,38 @@ TL_CSS = r"""
     background: rgba(220,230,242,0.03);
   }
 
+  /* ---- LoRA status line ---- */
+
+  .tl-lora-status {
+    padding: 5px 10px;
+    margin-bottom: 8px;
+    border-radius: 2px;
+    font-size: 10px;
+    letter-spacing: 0.04em;
+    border: 1px solid transparent;
+    cursor: pointer;
+    user-select: none;
+    transition: border-color 0.1s ease, background 0.1s ease;
+  }
+  .tl-lora-status.ok {
+    color: #00e5ff;
+    border-color: rgba(0,229,255,0.30);
+    background: rgba(0,229,255,0.04);
+  }
+  .tl-lora-status.ok:hover {
+    border-color: rgba(0,229,255,0.55);
+    background: rgba(0,229,255,0.08);
+  }
+  .tl-lora-status.bad {
+    color: #d48590;
+    border-color: rgba(212,133,144,0.40);
+    background: rgba(212,133,144,0.05);
+  }
+  .tl-lora-status.bad:hover {
+    border-color: rgba(212,133,144,0.70);
+    background: rgba(212,133,144,0.10);
+  }
+
   /* ---- Sections ---- */
 
   #tlGrid {
@@ -172,8 +204,6 @@ TL_CSS = r"""
     border-color: rgba(0,229,255,0.55);
   }
 
-  /* ---- Wire-to row (replaces the old tag input) ---- */
-
   .wire-row {
     display: flex;
     align-items: center;
@@ -222,8 +252,6 @@ TL_CSS = r"""
   .wire-select:hover:not(:focus) { border-color: #34445a; }
   .wire-select:focus { border-color: #00e5ff; }
 
-  /* ---- Textarea + actions (unchanged from taggedtexts) ---- */
-
   .tag-cell .text-area {
     width: 100%;
     height: 120px;
@@ -266,11 +294,13 @@ TL_CSS = r"""
   #ui .tag-cell .row-actions button[data-action="load"] {
     flex: 1 1 100%;
   }
+  #ui .tag-cell .row-actions button[data-action="add-lora"],
   #ui .tag-cell .row-actions .hist-btn,
   #ui .tag-cell .row-actions button[data-action="clear"] {
     flex: 1 1 0;
   }
-  #ui .tag-cell .row-actions .hist-btn:disabled {
+  #ui .tag-cell .row-actions .hist-btn:disabled,
+  #ui .tag-cell .row-actions button[data-action="add-lora"]:disabled {
     opacity: 0.28;
     cursor: not-allowed;
   }
@@ -287,9 +317,9 @@ TL_CSS = r"""
     color: #e8a0a8;
   }
 
-  /* ---- History popover ---- */
+  /* ---- LoRA picker popover ---- */
 
-  .tl-hist-popover {
+  .tl-lora-popover {
     box-sizing: border-box;
     z-index: 100;
     background: #0b1018;
@@ -305,6 +335,97 @@ TL_CSS = r"""
        popover hits its top/bottom.  Without this, an over-scroll
        fires a `scroll` event on the page, which the popover's
        capture-phase listener sees and reacts to by closing. */
+    overscroll-behavior: contain;
+  }
+  .tl-lora-popover::-webkit-scrollbar { width: 4px; }
+  .tl-lora-popover::-webkit-scrollbar-thumb {
+    background: #1e2836; border-radius: 2px;
+  }
+
+  .tl-lora-filter {
+    box-sizing: border-box;
+    width: 100%;
+    background: #0a0e14;
+    border: 1px solid #223040;
+    border-radius: 2px;
+    color: #dce6f2;
+    font-family: inherit;
+    font-size: 11px;
+    padding: 4px 8px;
+    outline: none;
+    flex: 0 0 auto;
+    transition: border-color 0.1s ease;
+  }
+  .tl-lora-filter::placeholder {
+    color: #5a6774;
+    font-style: italic;
+  }
+  .tl-lora-filter:focus { border-color: #00e5ff; }
+
+  .tl-lora-list {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    overflow-y: auto;
+    min-height: 0;
+    /* Same overscroll guard as the outer popover — the list itself
+       is a separate scroll container and its scroll events would
+       otherwise chain to the page at its limits. */
+    overscroll-behavior: contain;
+  }
+  .tl-lora-list::-webkit-scrollbar { width: 4px; }
+  .tl-lora-list::-webkit-scrollbar-thumb {
+    background: #1e2836; border-radius: 2px;
+  }
+
+  .tl-lora-entry {
+    display: block;
+    width: 100%;
+    box-sizing: border-box;
+    padding: 4px 8px;
+    border: 1px solid #223040;
+    background: #0a0e14;
+    color: #dce6f2;
+    border-radius: 2px;
+    cursor: pointer;
+    font-family: inherit;
+    font-size: 10px;
+    text-align: left;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    transition: border-color 0.1s ease, background 0.1s ease;
+    flex: 0 0 auto;
+  }
+  .tl-lora-entry:hover {
+    border-color: #00e5ff;
+    background: rgba(0,229,255,0.08);
+    color: #b8ecff;
+  }
+
+  .tl-lora-empty {
+    padding: 8px;
+    color: #5a6774;
+    font-size: 10px;
+    font-style: italic;
+    text-align: center;
+  }
+
+  /* ---- History popover ---- */
+
+  .tl-hist-popover {
+    box-sizing: border-box;
+    z-index: 100;
+    background: #0b1018;
+    border: 1px solid #223040;
+    border-radius: 3px;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.65);
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    overflow-y: auto;
+    /* Same overscroll guard as the LoRA picker. */
     overscroll-behavior: contain;
   }
   .tl-hist-popover::-webkit-scrollbar { width: 4px; }
@@ -358,10 +479,18 @@ TL_CSS = r"""
 
 TL_BODY = r"""
 <div id="tlWarn" class="tl-warn" hidden></div>
+<div id="tlLoraStatus" class="tl-lora-status"
+     title="Click to refresh the LoRA list from ComfyUI.">
+  LoRAs: loading…
+</div>
 <div class="row" style="margin-bottom:4px;">
   <button id="tlRefreshBtn" style="flex:1;"
           title="Re-fetch the current slot list from the server.">
     ↻ Refresh state
+  </button>
+  <button id="tlNewStateBtn" class="accent-red" style="flex:1;"
+          title="Clear all slots.  The save file on disk is not touched — use Save state to overwrite it, or Load state to recover.">
+    New state
   </button>
 </div>
 <div class="row tl-primary-actions" style="margin-bottom:4px;">

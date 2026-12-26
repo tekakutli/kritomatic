@@ -424,6 +424,7 @@ handle_playground_reregister = reregister_handler(
 ROUTES = {
     "/state":                    store.handle_state,
     "/version":                  store.handle_version,
+    "/new_state":                store.handle_new_state,
     "/upload_image":             handle_upload_image,
     "/get_image_by_hash":        handle_get_image_by_hash,
     "/get_image_by_tag":         handle_get_image_by_tag,

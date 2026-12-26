@@ -51,4 +51,8 @@ export function loadStateFromJson(jsonText, filename) {
         filename: filename || "",
     });
 }
+
+export function newState() {
+    return _post("/new_state", {});
+}
 """

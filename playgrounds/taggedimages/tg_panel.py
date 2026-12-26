@@ -3,7 +3,7 @@
 TG_PANEL_JS = r"""
 import {
     fetchState, setState, uploadImage, fetchImageByHash,
-    saveState, exportState, loadState, loadStateFromJson,
+    saveState, exportState, loadState, loadStateFromJson, newState,
 } from "./tg_client.js";
 import { flashStatus } from "./pgkit/panel_core.js";
 
@@ -28,6 +28,7 @@ let _dragHighlightedCell = null;
 let _saveInProgress      = false;
 let _exportInProgress    = false;
 let _loadInProgress      = false;
+let _newInProgress       = false;
 let _refreshInProgress   = false;
 let _versionPollTimer    = null;
 
@@ -46,6 +47,8 @@ let _cellEls = [];
 export async function installPanel() {
     document.getElementById("tgRefreshBtn")
         .addEventListener("click", refreshFromServer);
+    document.getElementById("tgNewStateBtn")
+        .addEventListener("click", newStateAction);
     document.getElementById("tgSaveBtn")
         .addEventListener("click", saveStateAction);
     document.getElementById("tgLoadBtn")
@@ -134,8 +137,9 @@ async function refreshFromServer() {
 
    Safety guards — skip the poll when:
 
-     · A save / export / load is in progress.  Those operations
-       own the state mutation; polling mid-flight would compete.
+     · A save / export / load / new-state is in progress.  Those
+       operations own the state mutation; polling mid-flight would
+       compete.
 
      · A refresh is already in progress.  No point stacking a
        second fetch on top of one that's about to complete.
@@ -171,7 +175,8 @@ function _startVersionPolling() {
 
 async function _pollVersion() {
     if (document.hidden) return;
-    if (_saveInProgress || _exportInProgress || _loadInProgress) return;
+    if (_saveInProgress || _exportInProgress || _loadInProgress
+        || _newInProgress) return;
     if (_refreshInProgress) return;
     if (_syncTimer) return;
     if (_snapshotJson() !== _lastSyncedJson) return;
@@ -195,8 +200,43 @@ async function _pollVersion() {
 }
 
 /* ============================================================
-   Save / export / load
+   Save / export / load / new state
    ============================================================ */
+
+async function newStateAction() {
+    if (_newInProgress) return;
+    if (!confirm(
+        "Clear all slots?\n\n"
+        + "This empties the current working state.  The save file "
+        + "on disk is not touched — Save state overwrites it, "
+        + "Load state restores it."
+    )) {
+        return;
+    }
+    _newInProgress = true;
+    flashStatus("Clearing state\u2026", "");
+    try {
+        const resp = await newState();
+        if (!resp || !resp.success) {
+            flashStatus(
+                "New state failed: "
+                + ((resp && resp.message) || "unknown"),
+                "bad",
+            );
+            return;
+        }
+        _applySlotsResponse([]);
+        _recentMissing = [];
+        if (resp.version) _version = resp.version;
+        _historyCache = {};
+        render();
+        flashStatus("Cleared state", "ok");
+    } catch (e) {
+        flashStatus("New state failed: " + (e && e.message || e), "bad");
+    } finally {
+        _newInProgress = false;
+    }
+}
 
 async function saveStateAction() {
     if (_saveInProgress) return;

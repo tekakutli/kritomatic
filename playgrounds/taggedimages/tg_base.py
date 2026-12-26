@@ -1,54 +1,15 @@
-"""CSS and panel body for the taggedimages playground."""
+"""CSS and panel body for the taggedimages playground.
 
-TG_CSS = r"""
-  #ui {
-    width: calc(100vw - 24px) !important;
-    max-width: calc(100vw - 24px) !important;
-    max-height: calc(100vh - 24px) !important;
-  }
-  #collapseBtn { display: none !important; }
+Shared chrome (panel width, button rows, warn banner, `.tag-cell`
+skeleton, row-actions) comes from `pgruntime.css_tagged` and
+`pgruntime.html_tagged`.  Only image-specific CSS (thumbnail wrapper,
+history popover, `+ Add slot` button) lives here.
+"""
 
-  /* Primary state row: Save state / Load state.  The `#ui` prefix is
-     REQUIRED — pgkit/styles.py's base rule is `#ui button` (an ID
-     selector, specificity 1,0,1).  A bare `.tg-primary-actions
-     button` (class selector, specificity 0,1,1) LOSES to it, and the
-     buttons keep the neutral default styling.  Adding `#ui` brings
-     our selector to 1,1,1 which matches the base rule's specificity
-     and then exceeds it via the extra class. */
-  #ui .tg-primary-actions button {
-    border-color: rgba(0,229,255,0.55);
-    color: #00e5ff;
-    padding: 6px 12px;
-    font-size: 11px;
-    letter-spacing: 0.14em;
-  }
-  #ui .tg-primary-actions button:hover:not(:disabled) {
-    border-color: rgba(0,229,255,1.00);
-    background: rgba(0,229,255,0.08);
-    color: #b8ecff;
-  }
-  #ui .tg-primary-actions button:active:not(:disabled) {
-    background: rgba(0,229,255,0.14);
-  }
+from pgruntime.css_tagged  import TAGGED_BASE_CSS
+from pgruntime.html_tagged import tagged_button_rows
 
-  /* Secondary state row: Save to file… / Load from file….  Same
-     specificity fix applies here. */
-  .tg-file-actions {
-    margin-top: 2px;
-  }
-  #ui .tg-file-actions button {
-    font-size: 9px;
-    letter-spacing: 0.08em;
-    color: #6d7a8a;
-    border-color: #1e2836;
-    padding: 3px 6px;
-  }
-  #ui .tg-file-actions button:hover {
-    color: #b8c4d2;
-    border-color: #34445a;
-    background: rgba(220,230,242,0.03);
-  }
-
+TG_SPECIFIC_CSS = r"""
   .tag-grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
@@ -56,30 +17,11 @@ TG_CSS = r"""
     margin-top: 12px;
   }
 
-  .tag-cell {
-    display: flex;
-    flex-direction: column;
-    border: 1px solid #223040;
-    border-radius: 3px;
-    padding: 8px;
-    background: #0e1622;
-    gap: 6px;
-    position: relative;
-    min-width: 0;
-    transition: border-color 0.1s ease, background 0.1s ease,
-                box-shadow 0.1s ease, opacity 0.1s ease;
-  }
   .tag-cell.missing {
     border-color: rgba(255, 100, 120, 0.55);
     box-shadow: 0 0 0 1px rgba(255, 100, 120, 0.20);
   }
-  .tag-cell.drag-source { opacity: 0.45; }
 
-  .tag-cell.drag-over {
-    border-color: #00e5ff;
-    background: rgba(0,229,255,0.06);
-    box-shadow: 0 0 0 1px rgba(0,229,255,0.30);
-  }
   .tag-cell.drag-over .thumb-wrap {
     border-color: rgba(0,229,255,0.55);
   }
@@ -135,45 +77,6 @@ TG_CSS = r"""
   .tag-cell .tag-input:focus { border-color: #00e5ff; }
   .tag-cell .tag-input:hover:not(:focus) { border-color: #34445a; }
 
-  .tag-cell .row-actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 4px;
-    min-width: 0;
-  }
-  #ui .tag-cell .row-actions button {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    padding: 3px 6px;
-    font-size: 9px;
-    letter-spacing: 0.06em;
-  }
-  #ui .tag-cell .row-actions button[data-action="load"] {
-    flex: 1 1 100%;
-  }
-  #ui .tag-cell .row-actions .hist-btn,
-  #ui .tag-cell .row-actions button[data-action="clear"] {
-    flex: 1 1 0;
-  }
-  #ui .tag-cell .row-actions .hist-btn:disabled {
-    opacity: 0.28;
-    cursor: not-allowed;
-  }
-  #ui .tag-cell .row-actions button.del {
-    flex: 0 0 auto;
-    min-width: 22px;
-    padding: 3px 0;
-    color: #d48590;
-    border-color: #4a2830;
-  }
-  #ui .tag-cell .row-actions button.del:hover {
-    background: rgba(212,133,144,0.10);
-    border-color: #7a3e4a;
-    color: #e8a0a8;
-  }
-
   .hist-popover {
     box-sizing: border-box;
     z-index: 100;
@@ -186,10 +89,6 @@ TG_CSS = r"""
     flex-wrap: wrap;
     gap: 4px;
     overflow-y: auto;
-    /* Stop wheel/touch scroll from chaining to the page once the
-       popover hits its top/bottom.  Without this, an over-scroll
-       fires a `scroll` event on the page, which the popover's
-       capture-phase listener sees and reacts to by closing. */
     overscroll-behavior: contain;
   }
   .hist-popover::-webkit-scrollbar { width: 4px; }
@@ -254,52 +153,12 @@ TG_CSS = r"""
     color: #00e5ff;
     border-color: #00e5ff;
   }
-
-  .tg-warn {
-    color: #ffe600;
-    font-size: 10px;
-    padding: 6px 10px;
-    border: 1px solid rgba(255, 230, 0, 0.40);
-    border-radius: 2px;
-    background: rgba(255, 230, 0, 0.06);
-    margin-bottom: 8px;
-    line-height: 1.5;
-  }
-  .tg-warn[hidden] { display: none; }
 """
 
+TG_CSS = TAGGED_BASE_CSS + TG_SPECIFIC_CSS
 
-TG_BODY = r"""
-<div id="tgWarn" class="tg-warn" hidden></div>
-<div class="row" style="margin-bottom:4px;">
-  <button id="tgRefreshBtn" style="flex:1;"
-          title="Re-fetch the current slot list from the server.">
-    ↻ Refresh state
-  </button>
-  <button id="tgNewStateBtn" class="accent-red" style="flex:1;"
-          title="Clear all slots.  The save file on disk is not touched — use Save state to overwrite it, or Load state to recover.">
-    New state
-  </button>
-</div>
-<div class="row tg-primary-actions" style="margin-bottom:4px;">
-  <button id="tgSaveBtn" style="flex:1;"
-          title="Save the current slot state (including images) to the default JSON file on disk.">
-    Save state
-  </button>
-  <button id="tgLoadBtn" style="flex:1;"
-          title="Load the saved slot state from the default save file.">
-    Load state
-  </button>
-</div>
-<div class="row tg-file-actions" style="margin-bottom:8px;">
-  <button id="tgSaveFileBtn" style="flex:1;"
-          title="Download the current slot state (including images) as a JSON file to your machine.  Does not touch the default save file.">
-    Save to file…
-  </button>
-  <button id="tgLoadFileBtn" style="flex:1;"
-          title="Pick a JSON state file from your filesystem to load (replaces current slots).  Does not read the default save file.">
-    Load from file…
-  </button>
-</div>
-<div id="tgGrid" class="tag-grid"></div>
-"""
+TG_BODY = (
+    '<div id="tgWarn" class="tagged-warn" hidden></div>'
+    + tagged_button_rows("tg", content_noun="images")
+    + '<div id="tgGrid" class="tag-grid"></div>'
+)

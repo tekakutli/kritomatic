@@ -1,45 +1,14 @@
-"""CSS and panel body for the taggedtexts playground."""
+"""CSS and panel body for the taggedtexts playground.
 
-TT_CSS = r"""
-  #ui {
-    width: calc(100vw - 24px) !important;
-    max-width: calc(100vw - 24px) !important;
-    max-height: calc(100vh - 24px) !important;
-  }
-  #collapseBtn { display: none !important; }
+Shared chrome from `pgruntime.css_tagged` / `pgruntime.html_tagged`.
+Text-specific: grid container, `.tag-row` / `.drag-grip` / `.tag-input`
+/ `.text-area` / `.tt-hist-popover` / `.tag-add`.
+"""
 
-  #ui .tt-primary-actions button {
-    border-color: rgba(0,229,255,0.55);
-    color: #00e5ff;
-    padding: 6px 12px;
-    font-size: 11px;
-    letter-spacing: 0.14em;
-  }
-  #ui .tt-primary-actions button:hover:not(:disabled) {
-    border-color: rgba(0,229,255,1.00);
-    background: rgba(0,229,255,0.08);
-    color: #b8ecff;
-  }
-  #ui .tt-primary-actions button:active:not(:disabled) {
-    background: rgba(0,229,255,0.14);
-  }
+from pgruntime.css_tagged  import TAGGED_BASE_CSS
+from pgruntime.html_tagged import tagged_button_rows
 
-  .tt-file-actions {
-    margin-top: 2px;
-  }
-  #ui .tt-file-actions button {
-    font-size: 9px;
-    letter-spacing: 0.08em;
-    color: #6d7a8a;
-    border-color: #1e2836;
-    padding: 3px 6px;
-  }
-  #ui .tt-file-actions button:hover {
-    color: #b8c4d2;
-    border-color: #34445a;
-    background: rgba(220,230,242,0.03);
-  }
-
+TT_SPECIFIC_CSS = r"""
   .tag-grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
@@ -47,26 +16,6 @@ TT_CSS = r"""
     margin-top: 12px;
   }
 
-  .tag-cell {
-    display: flex;
-    flex-direction: column;
-    border: 1px solid #223040;
-    border-radius: 3px;
-    padding: 8px;
-    background: #0e1622;
-    gap: 6px;
-    position: relative;
-    min-width: 0;
-    transition: border-color 0.1s ease, background 0.1s ease,
-                box-shadow 0.1s ease, opacity 0.1s ease;
-  }
-  .tag-cell.drag-source { opacity: 0.45; }
-
-  .tag-cell.drag-over {
-    border-color: #00e5ff;
-    background: rgba(0,229,255,0.06);
-    box-shadow: 0 0 0 1px rgba(0,229,255,0.30);
-  }
   .tag-cell.drag-over .text-area {
     border-color: rgba(0,229,255,0.55);
   }
@@ -131,45 +80,6 @@ TT_CSS = r"""
     font-style: italic;
   }
 
-  .tag-cell .row-actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 4px;
-    min-width: 0;
-  }
-  #ui .tag-cell .row-actions button {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    padding: 3px 6px;
-    font-size: 9px;
-    letter-spacing: 0.06em;
-  }
-  #ui .tag-cell .row-actions button[data-action="load"] {
-    flex: 1 1 100%;
-  }
-  #ui .tag-cell .row-actions .hist-btn,
-  #ui .tag-cell .row-actions button[data-action="clear"] {
-    flex: 1 1 0;
-  }
-  #ui .tag-cell .row-actions .hist-btn:disabled {
-    opacity: 0.28;
-    cursor: not-allowed;
-  }
-  #ui .tag-cell .row-actions button.del {
-    flex: 0 0 auto;
-    min-width: 22px;
-    padding: 3px 0;
-    color: #d48590;
-    border-color: #4a2830;
-  }
-  #ui .tag-cell .row-actions button.del:hover {
-    background: rgba(212,133,144,0.10);
-    border-color: #7a3e4a;
-    color: #e8a0a8;
-  }
-
   .tt-hist-popover {
     box-sizing: border-box;
     z-index: 100;
@@ -182,10 +92,6 @@ TT_CSS = r"""
     flex-direction: column;
     gap: 6px;
     overflow-y: auto;
-    /* Stop wheel/touch scroll from chaining to the page once the
-       popover hits its top/bottom.  Without this, an over-scroll
-       fires a `scroll` event on the page, which the popover's
-       capture-phase listener sees and reacts to by closing. */
     overscroll-behavior: contain;
   }
   .tt-hist-popover::-webkit-scrollbar { width: 4px; }
@@ -223,6 +129,7 @@ TT_CSS = r"""
     overflow: hidden;
   }
 
+  #ui .tag-add,
   .tag-add {
     display: flex;
     align-items: center;
@@ -241,56 +148,17 @@ TT_CSS = r"""
     transition: color 0.1s ease, border-color 0.1s ease;
     min-height: 100px;
   }
+  #ui .tag-add:hover,
   .tag-add:hover {
     color: #00e5ff;
     border-color: #00e5ff;
   }
-
-  .tt-warn {
-    color: #ffe600;
-    font-size: 10px;
-    padding: 6px 10px;
-    border: 1px solid rgba(255, 230, 0, 0.40);
-    border-radius: 2px;
-    background: rgba(255, 230, 0, 0.06);
-    margin-bottom: 8px;
-    line-height: 1.5;
-  }
-  .tt-warn[hidden] { display: none; }
 """
 
+TT_CSS = TAGGED_BASE_CSS + TT_SPECIFIC_CSS
 
-TT_BODY = r"""
-<div id="ttWarn" class="tt-warn" hidden></div>
-<div class="row" style="margin-bottom:4px;">
-  <button id="ttRefreshBtn" style="flex:1;"
-          title="Re-fetch the current slot list from the server.">
-    ↻ Refresh state
-  </button>
-  <button id="ttNewStateBtn" class="accent-red" style="flex:1;"
-          title="Clear all slots.  The save file on disk is not touched — use Save state to overwrite it, or Load state to recover.">
-    New state
-  </button>
-</div>
-<div class="row tt-primary-actions" style="margin-bottom:4px;">
-  <button id="ttSaveBtn" style="flex:1;"
-          title="Save the current slot state (including all text) to the default JSON file on disk.">
-    Save state
-  </button>
-  <button id="ttLoadBtn" style="flex:1;"
-          title="Load the saved slot state from the default save file.">
-    Load state
-  </button>
-</div>
-<div class="row tt-file-actions" style="margin-bottom:8px;">
-  <button id="ttSaveFileBtn" style="flex:1;"
-          title="Download the current slot state (including all text) as a JSON file to your machine.  Does not touch the default save file.">
-    Save to file…
-  </button>
-  <button id="ttLoadFileBtn" style="flex:1;"
-          title="Pick a JSON state file from your filesystem to load (replaces current slots).  Does not read the default save file.">
-    Load from file…
-  </button>
-</div>
-<div id="ttGrid" class="tag-grid"></div>
-"""
+TT_BODY = (
+    '<div id="ttWarn" class="tagged-warn" hidden></div>'
+    + tagged_button_rows("tt", content_noun="all text")
+    + '<div id="ttGrid" class="tag-grid"></div>'
+)

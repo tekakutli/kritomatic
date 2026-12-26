@@ -1,22 +1,25 @@
-"""Grid rendering, event handling, and state sync."""
+"""Grid rendering, event handling, and state sync.
 
-TG_PANEL_JS = r"""
+Shared action chrome (save/load/export/new/version-polling/warn banner)
+is imported from `pgruntime.js_tagged_panel`.  This file declares the
+state variables, `render()`, `makeCell()`, `_snapshotJson()`,
+`_applySlotsResponse()`, history helpers, drop handlers, and
+`_shouldSkipVersionPoll()` — all image-specific.
+"""
+
+from pgruntime.js_tagged_panel import TAGGED_PANEL_ACTIONS_JS
+
+TG_PANEL_PRELUDE = r"""
 import {
     fetchState, setState, uploadImage, fetchImageByHash,
-    saveState, exportState, loadState, loadStateFromJson, newState,
+    saveState, exportState, loadState, loadStateFromJson,
+    version, newState,
 } from "./tg_client.js";
 import { flashStatus } from "./pgkit/panel_core.js";
 
 const SYNC_DEBOUNCE_MS   = 250;
 const DEFAULT_TAG_PREFIX = "slot_";
 const HISTORY_MAX        = 12;
-
-/* Version-poll interval.  A ComfyUI sink push (TaggedImageSink) can
-   land any time; without polling, the browser stays stale until the
-   user clicks Refresh state — looks like "the push failed" even
-   though the server has the new slot.  2 s is the sweet spot: low
-   enough to feel responsive when a workflow finishes, high enough
-   not to hammer the server with a request per animation frame. */
 const VERSION_POLL_MS    = 2000;
 
 let _slots               = [];
@@ -32,14 +35,11 @@ let _newInProgress       = false;
 let _refreshInProgress   = false;
 let _versionPollTimer    = null;
 
-/* History thumbnail cache: hash -> dataUrl string, or null for
-   "server no longer has these bytes".  Populated on first view. */
 let _historyCache = {};
-
-/* Cells already in the grid, parallel to `_slots`.  Used by render()
-   to avoid rebuilding DOM that hasn't changed. */
 let _cellEls = [];
+"""
 
+TG_PANEL_SPECIFIC = r"""
 /* ============================================================
    Install
    ============================================================ */
@@ -66,6 +66,18 @@ export async function installPanel() {
 
     await refreshFromServer();
     _startVersionPolling();
+}
+
+/* ============================================================
+   Version-poll guards
+   ============================================================
+   Called by the shared `_pollVersion` before querying /version.
+   Returns true when something is actively holding off a poll.
+   Images: only a history popover being open counts.
+   ============================================================ */
+
+function _shouldSkipVersionPoll() {
+    return document.querySelector(".hist-popover") !== null;
 }
 
 /* ============================================================
@@ -122,268 +134,7 @@ async function refreshFromServer() {
 }
 
 /* ============================================================
-   Version polling — auto-refresh on external state changes
-   ============================================================
-   The ComfyUI TaggedImageSink node pushes to the playground from
-   outside this browser tab.  Without polling, the browser doesn't
-   know about those pushes until the user clicks Refresh state —
-   the server has the new slot but the grid never shows it, which
-   looks exactly like "the push failed".
-
-   Every VERSION_POLL_MS we POST /version (cheap — one locked read
-   on the server, returns the same SHA the browser already stores
-   in `_version`).  A mismatch means something changed externally;
-   we call refreshFromServer() to fetch the full state.
-
-   Safety guards — skip the poll when:
-
-     · A save / export / load / new-state is in progress.  Those
-       operations own the state mutation; polling mid-flight would
-       compete.
-
-     · A refresh is already in progress.  No point stacking a
-       second fetch on top of one that's about to complete.
-
-     · A sync is pending (_syncTimer set).  The user's debounced
-       local edit hasn't committed yet; the server still has the
-       old value.  Refreshing now would clobber the edit with
-       the stale server state.
-
-     · Unsaved local edits (_snapshotJson() !== _lastSyncedJson).
-       Same reason, more generally.  This is THE guard that keeps
-       typing in a tag field from being overwritten.  Once the
-       debounced sync completes, this guard clears and polling
-       resumes on the next tick.
-
-     · A history popover is open.  A refresh would tear down the
-       open popover (grid rebuild) — harmless but jarring.  Wait
-       for the next tick; user typically closes popovers quickly.
-
-     · The tab is hidden.  Nothing to update — resume on the next
-       visible tick.
-
-   The tradeoff: an external push arriving during a typing session
-   won't be seen until the typing+sync finishes.  That's the right
-   call — the user's in-flight edit is worth more than showing the
-   push 200ms earlier.
-   ============================================================ */
-
-function _startVersionPolling() {
-    if (_versionPollTimer) return;
-    _versionPollTimer = setInterval(_pollVersion, VERSION_POLL_MS);
-}
-
-async function _pollVersion() {
-    if (document.hidden) return;
-    if (_saveInProgress || _exportInProgress || _loadInProgress
-        || _newInProgress) return;
-    if (_refreshInProgress) return;
-    if (_syncTimer) return;
-    if (_snapshotJson() !== _lastSyncedJson) return;
-    if (document.querySelector(".hist-popover")) return;
-
-    try {
-        const res = await fetch("/version", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: "{}",
-        });
-        if (!res.ok) return;
-        const data = await res.json();
-        if (!data || !data.success) return;
-        if (data.version && data.version !== _version) {
-            await refreshFromServer();
-        }
-    } catch (_) {
-        /* network hiccup — poll again next tick */
-    }
-}
-
-/* ============================================================
-   Save / export / load / new state
-   ============================================================ */
-
-async function newStateAction() {
-    if (_newInProgress) return;
-    if (!confirm(
-        "Clear all slots?\n\n"
-        + "This empties the current working state.  The save file "
-        + "on disk is not touched — Save state overwrites it, "
-        + "Load state restores it."
-    )) {
-        return;
-    }
-    _newInProgress = true;
-    flashStatus("Clearing state\u2026", "");
-    try {
-        const resp = await newState();
-        if (!resp || !resp.success) {
-            flashStatus(
-                "New state failed: "
-                + ((resp && resp.message) || "unknown"),
-                "bad",
-            );
-            return;
-        }
-        _applySlotsResponse([]);
-        _recentMissing = [];
-        if (resp.version) _version = resp.version;
-        _historyCache = {};
-        render();
-        flashStatus("Cleared state", "ok");
-    } catch (e) {
-        flashStatus("New state failed: " + (e && e.message || e), "bad");
-    } finally {
-        _newInProgress = false;
-    }
-}
-
-async function saveStateAction() {
-    if (_saveInProgress) return;
-    _saveInProgress = true;
-    flashStatus("Saving state\u2026", "");
-    try {
-        const resp = await saveState();
-        if (!resp || !resp.success) {
-            flashStatus(
-                "Save failed: " + ((resp && resp.message) || "unknown"),
-                "bad",
-            );
-            return;
-        }
-        if (resp.path) {
-            try { console.log("[tg] saved to", resp.path); } catch (_) {}
-        }
-        flashStatus(resp.message || "Saved", "ok");
-    } catch (e) {
-        flashStatus("Save failed: " + (e && e.message || e), "bad");
-    } finally {
-        _saveInProgress = false;
-    }
-}
-
-async function saveStateToFileAction() {
-    if (_exportInProgress) return;
-    _exportInProgress = true;
-    flashStatus("Preparing download\u2026", "");
-    try {
-        const resp = await exportState();
-        if (!resp || !resp.success) {
-            flashStatus(
-                "Export failed: "
-                + ((resp && resp.message) || "unknown"),
-                "bad",
-            );
-            return;
-        }
-        const filename = resp.filename || "taggedimages_state.json";
-        const blob = new Blob(
-            [resp.json],
-            { type: "application/json" },
-        );
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = filename;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
-
-        flashStatus(
-            "Downloaded " + filename
-            + " (" + resp.slot_count + " slot(s), "
-            + resp.image_count + " image(s))",
-            "ok",
-        );
-    } catch (e) {
-        flashStatus("Export failed: " + (e && e.message || e), "bad");
-    } finally {
-        _exportInProgress = false;
-    }
-}
-
-async function loadStateAction() {
-    if (_loadInProgress) return;
-    if (!confirm(
-        "Load the saved state?\n\n"
-        + "This replaces the current slots (including their images "
-        + "and history) with what's in the default save file."
-    )) {
-        return;
-    }
-    _loadInProgress = true;
-    flashStatus("Loading state\u2026", "");
-    try {
-        const resp = await loadState();
-        if (!resp || !resp.success) {
-            flashStatus(
-                "Load failed: " + ((resp && resp.message) || "unknown"),
-                "bad",
-            );
-            return;
-        }
-        if (resp.slots) {
-            _applySlotsResponse(resp.slots);
-        }
-        if (resp.version) _version = resp.version;
-        render();
-        flashStatus(resp.message || "Loaded", "ok");
-    } catch (e) {
-        flashStatus("Load failed: " + (e && e.message || e), "bad");
-    } finally {
-        _loadInProgress = false;
-    }
-}
-
-async function loadStateFromFileAction() {
-    if (_loadInProgress) return;
-
-    const fileInput = document.createElement("input");
-    fileInput.type = "file";
-    fileInput.accept = ".json,application/json";
-    fileInput.addEventListener("change", async () => {
-        const file = fileInput.files && fileInput.files[0];
-        if (!file) return;
-
-        if (!confirm(
-            "Load state from:\n\n" + file.name + "\n\n"
-            + "This replaces the current slots (including their images "
-            + "and history) with what's in that file."
-        )) {
-            return;
-        }
-
-        _loadInProgress = true;
-        flashStatus("Loading state from " + file.name + "\u2026", "");
-        try {
-            const text = await file.text();
-            const resp = await loadStateFromJson(text, file.name);
-            if (!resp || !resp.success) {
-                flashStatus(
-                    "Load failed: "
-                    + ((resp && resp.message) || "unknown"),
-                    "bad",
-                );
-                return;
-            }
-            if (resp.slots) {
-                _applySlotsResponse(resp.slots);
-            }
-            if (resp.version) _version = resp.version;
-            render();
-            flashStatus(resp.message || "Loaded from file", "ok");
-        } catch (e) {
-            flashStatus("Load failed: " + (e && e.message || e), "bad");
-        } finally {
-            _loadInProgress = false;
-        }
-    });
-    fileInput.click();
-}
-
-/* ============================================================
-   Local → server (debounced)
+   Local → server snapshot
    ============================================================ */
 
 function _snapshotJson() {
@@ -400,26 +151,6 @@ function _snapshotJson() {
             height: h.height,
         })),
     })));
-}
-
-function scheduleSync() {
-    if (_syncTimer) clearTimeout(_syncTimer);
-    _syncTimer = setTimeout(_doSync, SYNC_DEBOUNCE_MS);
-}
-
-async function _doSync() {
-    _syncTimer = null;
-    const json = _snapshotJson();
-    if (json === _lastSyncedJson) return;
-
-    const payload = { slots: JSON.parse(json) };
-    const resp = await setState(payload);
-    if (!resp.success) {
-        flashStatus("Sync failed: " + (resp.message || "?"), "bad");
-        return;
-    }
-    _lastSyncedJson = json;
-    if (resp.version) _version = resp.version;
 }
 
 /* ============================================================
@@ -515,20 +246,7 @@ function render() {
     const grid = document.getElementById("tgGrid");
     if (!grid) return;
 
-    const warnEl = document.getElementById("tgWarn");
-    if (warnEl) {
-        if (_recentMissing.length > 0) {
-            const names = _recentMissing.map(m => "\u201c" + m.tag + "\u201d");
-            warnEl.hidden = false;
-            warnEl.textContent = (
-                "\u26a0 Node(s) requested tag(s) not registered: "
-                + names.join(", ")
-            );
-        } else {
-            warnEl.hidden = true;
-            warnEl.textContent = "";
-        }
-    }
+    _renderWarn("tgWarn");
 
     while (_cellEls.length > _slots.length) {
         const old = _cellEls.pop();
@@ -745,16 +463,6 @@ function _toggleHistoryPopover(cell, histBtn, index) {
     }
 
     function onScroll(ev) {
-        // Ignore scroll events that originate inside the popover
-        // itself.  Without this guard, dragging the popover's own
-        // scrollbar (or wheeling over the thumbnails) fires a scroll
-        // event which this capture-phase listener sees first, and
-        // closes the popover instantly.
-        //
-        // The guard also has to be safe for the shared `resize`
-        // listener below: on resize, ev.target is `window`, which
-        // is not a Node, so `pop.contains(window)` would throw.
-        // Checking `t.nodeType` filters that out.
         const t = ev && ev.target;
         if (t && t.nodeType && pop.contains(t)) return;
         closePopover();
@@ -920,7 +628,7 @@ function _copyImageToSlot(srcIdx, dstIdx) {
 }
 
 /* ============================================================
-   Drag-and-drop — two kinds of drag, one set of listeners
+   Drag-and-drop
    ============================================================ */
 
 function _installDropTargets() {
@@ -1010,3 +718,5 @@ async function _onDrop(ev) {
     await _uploadFileToSlot(idx, file);
 }
 """
+
+TG_PANEL_JS = TG_PANEL_PRELUDE + TAGGED_PANEL_ACTIONS_JS + TG_PANEL_SPECIFIC

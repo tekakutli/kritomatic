@@ -1,6 +1,14 @@
-"""Panel logic for the taggedtexts playground."""
+"""Panel logic for the taggedtexts playground.
 
-TT_PANEL_JS = r"""
+Shared action chrome is imported from `pgruntime.js_tagged_panel`.
+Text-specific: `_applySlotsResponse`, `_snapshotJson`,
+`_isEditingTextarea`, `_shouldSkipVersionPoll`, history popover,
+upload/drop handlers, and cell rendering.
+"""
+
+from pgruntime.js_tagged_panel import TAGGED_PANEL_ACTIONS_JS
+
+TT_PANEL_PRELUDE = r"""
 import {
     fetchState, setState, saveState, exportState, loadState,
     loadStateFromJson, version, newState,
@@ -8,9 +16,9 @@ import {
 import { flashStatus } from "./pgkit/panel_core.js";
 
 const SYNC_DEBOUNCE_MS   = 250;
-const VERSION_POLL_MS    = 2000;
 const DEFAULT_TAG_PREFIX = "slot_";
 const HISTORY_MAX        = 12;
+const VERSION_POLL_MS    = 2000;
 
 let _slots               = [];
 let _recentMissing       = [];
@@ -25,9 +33,10 @@ let _newInProgress       = false;
 let _refreshInProgress   = false;
 let _versionPollTimer    = null;
 
-/* Cells already in the grid, parallel to `_slots`. */
 let _cellEls = [];
+"""
 
+TT_PANEL_SPECIFIC = r"""
 /* ============================================================
    Install
    ============================================================ */
@@ -55,6 +64,23 @@ export async function installPanel() {
 
     await refreshFromServer();
     _startVersionPolling();
+}
+
+/* ============================================================
+   Version-poll guards
+   ============================================================ */
+
+function _isEditingTextarea() {
+    const el = document.activeElement;
+    if (!el) return false;
+    if (el.tagName !== "TEXTAREA") return false;
+    return el.closest(".tag-cell") !== null;
+}
+
+function _shouldSkipVersionPoll() {
+    if (_isEditingTextarea()) return true;
+    if (document.querySelector(".tt-hist-popover")) return true;
+    return false;
 }
 
 /* ============================================================
@@ -105,229 +131,7 @@ async function refreshFromServer() {
 }
 
 /* ============================================================
-   Version polling — auto-refresh on external state changes
-   ============================================================
-   Same guard rail as taggedimages: skip the poll when a sync is
-   pending, a save/load/new-state is in flight, or the user is
-   mid-edit in a textarea.  The mid-edit guard is essential for
-   text — a refresh arriving while the user is typing would
-   silently discard their unsaved keystrokes.
-   ============================================================ */
-
-function _isEditingTextarea() {
-    const el = document.activeElement;
-    if (!el) return false;
-    if (el.tagName !== "TEXTAREA") return false;
-    return el.closest(".tag-cell") !== null;
-}
-
-function _startVersionPolling() {
-    if (_versionPollTimer) return;
-    _versionPollTimer = setInterval(_pollVersion, VERSION_POLL_MS);
-}
-
-async function _pollVersion() {
-    if (document.hidden) return;
-    if (_saveInProgress || _exportInProgress || _loadInProgress
-        || _newInProgress) return;
-    if (_refreshInProgress) return;
-    if (_syncTimer) return;
-    if (_isEditingTextarea()) return;
-    if (_snapshotJson() !== _lastSyncedJson) return;
-    if (document.querySelector(".tt-hist-popover")) return;
-
-    try {
-        const resp = await version();
-        if (!resp || !resp.success) return;
-        if (resp.version && resp.version !== _version) {
-            await refreshFromServer();
-        }
-    } catch (_) {}
-}
-
-/* ============================================================
-   Save / export / load / new state
-   ============================================================ */
-
-async function newStateAction() {
-    if (_newInProgress) return;
-    if (!confirm(
-        "Clear all slots?\n\n"
-        + "This empties the current working state.  The save file "
-        + "on disk is not touched — Save state overwrites it, "
-        + "Load state restores it."
-    )) {
-        return;
-    }
-    _newInProgress = true;
-    flashStatus("Clearing state\u2026", "");
-    try {
-        const resp = await newState();
-        if (!resp || !resp.success) {
-            flashStatus(
-                "New state failed: "
-                + ((resp && resp.message) || "unknown"),
-                "bad",
-            );
-            return;
-        }
-        _applySlotsResponse([]);
-        _recentMissing = [];
-        if (resp.version) _version = resp.version;
-        render();
-        flashStatus("Cleared state", "ok");
-    } catch (e) {
-        flashStatus("New state failed: " + (e && e.message || e), "bad");
-    } finally {
-        _newInProgress = false;
-    }
-}
-
-async function saveStateAction() {
-    if (_saveInProgress) return;
-    _saveInProgress = true;
-    flashStatus("Saving state\u2026", "");
-    try {
-        const resp = await saveState();
-        if (!resp || !resp.success) {
-            flashStatus(
-                "Save failed: " + ((resp && resp.message) || "unknown"),
-                "bad",
-            );
-            return;
-        }
-        if (resp.path) {
-            try { console.log("[tt] saved to", resp.path); } catch (_) {}
-        }
-        flashStatus(resp.message || "Saved", "ok");
-    } catch (e) {
-        flashStatus("Save failed: " + (e && e.message || e), "bad");
-    } finally {
-        _saveInProgress = false;
-    }
-}
-
-async function saveStateToFileAction() {
-    if (_exportInProgress) return;
-    _exportInProgress = true;
-    flashStatus("Preparing download\u2026", "");
-    try {
-        const resp = await exportState();
-        if (!resp || !resp.success) {
-            flashStatus(
-                "Export failed: "
-                + ((resp && resp.message) || "unknown"),
-                "bad",
-            );
-            return;
-        }
-        const filename = resp.filename || "taggedtexts_state.json";
-        const blob = new Blob(
-            [resp.json],
-            { type: "application/json" },
-        );
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = filename;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
-
-        flashStatus(
-            "Downloaded " + filename
-            + " (" + resp.slot_count + " slot(s))",
-            "ok",
-        );
-    } catch (e) {
-        flashStatus("Export failed: " + (e && e.message || e), "bad");
-    } finally {
-        _exportInProgress = false;
-    }
-}
-
-async function loadStateAction() {
-    if (_loadInProgress) return;
-    if (!confirm(
-        "Load the saved state?\n\n"
-        + "This replaces the current slots (including their text "
-        + "and history) with what's in the default save file."
-    )) {
-        return;
-    }
-    _loadInProgress = true;
-    flashStatus("Loading state\u2026", "");
-    try {
-        const resp = await loadState();
-        if (!resp || !resp.success) {
-            flashStatus(
-                "Load failed: " + ((resp && resp.message) || "unknown"),
-                "bad",
-            );
-            return;
-        }
-        if (resp.slots) {
-            _applySlotsResponse(resp.slots);
-        }
-        if (resp.version) _version = resp.version;
-        render();
-        flashStatus(resp.message || "Loaded", "ok");
-    } catch (e) {
-        flashStatus("Load failed: " + (e && e.message || e), "bad");
-    } finally {
-        _loadInProgress = false;
-    }
-}
-
-async function loadStateFromFileAction() {
-    if (_loadInProgress) return;
-
-    const fileInput = document.createElement("input");
-    fileInput.type = "file";
-    fileInput.accept = ".json,application/json";
-    fileInput.addEventListener("change", async () => {
-        const file = fileInput.files && fileInput.files[0];
-        if (!file) return;
-
-        if (!confirm(
-            "Load state from:\n\n" + file.name + "\n\n"
-            + "This replaces the current slots (including their text "
-            + "and history) with what's in that file."
-        )) {
-            return;
-        }
-
-        _loadInProgress = true;
-        flashStatus("Loading state from " + file.name + "\u2026", "");
-        try {
-            const text = await file.text();
-            const resp = await loadStateFromJson(text, file.name);
-            if (!resp || !resp.success) {
-                flashStatus(
-                    "Load failed: "
-                    + ((resp && resp.message) || "unknown"),
-                    "bad",
-                );
-                return;
-            }
-            if (resp.slots) {
-                _applySlotsResponse(resp.slots);
-            }
-            if (resp.version) _version = resp.version;
-            render();
-            flashStatus(resp.message || "Loaded from file", "ok");
-        } catch (e) {
-            flashStatus("Load failed: " + (e && e.message || e), "bad");
-        } finally {
-            _loadInProgress = false;
-        }
-    });
-    fileInput.click();
-}
-
-/* ============================================================
-   Local → server (debounced)
+   Local → server snapshot
    ============================================================ */
 
 function _snapshotJson() {
@@ -338,40 +142,8 @@ function _snapshotJson() {
     })));
 }
 
-function scheduleSync() {
-    if (_syncTimer) clearTimeout(_syncTimer);
-    _syncTimer = setTimeout(_doSync, SYNC_DEBOUNCE_MS);
-}
-
-async function _doSync() {
-    _syncTimer = null;
-    const json = _snapshotJson();
-    if (json === _lastSyncedJson) return;
-
-    const payload = { slots: JSON.parse(json) };
-    const resp = await setState(payload);
-    if (!resp.success) {
-        flashStatus("Sync failed: " + (resp.message || "?"), "bad");
-        return;
-    }
-    _lastSyncedJson = json;
-    if (resp.version) _version = resp.version;
-}
-
 /* ============================================================
    History helpers
-   ============================================================
-   `_pushTextHistory(slot, text)` — dedupe by content, prepend,
-   cap at HISTORY_MAX.  Skips empty strings (an empty text is not a
-   meaningful history entry).
-
-   `_slotSig(slot)` — for render diffing.  A slot's signature
-   captures everything about it that affects its cell's DOM:
-     · tag
-     · text (full content)
-     · history length
-     · first history entry (defensive — could change without length
-       changing if we ever add reordering)
    ============================================================ */
 
 function _pushTextHistory(slot, text) {
@@ -402,20 +174,7 @@ function render() {
     const grid = document.getElementById("ttGrid");
     if (!grid) return;
 
-    const warnEl = document.getElementById("ttWarn");
-    if (warnEl) {
-        if (_recentMissing.length > 0) {
-            const names = _recentMissing.map(m => "\u201c" + m.tag + "\u201d");
-            warnEl.hidden = false;
-            warnEl.textContent = (
-                "\u26a0 Node(s) requested tag(s) not registered: "
-                + names.join(", ")
-            );
-        } else {
-            warnEl.hidden = true;
-            warnEl.textContent = "";
-        }
-    }
+    _renderWarn("ttWarn");
 
     while (_cellEls.length > _slots.length) {
         const old = _cellEls.pop();
@@ -613,10 +372,6 @@ function onGridFocusOut(ev) {
         _pushTextHistory(slot, slot._lastCommitted);
         slot._lastCommitted = slot.text;
         scheduleSync();
-        // Rebuild just this cell so the history button's enabled
-        // state and title reflect the newly-added entry.  The
-        // textarea's value is already in slot.text — the rebuilt
-        // textarea will carry it as its default value.
         render();
     }
 }
@@ -660,16 +415,6 @@ function _toggleHistoryPopover(cell, histBtn, index) {
     }
 
     function onScroll(ev) {
-        // Ignore scroll events that originate inside the popover
-        // itself.  Without this guard, dragging the popover's own
-        // scrollbar (or wheeling over the entries) fires a scroll
-        // event which this capture-phase listener sees first, and
-        // closes the popover instantly.
-        //
-        // The guard also has to be safe for the shared `resize`
-        // listener below: on resize, ev.target is `window`, which
-        // is not a Node, so `pop.contains(window)` would throw.
-        // Checking `t.nodeType` filters that out.
         const t = ev && ev.target;
         if (t && t.nodeType && pop.contains(t)) return;
         closePopover();
@@ -702,9 +447,6 @@ function _toggleHistoryPopover(cell, histBtn, index) {
         pop.appendChild(entry);
     });
 
-    // Measure BEFORE appendChild — the popover is a flex child of
-    // .tag-cell, so a static child inflates the cell's height.  See
-    // taggedimages' _toggleHistoryPopover for the same fix.
     const cellRect = cell.getBoundingClientRect();
 
     cell.appendChild(pop);
@@ -922,3 +664,5 @@ async function _onDrop(ev) {
     }
 }
 """
+
+TT_PANEL_JS = TT_PANEL_PRELUDE + TAGGED_PANEL_ACTIONS_JS + TT_PANEL_SPECIFIC

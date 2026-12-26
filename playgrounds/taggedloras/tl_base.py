@@ -1,47 +1,14 @@
-"""CSS and panel body for the taggedloras playground."""
+"""CSS and panel body for the taggedloras playground.
 
-TL_CSS = r"""
-  #ui {
-    width: calc(100vw - 24px) !important;
-    max-width: calc(100vw - 24px) !important;
-    max-height: calc(100vh - 24px) !important;
-  }
-  #collapseBtn { display: none !important; }
+Shared chrome from `pgruntime.css_tagged` / `pgruntime.html_tagged`.
+Lora-specific: grid container, sections, wire rows, LoRA picker,
+`.tl-lora-status`, `+ Add group`, history popover.
+"""
 
-  #ui .tl-primary-actions button {
-    border-color: rgba(0,229,255,0.55);
-    color: #00e5ff;
-    padding: 6px 12px;
-    font-size: 11px;
-    letter-spacing: 0.14em;
-  }
-  #ui .tl-primary-actions button:hover:not(:disabled) {
-    border-color: rgba(0,229,255,1.00);
-    background: rgba(0,229,255,0.08);
-    color: #b8ecff;
-  }
-  #ui .tl-primary-actions button:active:not(:disabled) {
-    background: rgba(0,229,255,0.14);
-  }
+from pgruntime.css_tagged  import TAGGED_BASE_CSS
+from pgruntime.html_tagged import tagged_button_rows
 
-  .tl-file-actions {
-    margin-top: 2px;
-  }
-  #ui .tl-file-actions button {
-    font-size: 9px;
-    letter-spacing: 0.08em;
-    color: #6d7a8a;
-    border-color: #1e2836;
-    padding: 3px 6px;
-  }
-  #ui .tl-file-actions button:hover {
-    color: #b8c4d2;
-    border-color: #34445a;
-    background: rgba(220,230,242,0.03);
-  }
-
-  /* ---- LoRA status line ---- */
-
+TL_SPECIFIC_CSS = r"""
   .tl-lora-status {
     padding: 5px 10px;
     margin-bottom: 8px;
@@ -71,8 +38,6 @@ TL_CSS = r"""
     border-color: rgba(212,133,144,0.70);
     background: rgba(212,133,144,0.10);
   }
-
-  /* ---- Sections ---- */
 
   #tlGrid {
     display: flex;
@@ -178,28 +143,6 @@ TL_CSS = r"""
     gap: 12px;
   }
 
-  /* ---- Slot cells ---- */
-
-  .tag-cell {
-    display: flex;
-    flex-direction: column;
-    border: 1px solid #223040;
-    border-radius: 3px;
-    padding: 8px;
-    background: #0e1622;
-    gap: 6px;
-    position: relative;
-    min-width: 0;
-    transition: border-color 0.1s ease, background 0.1s ease,
-                box-shadow 0.1s ease, opacity 0.1s ease;
-  }
-  .tag-cell.drag-source { opacity: 0.45; }
-
-  .tag-cell.drag-over {
-    border-color: #00e5ff;
-    background: rgba(0,229,255,0.06);
-    box-shadow: 0 0 0 1px rgba(0,229,255,0.30);
-  }
   .tag-cell.drag-over .text-area {
     border-color: rgba(0,229,255,0.55);
   }
@@ -276,49 +219,6 @@ TL_CSS = r"""
     font-style: italic;
   }
 
-  .tag-cell .row-actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 4px;
-    min-width: 0;
-  }
-  #ui .tag-cell .row-actions button {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    padding: 3px 6px;
-    font-size: 9px;
-    letter-spacing: 0.06em;
-  }
-  #ui .tag-cell .row-actions button[data-action="load"] {
-    flex: 1 1 100%;
-  }
-  #ui .tag-cell .row-actions button[data-action="add-lora"],
-  #ui .tag-cell .row-actions .hist-btn,
-  #ui .tag-cell .row-actions button[data-action="clear"] {
-    flex: 1 1 0;
-  }
-  #ui .tag-cell .row-actions .hist-btn:disabled,
-  #ui .tag-cell .row-actions button[data-action="add-lora"]:disabled {
-    opacity: 0.28;
-    cursor: not-allowed;
-  }
-  #ui .tag-cell .row-actions button.del {
-    flex: 0 0 auto;
-    min-width: 22px;
-    padding: 3px 0;
-    color: #d48590;
-    border-color: #4a2830;
-  }
-  #ui .tag-cell .row-actions button.del:hover {
-    background: rgba(212,133,144,0.10);
-    border-color: #7a3e4a;
-    color: #e8a0a8;
-  }
-
-  /* ---- LoRA picker popover ---- */
-
   .tl-lora-popover {
     box-sizing: border-box;
     z-index: 100;
@@ -331,10 +231,6 @@ TL_CSS = r"""
     flex-direction: column;
     gap: 6px;
     overflow-y: auto;
-    /* Stop wheel/touch scroll from chaining to the page once the
-       popover hits its top/bottom.  Without this, an over-scroll
-       fires a `scroll` event on the page, which the popover's
-       capture-phase listener sees and reacts to by closing. */
     overscroll-behavior: contain;
   }
   .tl-lora-popover::-webkit-scrollbar { width: 4px; }
@@ -368,9 +264,6 @@ TL_CSS = r"""
     gap: 3px;
     overflow-y: auto;
     min-height: 0;
-    /* Same overscroll guard as the outer popover — the list itself
-       is a separate scroll container and its scroll events would
-       otherwise chain to the page at its limits. */
     overscroll-behavior: contain;
   }
   .tl-lora-list::-webkit-scrollbar { width: 4px; }
@@ -411,8 +304,6 @@ TL_CSS = r"""
     text-align: center;
   }
 
-  /* ---- History popover ---- */
-
   .tl-hist-popover {
     box-sizing: border-box;
     z-index: 100;
@@ -425,7 +316,6 @@ TL_CSS = r"""
     flex-direction: column;
     gap: 6px;
     overflow-y: auto;
-    /* Same overscroll guard as the LoRA picker. */
     overscroll-behavior: contain;
   }
   .tl-hist-popover::-webkit-scrollbar { width: 4px; }
@@ -462,62 +352,22 @@ TL_CSS = r"""
     max-height: 80px;
     overflow: hidden;
   }
-
-  .tl-warn {
-    color: #ffe600;
-    font-size: 10px;
-    padding: 6px 10px;
-    border: 1px solid rgba(255, 230, 0, 0.40);
-    border-radius: 2px;
-    background: rgba(255, 230, 0, 0.06);
-    margin-bottom: 8px;
-    line-height: 1.5;
-  }
-  .tl-warn[hidden] { display: none; }
 """
 
+TL_CSS = TAGGED_BASE_CSS + TL_SPECIFIC_CSS
 
-TL_BODY = r"""
-<div id="tlWarn" class="tl-warn" hidden></div>
-<div id="tlLoraStatus" class="tl-lora-status"
-     title="Click to refresh the LoRA list from ComfyUI.">
-  LoRAs: loading…
-</div>
-<div class="row" style="margin-bottom:4px;">
-  <button id="tlRefreshBtn" style="flex:1;"
-          title="Re-fetch the current slot list from the server.">
-    ↻ Refresh state
-  </button>
-  <button id="tlNewStateBtn" class="accent-red" style="flex:1;"
-          title="Clear all slots.  The save file on disk is not touched — use Save state to overwrite it, or Load state to recover.">
-    New state
-  </button>
-</div>
-<div class="row tl-primary-actions" style="margin-bottom:4px;">
-  <button id="tlSaveBtn" style="flex:1;"
-          title="Save the current slot state (including all text) to the default JSON file on disk.">
-    Save state
-  </button>
-  <button id="tlLoadBtn" style="flex:1;"
-          title="Load the saved slot state from the default save file.">
-    Load state
-  </button>
-</div>
-<div class="row tl-file-actions" style="margin-bottom:4px;">
-  <button id="tlSaveFileBtn" style="flex:1;"
-          title="Download the current slot state as a JSON file to your machine.">
-    Save to file…
-  </button>
-  <button id="tlLoadFileBtn" style="flex:1;"
-          title="Pick a JSON state file from your filesystem to load.">
-    Load from file…
-  </button>
-</div>
-<div class="row" style="margin-bottom:8px;">
-  <button id="tlAddGroupBtn" style="flex:1;"
-          title="Create a new group (a new tag name) with one empty slot.">
-    + Add group
-  </button>
-</div>
-<div id="tlGrid"></div>
-"""
+TL_BODY = (
+    '<div id="tlWarn" class="tagged-warn" hidden></div>'
+    + '<div id="tlLoraStatus" class="tl-lora-status"'
+    + '     title="Click to refresh the LoRA list from ComfyUI.">'
+    + '  LoRAs: loading…'
+    + '</div>'
+    + tagged_button_rows("tl", content_noun="all names")
+    + '<div class="row" style="margin-bottom:8px;">'
+    + '  <button id="tlAddGroupBtn" style="flex:1;"'
+    + '          title="Create a new group (a new tag name) with one empty slot.">'
+    + '    + Add group'
+    + '  </button>'
+    + '</div>'
+    + '<div id="tlGrid"></div>'
+)

@@ -1,22 +1,23 @@
 """Panel logic for the taggedloras playground.
 
-Slots are grouped by `tag`.  Group rename propagates to all slots with
-that tag.  A "+ LoRA" button per slot opens a filterable picker of
-ComfyUI's LoRA list; clicking an entry replaces the textarea content
-with that LoRA's name.
+Shared action chrome is imported from `pgruntime.js_tagged_panel`.
+Lora-specific: group sections, wire-to dropdowns, filterable LoRA
+picker, `_replaceLoraInSlot`, `listLoras` fetch in refreshFromServer.
 """
 
-TL_PANEL_JS = r"""
+from pgruntime.js_tagged_panel import TAGGED_PANEL_ACTIONS_JS
+
+TL_PANEL_PRELUDE = r"""
 import {
     fetchState, setState, saveState, exportState, loadState,
-    loadStateFromJson, version, listLoras, newState,
+    loadStateFromJson, version, newState, listLoras,
 } from "./tl_client.js";
 import { flashStatus } from "./pgkit/panel_core.js";
 
 const SYNC_DEBOUNCE_MS   = 250;
-const VERSION_POLL_MS    = 2000;
 const DEFAULT_TAG_PREFIX = "group_";
 const HISTORY_MAX        = 12;
+const VERSION_POLL_MS    = 2000;
 const LORA_LIST_LIMIT    = 100;
 
 let _slots               = [];
@@ -35,7 +36,9 @@ let _groupEditInProgress = false;
 let _groupNameEditing    = null;
 let _loras               = [];
 let _loraFetchError      = null;
+"""
 
+TL_PANEL_SPECIFIC = r"""
 /* ============================================================
    Install
    ============================================================ */
@@ -70,6 +73,28 @@ export async function installPanel() {
 
     await refreshFromServer();
     _startVersionPolling();
+}
+
+/* ============================================================
+   Version-poll guards
+   ============================================================ */
+
+function _isEditingSomething() {
+    if (_groupEditInProgress) return true;
+    const el = document.activeElement;
+    if (!el) return false;
+    if (el.tagName === "TEXTAREA" && el.closest(".tag-cell")) return true;
+    if (el.classList && el.classList.contains("wire-select")) return true;
+    if (el.classList && el.classList.contains("group-name-edit")) return true;
+    if (el.classList && el.classList.contains("tl-lora-filter")) return true;
+    return false;
+}
+
+function _shouldSkipVersionPoll() {
+    if (_isEditingSomething()) return true;
+    if (document.querySelector(".tl-hist-popover")) return true;
+    if (document.querySelector(".tl-lora-popover")) return true;
+    return false;
 }
 
 /* ============================================================
@@ -168,43 +193,15 @@ function _renderLoraStatus() {
 }
 
 /* ============================================================
-   Version polling
+   Local → server snapshot
    ============================================================ */
 
-function _isEditingSomething() {
-    if (_groupEditInProgress) return true;
-    const el = document.activeElement;
-    if (!el) return false;
-    if (el.tagName === "TEXTAREA" && el.closest(".tag-cell")) return true;
-    if (el.classList && el.classList.contains("wire-select")) return true;
-    if (el.classList && el.classList.contains("group-name-edit")) return true;
-    if (el.classList && el.classList.contains("tl-lora-filter")) return true;
-    return false;
-}
-
-function _startVersionPolling() {
-    if (_versionPollTimer) return;
-    _versionPollTimer = setInterval(_pollVersion, VERSION_POLL_MS);
-}
-
-async function _pollVersion() {
-    if (document.hidden) return;
-    if (_saveInProgress || _exportInProgress || _loadInProgress
-        || _newInProgress) return;
-    if (_refreshInProgress) return;
-    if (_syncTimer) return;
-    if (_isEditingSomething()) return;
-    if (_snapshotJson() !== _lastSyncedJson) return;
-    if (document.querySelector(".tl-hist-popover")) return;
-    if (document.querySelector(".tl-lora-popover")) return;
-
-    try {
-        const resp = await version();
-        if (!resp || !resp.success) return;
-        if (resp.version && resp.version !== _version) {
-            await refreshFromServer();
-        }
-    } catch (_) {}
+function _snapshotJson() {
+    return JSON.stringify(_slots.map(s => ({
+        tag: s.tag,
+        text: s.text,
+        history: (s.history || []).map(h => ({ text: h.text })),
+    })));
 }
 
 /* ============================================================
@@ -281,7 +278,7 @@ function _beginGroupRename(oldName, nameBtn) {
         const otherGroups = _computeGroups().filter(g => g !== oldName);
         if (otherGroups.includes(newName)) {
             flashStatus(
-                "Group '" + newName + "' already exists — rename "
+                "Group '" + newName + "' already exists \u2014 rename "
                 + "cancelled",
                 "warn",
             );
@@ -317,219 +314,6 @@ function _beginGroupRename(oldName, nameBtn) {
 }
 
 /* ============================================================
-   Save / export / load / new state
-   ============================================================ */
-
-async function newStateAction() {
-    if (_newInProgress) return;
-    if (!confirm(
-        "Clear all slots?\n\n"
-        + "This empties the current working state.  The save file "
-        + "on disk is not touched — Save state overwrites it, "
-        + "Load state restores it."
-    )) {
-        return;
-    }
-    _newInProgress = true;
-    flashStatus("Clearing state\u2026", "");
-    try {
-        const resp = await newState();
-        if (!resp || !resp.success) {
-            flashStatus(
-                "New state failed: "
-                + ((resp && resp.message) || "unknown"),
-                "bad",
-            );
-            return;
-        }
-        _applySlotsResponse([]);
-        _recentMissing = [];
-        if (resp.version) _version = resp.version;
-        render();
-        flashStatus("Cleared state", "ok");
-    } catch (e) {
-        flashStatus("New state failed: " + (e && e.message || e), "bad");
-    } finally {
-        _newInProgress = false;
-    }
-}
-
-async function saveStateAction() {
-    if (_saveInProgress) return;
-    _saveInProgress = true;
-    flashStatus("Saving state\u2026", "");
-    try {
-        const resp = await saveState();
-        if (!resp || !resp.success) {
-            flashStatus(
-                "Save failed: " + ((resp && resp.message) || "unknown"),
-                "bad",
-            );
-            return;
-        }
-        if (resp.path) {
-            try { console.log("[tl] saved to", resp.path); } catch (_) {}
-        }
-        flashStatus(resp.message || "Saved", "ok");
-    } catch (e) {
-        flashStatus("Save failed: " + (e && e.message || e), "bad");
-    } finally {
-        _saveInProgress = false;
-    }
-}
-
-async function saveStateToFileAction() {
-    if (_exportInProgress) return;
-    _exportInProgress = true;
-    flashStatus("Preparing download\u2026", "");
-    try {
-        const resp = await exportState();
-        if (!resp || !resp.success) {
-            flashStatus(
-                "Export failed: "
-                + ((resp && resp.message) || "unknown"),
-                "bad",
-            );
-            return;
-        }
-        const filename = resp.filename || "taggedloras_state.json";
-        const blob = new Blob(
-            [resp.json],
-            { type: "application/json" },
-        );
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = filename;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
-
-        flashStatus(
-            "Downloaded " + filename
-            + " (" + resp.slot_count + " slot(s))",
-            "ok",
-        );
-    } catch (e) {
-        flashStatus("Export failed: " + (e && e.message || e), "bad");
-    } finally {
-        _exportInProgress = false;
-    }
-}
-
-async function loadStateAction() {
-    if (_loadInProgress) return;
-    if (!confirm(
-        "Load the saved state?\n\n"
-        + "This replaces the current slots (including their text "
-        + "and history) with what's in the default save file."
-    )) {
-        return;
-    }
-    _loadInProgress = true;
-    flashStatus("Loading state\u2026", "");
-    try {
-        const resp = await loadState();
-        if (!resp || !resp.success) {
-            flashStatus(
-                "Load failed: " + ((resp && resp.message) || "unknown"),
-                "bad",
-            );
-            return;
-        }
-        if (resp.slots) {
-            _applySlotsResponse(resp.slots);
-        }
-        if (resp.version) _version = resp.version;
-        render();
-        flashStatus(resp.message || "Loaded", "ok");
-    } catch (e) {
-        flashStatus("Load failed: " + (e && e.message || e), "bad");
-    } finally {
-        _loadInProgress = false;
-    }
-}
-
-async function loadStateFromFileAction() {
-    if (_loadInProgress) return;
-
-    const fileInput = document.createElement("input");
-    fileInput.type = "file";
-    fileInput.accept = ".json,application/json";
-    fileInput.addEventListener("change", async () => {
-        const file = fileInput.files && fileInput.files[0];
-        if (!file) return;
-
-        if (!confirm(
-            "Load state from:\n\n" + file.name + "\n\n"
-            + "This replaces the current slots (including their text "
-            + "and history) with what's in that file."
-        )) {
-            return;
-        }
-
-        _loadInProgress = true;
-        flashStatus("Loading state from " + file.name + "\u2026", "");
-        try {
-            const text = await file.text();
-            const resp = await loadStateFromJson(text, file.name);
-            if (!resp || !resp.success) {
-                flashStatus(
-                    "Load failed: "
-                    + ((resp && resp.message) || "unknown"),
-                    "bad",
-                );
-                return;
-            }
-            if (resp.slots) {
-                _applySlotsResponse(resp.slots);
-            }
-            if (resp.version) _version = resp.version;
-            render();
-            flashStatus(resp.message || "Loaded from file", "ok");
-        } catch (e) {
-            flashStatus("Load failed: " + (e && e.message || e), "bad");
-        } finally {
-            _loadInProgress = false;
-        }
-    });
-    fileInput.click();
-}
-
-/* ============================================================
-   Local → server (debounced)
-   ============================================================ */
-
-function _snapshotJson() {
-    return JSON.stringify(_slots.map(s => ({
-        tag: s.tag,
-        text: s.text,
-        history: (s.history || []).map(h => ({ text: h.text })),
-    })));
-}
-
-function scheduleSync() {
-    if (_syncTimer) clearTimeout(_syncTimer);
-    _syncTimer = setTimeout(_doSync, SYNC_DEBOUNCE_MS);
-}
-
-async function _doSync() {
-    _syncTimer = null;
-    const json = _snapshotJson();
-    if (json === _lastSyncedJson) return;
-
-    const payload = { slots: JSON.parse(json) };
-    const resp = await setState(payload);
-    if (!resp.success) {
-        flashStatus("Sync failed: " + (resp.message || "?"), "bad");
-        return;
-    }
-    _lastSyncedJson = json;
-    if (resp.version) _version = resp.version;
-}
-
-/* ============================================================
    History helpers
    ============================================================ */
 
@@ -547,27 +331,11 @@ function _pushTextHistory(slot, text) {
    Rendering
    ============================================================ */
 
-function _renderWarn() {
-    const warnEl = document.getElementById("tlWarn");
-    if (!warnEl) return;
-    if (_recentMissing.length > 0) {
-        const names = _recentMissing.map(m => "\u201c" + m.tag + "\u201d");
-        warnEl.hidden = false;
-        warnEl.textContent = (
-            "\u26a0 Node(s) requested tag(s) not registered: "
-            + names.join(", ")
-        );
-    } else {
-        warnEl.hidden = true;
-        warnEl.textContent = "";
-    }
-}
-
 function render() {
     const grid = document.getElementById("tlGrid");
     if (!grid) return;
 
-    _renderWarn();
+    _renderWarn("tlWarn");
 
     const groups = _computeGroups();
     const buckets = new Map();
@@ -881,15 +649,6 @@ function onGridFocusOut(ev) {
 
 /* ============================================================
    LoRA picker
-   ============================================================
-   _replaceLoraInSlot takes the cell element directly rather than
-   looking it up through an index array.  taggedloras' render() is a
-   full innerHTML rebuild every time (no _cellEls diffing like
-   taggedtexts has), so there is no cell cache to look up from —
-   passing the cell around avoids the temptation and the bug class.
-
-   Semantics: clicking a LoRA entry REPLACES the textarea content
-   with that LoRA's name.
    ============================================================ */
 
 function _replaceLoraInSlot(cell, index, name) {
@@ -909,7 +668,6 @@ function _replaceLoraInSlot(cell, index, name) {
 }
 
 function _openLoraPicker(cell, index) {
-    /* Toggle: if a picker is already open on this cell, close it. */
     const existing = cell.querySelector(".tl-lora-popover");
     if (existing) {
         existing.remove();
@@ -1013,9 +771,6 @@ function _openLoraPicker(cell, index) {
         closePopover();
     }
 
-    /* Measure BEFORE appendChild — the popover is a flex child of
-       .tag-cell, so a static child would inflate the cell's height
-       and skew cellRect.bottom.  Same fix as the history popover. */
     const cellRect = cell.getBoundingClientRect();
 
     cell.appendChild(pop);
@@ -1051,7 +806,7 @@ function _openLoraPicker(cell, index) {
 }
 
 /* ============================================================
-   History popover (unchanged)
+   History popover
    ============================================================ */
 
 function _toggleHistoryPopover(cell, histBtn, index) {
@@ -1334,3 +1089,5 @@ async function _onDrop(ev) {
     }
 }
 """
+
+TL_PANEL_JS = TL_PANEL_PRELUDE + TAGGED_PANEL_ACTIONS_JS + TL_PANEL_SPECIFIC

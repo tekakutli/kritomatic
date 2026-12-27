@@ -1,12 +1,13 @@
 """
 pgen_core.py — canvas, view, session state, image slots.
 
-Changes since last round:
-  · cfg.shrinkPercent → cfg.scale  (sign flipped: factor = 1 + pct/100)
-  · cfg.perImageShrink[] → cfg.perImageScale[]  (same sign flip)
-  · Removed: tileWidth, tileHeight, adaptiveWidth, adaptiveHeight
-  · state.imageDataUrls[] added — cache of base64 PNG data URLs for
-    state serialization (invalidated on image change)
+cfg now includes `minRepeat` — the Canvas Fit minimum-tiles-per-axis
+setting.  It's the only cfg field read by the fit algorithm but not by
+the layout pipeline: it doesn't affect rendering, only what
+`_runCanvasFit()` will pick for (repeatX, repeatY, scale).
+
+`state.imageDataUrls[]` caches base64 PNG data URLs for state
+serialization (invalidated on image load / clear / copy).
 """
 
 CORE_JS = r"""
@@ -37,11 +38,12 @@ export const state = {
     numVariations:   1,
     imageMode:       "sequential",
     seed:            null,
+    minRepeat:       4,            // Canvas Fit: minimum tiles per axis
     exportScale:     1,
   },
   images:        [null, null, null],
   imageNames:    ["",   "",   ""],
-  imageDataUrls: [null, null, null],  // cache for state serialization
+  imageDataUrls: [null, null, null],
 };
 
 let _drawRef = null;
@@ -85,7 +87,7 @@ export function loadImageToSlot(slot, file) {
       URL.revokeObjectURL(url);
       state.images[slot]        = img;
       state.imageNames[slot]    = file.name;
-      state.imageDataUrls[slot] = null;  // invalidate cache
+      state.imageDataUrls[slot] = null;
       resolve(img);
     };
     img.onerror = () => {

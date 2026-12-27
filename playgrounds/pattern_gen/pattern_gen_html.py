@@ -19,6 +19,7 @@ from .pgen_layout import LAYOUT_JS
 from .pgen_view   import VIEW_JS
 from .pgen_panel  import PANEL_JS
 from .pgen_state  import PGEN_STATE_JS
+from .pgen_kra    import KRA_JS
 
 from pgkit.html_shell  import page
 from pgkit.modules     import pgkit_modules
@@ -59,6 +60,7 @@ _MODULE_SOURCES = {
     "pgen_view.js":     VIEW_JS,
     "pgen_panel.js":    PANEL_JS,
     "pgen_state.js":    PGEN_STATE_JS,
+    "pgen_kra.js":      KRA_JS,
     "_boot.js":         _BOOT_JS,
 }
 

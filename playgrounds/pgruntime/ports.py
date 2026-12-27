@@ -13,6 +13,12 @@ bootstrap.  Ports are validated unique at import time so a future
 re-collision fails loudly instead of silently, and against
 `RESERVED_PORTS` so a playground can never take over a port that
 belongs to another tool on this machine.
+
+`PLAYGROUND_PORTS` is grouped by functional category — section
+comments explain what each block is for.  Port numbers are immutable
+once assigned: changing one breaks running playgrounds, saved state
+references, and the workbench's tab URLs.  Reorder the dict freely
+(comments + grouping are what matter); never renumber.
 """
 
 from __future__ import annotations
@@ -24,37 +30,74 @@ RESERVED_PORTS: dict[int, str] = {
 }
 
 PLAYGROUND_PORTS: dict[str, int] = {
-    # Original 10 in-scope playgrounds.
+    # ---- Inpainting / outpainting / region masking --------------------
+    # Krita canvas-driven mask editing.  Each produces a mask (or a
+    # composite image) consumed by ComfyUI or by another playground.
+    "inpaint":      8774,
+    "outpaint":     8768,
+    "segment":      8773,
+    "multimask":    8776,
+
+    # ---- Capture / replay ---------------------------------------------
+    # Tools for capturing Krita operations (interceptor) and viewing
+    # the captures (captured_gallery).
+    "interceptor":  8775,
+    "captured_gallery": 8786,
+
+    # ---- Krita text-field embedding -----------------------------------
+    # Text fields and text bodies placed on the Krita canvas and read
+    # back out — free-form wall text, conical projections, boxed labels.
+    "text_wall":    8784,
+    "cone":         8783,
+    "text_boxes":   8771,
+
+    # ---- Krita-aware image utilities ----------------------------------
+    # Standalone image processing that reads or writes Krita documents.
+    "rmbg":         8785,
+
+    # ---- Magi pipeline -------------------------------------------------
+    # `magi` (crop + embed) produces the data `layout` consumes; the
+    # two are paired and are usually run together.
+    "magi":         8778,
+    "layout":       8777,
+
+    # ---- Structural / geometric editors -------------------------------
+    # Spatial editors not directly tied to a Krita document.
     "board":        8770,
+
+    # ---- Architectural / physical planning ----------------------------
+    # Room layouts and cable routing.  Not part of the digital creative
+    # pipeline — separate tools that live in this repo out of convenience.
+    "room":         8769,
+    "cable":        8782,
+
+    # ---- ComfyUI workflow bridges -------------------------------------
+    # Playgrounds that act as data providers / launchers for ComfyUI
+    # custom nodes (in `kritomatic_nodes`) at workflow execution time.
+    # `controlnets` was the first; `taggedimages`, `taggedtexts`,
+    # `taggedloras`, and `workflows` followed.  The four "tagged" ones
+    # share `pgruntime.tagged_state.TaggedStateStore` for state, save/
+    # load, and version semantics (controlnets has its own machinery).
+    # `comfyqueue` manages the ComfyUI queue itself.
     "controlnets":  8779,
     "taggedimages": 8787,
     "taggedtexts":  8789,
     "taggedloras":  8790,
-    "comfyqueue":   8791,
     "workflows":    8788,
-    "inpaint":      8774,
-    "interceptor":  8775,
-    "layout":       8777,
-    "magi":         8778,
-    "multimask":    8776,
-    "outpaint":     8768,
-    "segment":      8773,
-    "text_boxes":   8771,
-    "rmbg":         8785,
-    # Additional playgrounds added in the follow-up pass.
-    "cable":        8782,
-    "cone":         8783,
-    "remote_panel": 8772,
-    "room":         8769,
-    "text_wall":    8784,
-    # Client-side pattern designer (no server module, no routes).
+    "comfyqueue":   8791,
+
+    # ---- Client-side / no-server --------------------------------------
+    # Playgrounds with no HTTP module and no `ROUTES`.  The port entry
+    # is a placeholder to keep the fixed-port surface single-sourced;
+    # nothing actually binds.
     "pattern_gen":  8792,
-    # Captured-gallery: read-only viewer over interceptor's captures.
-    "captured_gallery": 8786,
-    # Non-playground service.  The pgkit hub serves every playground's
-    # `/remote` WebSocket under a single port; registering it here keeps
-    # the fixed-port surface single-sourced even though it isn't a
-    # playground in the same sense.
+
+    # ---- Orchestration / hub / panels ---------------------------------
+    # Infrastructure that coordinates or presents other playgrounds.
+    # The pgkit WebSocket hub, the workbench (iframe tab container),
+    # and the remote panel all live here — none is a playground in the
+    # usual sense, they're the layer above.
+    "remote_panel": 8772,
     "hub":          8780,
     "workbench":    8781,
 }

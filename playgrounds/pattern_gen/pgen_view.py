@@ -11,12 +11,18 @@ canvas at layout.width × layout.height × exportScale, drawImage at
 1:1, then toBlob + download.  Export calls `getExportLayout()` which
 uses full-resolution sources.
 
-Compatible with the uniform-pipeline rework in pgen_layout.js:
-  · layout.placements[], layout.width, layout.height,
-    layout.tileW, layout.tileH — all still present
-  · state.cfg.background — unchanged
-  · missingImageLabels(), neededImageIndices() — still exported by
-    pgen_core.js
+STATUS BAR DOM GUARD
+====================
+`_updateStatus` runs on every `draw()`.  During pan/zoom, draw() fires
+~60 Hz, so this was writing `el.textContent = "..."` on every frame —
+even when the string hadn't changed.  Modern browsers may not re-flow
+when the value is identical, but a textContent write still counts as a
+DOM mutation (invalidation, possible reflow via the status element's
+layout depending on siblings).
+
+`_lastStatusText` / `_lastStatusClass` cache the last-written values;
+the setter is skipped when equal.  Pan/zoom now touches zero DOM nodes
+per frame.
 """
 
 VIEW_JS = r"""
@@ -100,28 +106,41 @@ function _drawViewportBorder(cw, ch) {
   ctx.strokeRect(M + 0.5, M + 0.5, cw - 2 * M - 1, ch - 2 * M - 1);
 }
 
+let _lastStatusText  = null;
+let _lastStatusClass = null;
+
 function _updateStatus(layout) {
   const el = document.getElementById("status");
   if (!el) return;
 
+  let text, cls;
+
   if (!layout) {
     const missing = missingImageLabels();
     if (missing.length === 0) {
-      el.textContent = state.mode + "  \u00b7  no pattern";
+      text = state.mode + "  \u00b7  no pattern";
     } else {
-      el.textContent = state.mode + "  \u00b7  load " + missing.join(", ");
+      text = state.mode + "  \u00b7  load " + missing.join(", ");
     }
-    el.className = "warn";
-    return;
+    cls = "warn";
+  } else {
+    text =
+      state.mode +
+      "  \u00b7  " + layout.width + "\u00d7" + layout.height + " px" +
+      "  \u00b7  " + layout.placements.length + " tile(s)" +
+      "  \u00b7  tile " + layout.tileW + "\u00d7" + layout.tileH +
+      "  \u00b7  zoom " + (view.zoom * 100).toFixed(0) + "%";
+    cls = "ok";
   }
 
-  el.textContent =
-    state.mode +
-    "  \u00b7  " + layout.width + "\u00d7" + layout.height + " px" +
-    "  \u00b7  " + layout.placements.length + " tile(s)" +
-    "  \u00b7  tile " + layout.tileW + "\u00d7" + layout.tileH +
-    "  \u00b7  zoom " + (view.zoom * 100).toFixed(0) + "%";
-  el.className = "ok";
+  if (text !== _lastStatusText) {
+    el.textContent = text;
+    _lastStatusText = text;
+  }
+  if (cls !== _lastStatusClass) {
+    el.className = cls;
+    _lastStatusClass = cls;
+  }
 }
 
 /* ==========================================================================

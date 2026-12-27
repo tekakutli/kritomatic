@@ -9,13 +9,22 @@ Panel sections, in order:
     Spacing    verticalGap, horizontalGap (%, + = gap, − = overlap)
     Transform  scale (global), indented per-image scale #1..3,
                globalRotation (global), indented per-image Δrot #1..3,
-               background
+               BG color (text + native picker)
     Variations numVariations, imageMode, seed (hidden unless variations)
+    Canvas Fit dim-probe dropzone + target W×H + Min repeat +
+               "Fit to canvas" button + result info box
     State      6 buttons (Refresh, New, Save, Load, Save-file, Load-file)
     Export     exportScale, Fit, Export PNG
 
-Secondary per-image controls are indented under their global parent
-with a thin vertical connector line.
+The `dimSlot` in Canvas Fit is a slim dropzone that reads an image's OR
+a .kra file's dimensions and writes them into canvasFitW/H.  Nothing is
+stored, cached, or persisted — the file is decoded transiently and
+discarded.
+
+`Min repeat` (bound to cfg.minRepeat) is the fit algorithm's floor —
+the minimum number of tiles in either axis.  Fit will not pick fewer
+than this.  Default 4 matches the historical REPEAT_X=REPEAT_Y=4 from
+img2pattern*.py.  Set to 1 to restore the old best-fit behaviour.
 """
 
 PATTERN_GEN_CSS = r"""
@@ -107,6 +116,41 @@ PATTERN_GEN_CSS = r"""
     border-color: #00e5ff; color: #d8f4ff;
   }
 
+  /* ---- slim dimension-probe dropzone (Canvas Fit section) ---- */
+  .dimSlot {
+    display: flex; align-items: center; gap: 6px;
+    padding: 4px 8px;
+    margin-bottom: 6px;
+    border: 1px dashed #34445a;
+    border-radius: 2px;
+    background: transparent;
+    font-size: 10px;
+    transition: border-color 0.12s, background 0.12s,
+                color 0.12s, box-shadow 0.12s;
+    cursor: default;
+  }
+  .dimSlot label {
+    flex: 0 0 auto;
+    color: #5a6774; font-size: 9px; font-weight: 700;
+    letter-spacing: 0.14em; text-transform: uppercase;
+  }
+  .dimSlot .dimInfo {
+    flex: 1 1 auto; text-align: right; min-width: 0;
+    color: #5a6774; font-size: 10px; font-style: italic;
+    font-variant-numeric: tabular-nums;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .dimSlot.has-result .dimInfo {
+    color: #b8ecff; font-style: normal;
+  }
+  .dimSlot.drag-over {
+    border-color: #00e5ff;
+    border-style: solid;
+    background: rgba(0, 229, 255, 0.06);
+    box-shadow: 0 0 0 1px rgba(0, 229, 255, 0.35);
+  }
+  .dimSlot.drag-over .dimInfo { color: #00e5ff; }
+
   /* ---- indented field (secondary controls under a global parent) ---- */
   .field.indent {
     padding-left: 16px;
@@ -139,6 +183,44 @@ PATTERN_GEN_CSS = r"""
   }
   #ui .field input[type=number]:focus,
   #ui .field input[type=text]:focus { border-bottom-color: #00e5ff; }
+
+  /* ---- background color picker (native <input type="color">) ---- */
+  #ui .field input[type=color] {
+    flex: 0 0 28px;
+    width: 28px; height: 22px;
+    padding: 0; margin: 0 0 0 4px;
+    border: 1px solid #223040;
+    border-radius: 2px;
+    background: transparent;
+    cursor: pointer;
+  }
+  #ui .field input[type=color]:hover { border-color: #00e5ff; }
+  #ui .field input[type=color]::-webkit-color-swatch-wrapper { padding: 0; }
+  #ui .field input[type=color]::-webkit-color-swatch {
+    border: 0; border-radius: 1px;
+  }
+  #ui .field input[type=color]::-moz-color-swatch {
+    border: 0; border-radius: 1px;
+  }
+
+  /* ---- canvas-fit result info box ---- */
+  .canvas-fit-info {
+    margin-top: 6px;
+    padding: 6px 8px;
+    background: #0e1622;
+    border: 1px solid #223040;
+    border-radius: 2px;
+    color: #7b8794;
+    font-size: 10px;
+    font-family: inherit;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.5;
+    white-space: pre-wrap;
+  }
+  .canvas-fit-info[hidden] { display: none; }
+  .canvas-fit-info .hl { color: #00e5ff; font-weight: 700; }
+  .canvas-fit-info .ok { color: #b8ecff; }
+  .canvas-fit-info .warn { color: #ffe600; }
 
   #ui button.accent-red {
     border-color: rgba(255, 105, 125, 0.8);
@@ -286,14 +368,16 @@ PATTERN_GEN_PANEL_BODY = r"""
                  autocomplete="off" spellcheck="false"
                  title="Per-image rotation for #3, additive on global rotation. Drag or type."></div>
 
-        <div class="field"><label>Background</label>
+        <div class="field"><label>BG color</label>
           <input type="text" id="background" placeholder="transparent"
                  autocomplete="off" spellcheck="false"
-                 title="CSS color: hex (#RRGGBB) or common name. Empty = transparent."></div>
+                 title="CSS color: hex (#RRGGBB or bare RRGGBB), rgb(...), or common name (red, white, ...). Empty = transparent.">
+          <input type="color" id="backgroundPicker"
+                 title="Click to pick a color — syncs with the text field."></div>
       </div>
     </details>
 
-    <details class="section hidden" id="variationsSection">
+    <details class="section hidden" id="variationsSection" open>
       <summary>Variations</summary>
       <div class="section-body">
         <div class="field"><label>Count</label>
@@ -311,6 +395,33 @@ PATTERN_GEN_PANEL_BODY = r"""
           <input type="text" id="seed" placeholder="random"
                  autocomplete="off" spellcheck="false"
                  title="Optional integer seed for 'random' mode."></div>
+      </div>
+    </details>
+
+    <details class="section" open>
+      <summary>Canvas Fit</summary>
+      <div class="section-body">
+        <div class="dimSlot" id="dimSlot" data-role="dim-probe"
+             title="Drop an image or .kra file here to read its dimensions into W/H. Nothing is stored.">
+          <label>Probe</label>
+          <span class="dimInfo" id="dimInfo">drop image or .kra to read dims</span>
+        </div>
+        <div class="field"><label>Width</label>
+          <input type="text" id="canvasFitW" class="scrubInput"
+                 autocomplete="off" spellcheck="false"
+                 title="Target canvas width in pixels. Drag or type."></div>
+        <div class="field"><label>Height</label>
+          <input type="text" id="canvasFitH" class="scrubInput"
+                 autocomplete="off" spellcheck="false"
+                 title="Target canvas height in pixels. Drag or type."></div>
+        <div class="field"><label>Min repeat</label>
+          <input type="text" id="canvasFitMinRepeat" class="scrubInput"
+                 autocomplete="off" spellcheck="false"
+                 title="Minimum tiles per axis for the Fit algorithm. Fit will not pick fewer than this in either axis. Higher = more instances, smaller tiles. Default 4. Set to 1 to restore best-fit (may give 1×1). Drag or type."></div>
+        <div class="row">
+          <button id="canvasFitBtn" style="flex:1;">Fit to canvas</button>
+        </div>
+        <div id="canvasFitInfo" class="canvas-fit-info" hidden></div>
       </div>
     </details>
 

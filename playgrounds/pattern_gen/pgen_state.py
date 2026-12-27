@@ -6,12 +6,39 @@ config or image change.  On boot, `bootFetchState()` pulls the
 server's state (which the server may have loaded from disk at
 startup) into the client.
 
-Six panel buttons: Refresh, New, Save, Load, Save-to-file,
-Load-from-file — mirroring taggedimages' full action set.
+PARTIAL SYNC
+============
+`_doSync` sends only the top-level keys that differ from the last
+acked sync — `{mode}`, `{cfg}`, `{images}`, `{imageNames}`, or any
+combination.  The server's `/state` handler merges incoming keys into
+its existing state (`_merge`), so a partial payload updates only what
+changed.
 
-The state serialization includes images as base64 PNG data URLs.
-`state.imageDataUrls` caches them so re-serializing unchanged images
-is free.  Cache is invalidated on image load / clear / copy.
+Why this matters: `images` are base64 PNG data URLs.  For a 1920×1080
+source that's ~2 MB per image, ~6 MB for all three.  The previous
+`_doSync` sent all of them on **every** cfg change — every `scale`
+nudge, every `rotation` drag, every gap tweak re-transferred all the
+images.  Now a cfg-only change sends a few hundred bytes.
+
+Comparison strategy per key:
+
+    mode        direct ===
+    cfg         JSON.stringify (small dict)
+    images      element-wise ===, each element either null or a base64
+                string; identical dataUrl → identical string → fast ===
+    imageNames  element-wise ===
+
+`_lastSent*` holds the last successfully sent values.  Reset on
+load / new / boot so the next change pushes full state (once).
+
+IMAGE REUSE ON LOAD
+===================
+`_applyLoadedState` was decoding every base64 dataUrl into a fresh
+`Image` object on every load — 3× (base64 decode + PNG decode) per
+refresh.  Now if `state.imageDataUrls[i] === dataUrl` (same base64 as
+the current slot's cached dataUrl) and `state.images[i]` exists, the
+current `Image` object is reused — no decode, no allocation.  Only
+genuinely-changed images get re-decoded.
 """
 
 PGEN_STATE_JS = r"""
@@ -24,6 +51,29 @@ const SYNC_DEBOUNCE_MS = 250;
 let _syncTimer = null;
 let _version   = "";
 let _busy      = false;
+
+/* Last successfully-sent snapshot per top-level key, for partial sync.
+   null = unknown; next sync sends full state for that key. */
+let _lastSentMode       = null;
+let _lastSentCfgStr     = null;
+let _lastSentImages     = null;
+let _lastSentImageNames = null;
+
+function _resetLastSent() {
+  _lastSentMode       = null;
+  _lastSentCfgStr     = null;
+  _lastSentImages     = null;
+  _lastSentImageNames = null;
+}
+
+function _arraysEqual(a, b) {
+  if (!a || !b) return false;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
 
 async function _post(url, body) {
   try {
@@ -57,15 +107,6 @@ export function _ensureDataUrl(slot) {
   return state.imageDataUrls[slot];
 }
 
-function _serializeState() {
-  return {
-    mode:       state.mode,
-    cfg:        state.cfg,
-    images:     [0, 1, 2].map(i => _ensureDataUrl(i)),
-    imageNames: state.imageNames,
-  };
-}
-
 function _dataUrlToImage(dataUrl) {
   return new Promise((resolve, reject) => {
     const img = new Image();
@@ -96,13 +137,19 @@ export async function _applyLoadedState(data) {
 
   const dataUrls = (data.images || [null, null, null]).slice(0, 3);
   while (dataUrls.length < 3) dataUrls.push(null);
-  state.imageDataUrls = dataUrls.slice();
 
-  state.images = await Promise.all(dataUrls.map(async (url) => {
+  // Reuse current Image when the dataUrl is unchanged — skips decode.
+  const newImages = await Promise.all(dataUrls.map(async (url, i) => {
     if (!url) return null;
+    if (state.imageDataUrls[i] === url && state.images[i]) {
+      return state.images[i];
+    }
     try { return await _dataUrlToImage(url); }
     catch (e) { console.error("[state] image decode:", e); return null; }
   }));
+
+  state.images        = newImages;
+  state.imageDataUrls = dataUrls.slice();
 
   // Refresh panel UI
   const panel = await import("./pgen_panel.js");
@@ -115,10 +162,14 @@ export async function _applyLoadedState(data) {
   invalidateLayout();
   fitPatternToViewport();
   requestDraw();
+
+  // Reset partial-sync tracking: the next change sends full state once.
+  if (_syncTimer) { clearTimeout(_syncTimer); _syncTimer = null; }
+  _resetLastSent();
 }
 
 /* ==========================================================================
-   AUTO-SYNC
+   AUTO-SYNC — partial, debounced
    ========================================================================== */
 
 export function scheduleSync() {
@@ -128,8 +179,42 @@ export function scheduleSync() {
 
 async function _doSync() {
   _syncTimer = null;
-  const resp = await _post("/state", { op: "set", state: _serializeState() });
-  if (resp && resp.success && resp.version) _version = resp.version;
+
+  const payload = {};
+
+  if (state.mode !== _lastSentMode) {
+    payload.mode = state.mode;
+  }
+
+  const cfgStr = JSON.stringify(state.cfg);
+  if (cfgStr !== _lastSentCfgStr) {
+    payload.cfg = state.cfg;
+  }
+
+  const images = [
+    _ensureDataUrl(0),
+    _ensureDataUrl(1),
+    _ensureDataUrl(2),
+  ];
+  if (!_arraysEqual(images, _lastSentImages)) {
+    payload.images = images;
+  }
+
+  const names = state.imageNames;
+  if (!_arraysEqual(names, _lastSentImageNames)) {
+    payload.imageNames = names.slice();
+  }
+
+  if (Object.keys(payload).length === 0) return;
+
+  const resp = await _post("/state", { op: "set", state: payload });
+  if (resp && resp.success) {
+    _lastSentMode       = state.mode;
+    _lastSentCfgStr     = cfgStr;
+    _lastSentImages     = images.slice();
+    _lastSentImageNames = names.slice();
+    if (resp.version) _version = resp.version;
+  }
 }
 
 async function _flushSync() {
@@ -206,6 +291,10 @@ async function _newStateAction() {
 
     invalidateLayout();
     requestDraw();
+
+    if (_syncTimer) { clearTimeout(_syncTimer); _syncTimer = null; }
+    _resetLastSent();
+
     flashStatus("Cleared", "ok");
   } finally {
     _busy = false;

@@ -33,6 +33,7 @@ PLAYGROUND_PORTS: dict[str, int] = {
     # ---- Inpainting / outpainting / region masking --------------------
     # Krita canvas-driven mask editing.  Each produces a mask (or a
     # composite image) consumed by ComfyUI or by another playground.
+    "rmbg":         8785,
     "inpaint":      8774,
     "outpaint":     8768,
     "segment":      8773,
@@ -53,7 +54,7 @@ PLAYGROUND_PORTS: dict[str, int] = {
 
     # ---- Krita-aware image utilities ----------------------------------
     # Standalone image processing that reads or writes Krita documents.
-    "rmbg":         8785,
+    "watermark":    8794,
 
     # ---- Magi pipeline -------------------------------------------------
     # `magi` (crop + embed) produces the data `layout` consumes; the

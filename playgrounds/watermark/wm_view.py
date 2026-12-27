@@ -1,0 +1,388 @@
+"""
+wm_view.py — canvas rendering, pan/zoom, watermark drag chrome.
+
+Draw order (inside the world transform):
+
+    1. source canvas rect + (if image source and Show source on) the
+       source image itself, drawn at (0, 0) with the canvas dims
+    2. the watermark, positioned at its resolved (x, y) — computed from
+       cfg.anchor + cfg.marginX/marginY (or from state.dragPosition
+       during an active drag)
+    3. the chrome — dashed AABB around the watermark + 4 corner dots
+
+DRAG SEMANTICS
+==============
+    mousedown on the chrome AABB → watermark drag; sets
+                                   state.dragPosition to the new
+                                   top-left on every move
+    mousedown elsewhere          → pan the view
+    mouseup after watermark drag → convert dragPosition → (anchor,
+                                    marginX, marginY) via a 3×3 zone
+                                    test on the box's center, write
+                                    those into cfg, clear dragPosition,
+                                    dispatch "wm-cfg-changed"
+
+The 3×3 zone test picks the anchor whose zone contains the box's
+center.  That means dragging a small box from the bottom-right toward
+the top-left will (a) move it, and (b) re-anchor it as it crosses the
+zone boundaries.  This matches what the user sees: the margin inputs
+in the panel flip from "from bottom-right" to "from top-left" as the
+box crosses the middle of the canvas.
+"""
+
+WM_VIEW_JS = r"""
+import {
+  canvas, ctx, dpr, view, state, s2w, requestDraw,
+  computeWatermarkRect, positionToAnchorMargins,
+} from "./wm_core.js";
+
+/* ==========================================================================
+   DRAW
+   ========================================================================== */
+
+export function draw() {
+  const cw = window.innerWidth;
+  const ch = window.innerHeight;
+
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = "#0a0e14";
+  ctx.fillRect(0, 0, cw, ch);
+
+  _drawGrid(cw, ch);
+
+  ctx.save();
+  ctx.translate(view.panX, view.panY);
+  ctx.scale(view.zoom, view.zoom);
+
+  _drawSourceCanvas();
+  _drawWatermark();
+  _drawChrome();
+
+  ctx.restore();
+
+  _drawEmptyHint(cw, ch);
+  _drawViewportBorder(cw, ch);
+  _updateStatus();
+}
+
+function _drawGrid(cw, ch) {
+  ctx.save();
+  ctx.strokeStyle = "rgba(30, 40, 54, 0.35)";
+  ctx.lineWidth = 1;
+  const step = 100 * view.zoom;
+  if (step > 8) {
+    const ox = ((view.panX % step) + step) % step;
+    const oy = ((view.panY % step) + step) % step;
+    for (let x = ox; x < cw; x += step) {
+      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, ch); ctx.stroke();
+    }
+    for (let y = oy; y < ch; y += step) {
+      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(cw, y); ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+
+function _drawSourceCanvas() {
+  if (!state.sourceWidth || !state.sourceHeight) return;
+
+  const W = state.sourceWidth;
+  const H = state.sourceHeight;
+
+  ctx.fillStyle = "#0e1622";
+  ctx.fillRect(0, 0, W, H);
+
+  // Preview backdrop — image source only, behind Show-source toggle.
+  if (state.sourceKind === "image" && state.sourceImg && state.showSourceImage) {
+    ctx.drawImage(state.sourceImg, 0, 0, W, H);
+  }
+
+  ctx.strokeStyle = "rgba(0, 229, 255, 0.35)";
+  ctx.lineWidth = 1.2 / view.zoom;
+  ctx.setLineDash([6 / view.zoom, 6 / view.zoom]);
+  ctx.strokeRect(0, 0, W, H);
+  ctx.setLineDash([]);
+
+  ctx.save();
+  ctx.font = `700 ${12 / view.zoom}px 'JetBrains Mono', monospace`;
+  ctx.textAlign = "left";
+  ctx.textBaseline = "bottom";
+  ctx.fillStyle = "rgba(0, 229, 255, 0.55)";
+  ctx.fillText(`${W} \u00d7 ${H}`, 4 / view.zoom, -4 / view.zoom);
+  ctx.restore();
+}
+
+function _currentWmRect() {
+  if (!state.watermarkImg || !state.sourceWidth || !state.sourceHeight) {
+    return null;
+  }
+  const base = computeWatermarkRect(
+    state.cfg,
+    state.sourceWidth,
+    state.sourceHeight,
+    state.watermarkImg.width,
+    state.watermarkImg.height,
+  );
+  if (!base) return null;
+  if (state.dragPosition) {
+    return { ...base, x: state.dragPosition.x, y: state.dragPosition.y };
+  }
+  return base;
+}
+
+function _drawWatermark() {
+  const rect = _currentWmRect();
+  if (!rect) return;
+
+  const img = state.watermarkImg;
+  const iw = img.width;
+  const ih = img.height;
+
+  ctx.save();
+  ctx.translate(rect.x + rect.w / 2, rect.y + rect.h / 2);
+  ctx.rotate(rect.rotMod * Math.PI / 180);
+  if (state.cfg.flipH) ctx.scale(-1, 1);
+  if (state.cfg.flipV) ctx.scale(1, -1);
+  ctx.globalAlpha = Math.max(0, Math.min(100, state.cfg.opacity)) / 100;
+
+  const dw = iw * rect.scale;
+  const dh = ih * rect.scale;
+  ctx.drawImage(img, -dw / 2, -dh / 2, dw, dh);
+
+  ctx.restore();
+}
+
+function _drawChrome() {
+  const rect = _currentWmRect();
+  if (!rect) return;
+
+  ctx.save();
+  ctx.strokeStyle = "rgba(0, 229, 255, 0.9)";
+  ctx.lineWidth = 1.5 / view.zoom;
+  ctx.setLineDash([6 / view.zoom, 4 / view.zoom]);
+  ctx.strokeRect(rect.x, rect.y, rect.w, rect.h);
+  ctx.setLineDash([]);
+
+  ctx.fillStyle = "rgba(0, 229, 255, 0.85)";
+  const handleR = 4 / view.zoom;
+  for (const [hx, hy] of [
+    [rect.x, rect.y],
+    [rect.x + rect.w, rect.y],
+    [rect.x, rect.y + rect.h],
+    [rect.x + rect.w, rect.y + rect.h],
+  ]) {
+    ctx.beginPath();
+    ctx.arc(hx, hy, handleR, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+function _drawEmptyHint(cw, ch) {
+  if (state.sourceWidth && state.watermarkImg) return;
+  let msg, sub;
+  if (!state.sourceWidth) {
+    msg = "drop a .kra or image";
+    sub = "or use the Source dropzone in the panel";
+  } else {
+    msg = "drop a watermark image";
+    sub = "or use the Watermark dropzone in the panel";
+  }
+  ctx.save();
+  ctx.fillStyle = "#5a6774";
+  ctx.font = "700 13px 'JetBrains Mono', monospace";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(msg, cw / 2, ch / 2);
+  ctx.fillStyle = "#3d4756";
+  ctx.font = "600 10px 'JetBrains Mono', monospace";
+  ctx.fillText(sub, cw / 2, ch / 2 + 22);
+  ctx.restore();
+}
+
+function _drawViewportBorder(cw, ch) {
+  const M = 6;
+  ctx.strokeStyle = "#1e2836";
+  ctx.lineWidth = 0.8;
+  ctx.strokeRect(M + 0.5, M + 0.5, cw - 2 * M - 1, ch - 2 * M - 1);
+}
+
+let _lastStatusText = null;
+let _lastStatusClass = null;
+
+function _updateStatus() {
+  const el = document.getElementById("status");
+  if (!el) return;
+  let text, cls;
+
+  if (!state.sourceWidth || !state.watermarkImg) {
+    text = state.sourceWidth
+      ? "source ready \u00b7 load watermark"
+      : "load source";
+    cls = "warn";
+  } else {
+    const rect = _currentWmRect();
+    text =
+      `${state.sourceWidth}\u00d7${state.sourceHeight} px` +
+      `  \u00b7  wm ${rect ? rect.w : "?"}\u00d7${rect ? rect.h : "?"}` +
+      `  \u00b7  rot ${state.cfg.rotation}\u00b0` +
+      `  \u00b7  anchor ${state.cfg.anchor}` +
+      `  \u00b7  zoom ${(view.zoom * 100).toFixed(0)}%`;
+    cls = "ok";
+  }
+
+  if (text !== _lastStatusText) {
+    el.textContent = text;
+    _lastStatusText = text;
+  }
+  if (cls !== _lastStatusClass) {
+    el.className = cls;
+    _lastStatusClass = cls;
+  }
+}
+
+/* ==========================================================================
+   FIT TO VIEWPORT
+   ========================================================================== */
+
+export function fitToViewport() {
+  if (!state.sourceWidth || !state.sourceHeight) return;
+  const cw = window.innerWidth;
+  const ch = window.innerHeight;
+  const pad = 60;
+  const zx = (cw - pad * 2) / state.sourceWidth;
+  const zy = (ch - pad * 2) / state.sourceHeight;
+  view.zoom = Math.max(0.01, Math.min(zx, zy, 4));
+  view.panX = (cw - state.sourceWidth  * view.zoom) / 2;
+  view.panY = (ch - state.sourceHeight * view.zoom) / 2;
+}
+
+/* ==========================================================================
+   POINTER STATE
+   ========================================================================== */
+
+let _viewDrag = null;
+let _wmDrag   = null;
+
+function _hitWatermark(sx, sy) {
+  const rect = _currentWmRect();
+  if (!rect) return false;
+  const [wx, wy] = s2w(sx, sy);
+  return wx >= rect.x && wx <= rect.x + rect.w &&
+         wy >= rect.y && wy <= rect.y + rect.h;
+}
+
+/* ==========================================================================
+   CANVAS EVENTS
+   ========================================================================== */
+
+canvas.addEventListener("mousedown", (e) => {
+  if (e.button !== 0) return;
+  const rect = canvas.getBoundingClientRect();
+  const sx = e.clientX - rect.left;
+  const sy = e.clientY - rect.top;
+
+  if (_hitWatermark(sx, sy)) {
+    const wm = _currentWmRect();
+    _wmDrag = {
+      startSx: sx, startSy: sy,
+      startRectX: wm.x, startRectY: wm.y,
+      moved: false,
+    };
+    canvas.style.cursor = "grabbing";
+    return;
+  }
+
+  _viewDrag = {
+    startSx: sx, startSy: sy,
+    startPanX: view.panX, startPanY: view.panY,
+  };
+  canvas.style.cursor = "grabbing";
+});
+
+window.addEventListener("mousemove", (e) => {
+  const rect = canvas.getBoundingClientRect();
+  const sx = e.clientX - rect.left;
+  const sy = e.clientY - rect.top;
+
+  if (_wmDrag) {
+    const dx = (sx - _wmDrag.startSx) / view.zoom;
+    const dy = (sy - _wmDrag.startSy) / view.zoom;
+    if (!_wmDrag.moved && Math.hypot(dx, dy) > 2) _wmDrag.moved = true;
+    if (_wmDrag.moved) {
+      state.dragPosition = {
+        x: _wmDrag.startRectX + dx,
+        y: _wmDrag.startRectY + dy,
+      };
+      requestDraw();
+    }
+    return;
+  }
+
+  if (_viewDrag) {
+    view.panX = _viewDrag.startPanX + (sx - _viewDrag.startSx);
+    view.panY = _viewDrag.startPanY + (sy - _viewDrag.startSy);
+    requestDraw();
+    return;
+  }
+
+  if (_hitWatermark(sx, sy)) canvas.style.cursor = "grab";
+  else                       canvas.style.cursor = "default";
+});
+
+window.addEventListener("mouseup", () => {
+  if (_wmDrag) {
+    if (_wmDrag.moved && state.dragPosition) {
+      const rect = _currentWmRect();
+      const { anchor, mx, my } = positionToAnchorMargins(
+        state.sourceWidth, state.sourceHeight,
+        rect.w, rect.h,
+        state.dragPosition.x, state.dragPosition.y,
+      );
+      state.cfg.anchor  = anchor;
+      state.cfg.marginX = mx;
+      state.cfg.marginY = my;
+      window.dispatchEvent(new CustomEvent("wm-cfg-changed"));
+    }
+    state.dragPosition = null;
+    _wmDrag = null;
+    requestDraw();
+  }
+  if (_viewDrag) {
+    _viewDrag = null;
+    requestDraw();
+  }
+  canvas.style.cursor = "default";
+});
+
+canvas.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  const rect = canvas.getBoundingClientRect();
+  const mx = e.clientX - rect.left;
+  const my = e.clientY - rect.top;
+  const [bx, by] = s2w(mx, my);
+
+  const factor = e.deltaY < 0 ? 1.10 : 1 / 1.10;
+  view.zoom = Math.max(0.01, Math.min(20, view.zoom * factor));
+
+  view.panX = mx - bx * view.zoom;
+  view.panY = my - by * view.zoom;
+  requestDraw();
+}, { passive: false });
+
+window.addEventListener("keydown", (e) => {
+  const t = e.target;
+  if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" ||
+            t.tagName === "SELECT")) return;
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+  const k = e.key.toLowerCase();
+  if (k === "f") {
+    e.preventDefault();
+    fitToViewport();
+    requestDraw();
+  }
+});
+
+canvas.style.cursor = "default";
+"""

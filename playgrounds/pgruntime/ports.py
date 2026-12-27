@@ -92,6 +92,12 @@ PLAYGROUND_PORTS: dict[str, int] = {
     # nothing actually binds.
     "pattern_gen":  8792,
 
+    # ---- Standalone creative generators -------------------------------
+    # Self-contained image/text rendering tools.  Unlike the no-server
+    # block above, these do bind — they need state persistence (or, for
+    # `text_gen`, to serve font files from disk).
+    "text_gen":     8793,
+
     # ---- Orchestration / hub / panels ---------------------------------
     # Infrastructure that coordinates or presents other playgrounds.
     # The pgkit WebSocket hub, the workbench (iframe tab container),

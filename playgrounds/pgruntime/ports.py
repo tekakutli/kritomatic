@@ -47,6 +47,8 @@ PLAYGROUND_PORTS: dict[str, int] = {
     "remote_panel": 8772,
     "room":         8769,
     "text_wall":    8784,
+    # Client-side pattern designer (no server module, no routes).
+    "pattern_gen":  8792,
     # Captured-gallery: read-only viewer over interceptor's captures.
     "captured_gallery": 8786,
     # Non-playground service.  The pgkit hub serves every playground's

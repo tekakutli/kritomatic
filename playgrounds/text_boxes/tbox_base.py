@@ -1,49 +1,19 @@
 """
 tbox_base.py — text_boxes's project CSS and panel content.
 
-The shared shell — the `<html>`/`<head>` structure, the panel
-wrapper, the status line, the restore button, the "controlled
-remotely" banner, and the `<canvas>` — is provided by
-`pgkit.html_shell.page()`.  This file supplies the two pieces that
-are specific to text_boxes:
-
-    TEXT_BOXES_CSS          extras beyond pgkit's SHELL_CSS:
-                    plain text/number input styling, the item list,
-                    the coloured accent buttons, the cursor readout.
-
-    TEXT_BOXES_PANEL_BODY   the panel's field groups, lists, and buttons.
-                    The Apply button is gone: every editor field
-                    applies on commit (blur / Enter), via the
-                    per-item debounce buffer in
-                    tbox_panel_fields.py.
-
-EDITOR FIELD SEMANTICS
-======================
-Each editor field is a normal DOM input (text area, text, select).
-Its `onchange` (fires on blur or Enter) calls `_applyItemField` in
-tbox_panel_fields.py, which:
-
-    1. mutates board.items[i][key] immediately,
-    2. queues a per-item patch to /krita/patch_text in the debounce
-       buffer (250ms, keyed by item.id, batched across all edits on
-       that item),
-    3. fires pgkitNotifyLocal("item.<key>") — so the remote panel
-       sees the change within one animation frame.
-
-The set() for the same field (called by the remote client when a
-remote patch arrives) uses the same `_applyItemField`.  The kit's
-`_pgkitApplyingRemote` guard prevents the echo; the Krita round trip
-still happens because the remote edit is a real edit of the shape.
+DOCUMENT PICKER
+===============
+`<select id="docPicker">` sits at the top of the panel, above the
+refresh button.  It shows every document that has shapes, plus the
+currently-displayed document even if it has none.  Selecting a
+document switches the canvas to it.
 """
 
 # ----------------------------------------------------------------------------
-#  TEXT_BOXES_CSS — text_boxes-specific additions on top of pgkit's SHELL_CSS
+#  TEXT_BOXES_CSS
 # ----------------------------------------------------------------------------
 
 TEXT_BOXES_CSS = r"""
-  /* Plain <input type=text|number> — pgkit's SHELL_CSS only styles
-     `.scrubInput` and `<select>`; the editor fields here are neither
-     (they aren't scrubbable).  Same visual weight, no drag cursor. */
   #ui .field input[type=text],
   #ui .field input[type=number] {
     flex: 1 1 auto;
@@ -82,7 +52,13 @@ TEXT_BOXES_CSS = r"""
   #ui textarea:focus { border-color: #00e5ff; }
   #ui textarea:disabled { color: #3d4756; }
 
-  /* Item list — one row per text shape. */
+  #ui select#docPicker {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-size: 11px;
+    color: #00e5ff;
+  }
+
   .itemList {
     display:flex; flex-direction:column; gap:3px;
     margin:6px 0 0; max-height:180px; overflow-y:auto;
@@ -121,27 +97,12 @@ TEXT_BOXES_CSS = r"""
     flex:0 0 auto; font-size:9px; color:#5a6774;
   }
 
-  /* Coloured accent buttons. */
   #ui button#refreshBtn {
     border-color: rgba(0,229,255,0.72); color:#b8ecff;
   }
   #ui button#refreshBtn:hover {
     border-color:rgba(140,225,255,1.0);
     background:rgba(0,229,255,0.10); color:#d8f4ff;
-  }
-  #ui button#addFilesBtn {
-    border-color:rgba(120,220,255,0.72); color:#b8ecff;
-  }
-  #ui button#addFilesBtn:hover {
-    border-color:rgba(140,225,255,1.00);
-    background:rgba(120,220,255,0.10); color:#d8f4ff;
-  }
-  #ui button#openAllBtn {
-    border-color:rgba(255,200,90,0.72); color:#ffd89b;
-  }
-  #ui button#openAllBtn:hover {
-    border-color:rgba(255,200,90,1.00);
-    background:rgba(255,200,90,0.10); color:#ffe6b8;
   }
   #ui button.accent-red {
     border-color: rgba(255,105,125,0.80);
@@ -154,7 +115,39 @@ TEXT_BOXES_CSS = r"""
     background: rgba(220,90,110,0.12);
   }
 
-  /* Cursor readout — sits below the item list. */
+  #ui button#kritaCheckBtn {
+    border-color: rgba(140, 225, 160, 0.72);
+    color: #b8ecff;
+    font-size: 9px;
+    padding: 2px 8px;
+    width: auto;
+  }
+  #ui button#kritaCheckBtn:hover:not(:disabled) {
+    border-color: rgba(160, 240, 180, 1.00);
+    background: rgba(140, 225, 160, 0.10);
+    color: #d8ffe0;
+  }
+  #ui button#rebindDocBtn {
+    border-color: rgba(255, 200, 90, 0.72);
+    color: #ffd89b;
+    font-size: 9px;
+    padding: 2px 8px;
+    width: auto;
+  }
+  #ui button#rebindDocBtn:hover:not(:disabled) {
+    border-color: rgba(255, 200, 90, 1.00);
+    background: rgba(255, 200, 90, 0.10);
+    color: #ffe6b8;
+  }
+  #kritaStatus {
+    font-size: 10px;
+    color: #5a6774;
+    margin-left: 8px;
+  }
+  #kritaStatus.ok   { color: #00e5ff; }
+  #kritaStatus.bad  { color: #d48590; }
+  #kritaStatus.warn { color: #ffe600; }
+
   .cursorRow {
     display:flex; align-items:center; gap:8px;
     margin-top:10px; padding-top:6px;
@@ -181,28 +174,30 @@ TEXT_BOXES_CSS = r"""
 
 
 # ----------------------------------------------------------------------------
-#  TEXT_BOXES_PANEL_BODY — the panel's content
+#  TEXT_BOXES_PANEL_BODY
 # ----------------------------------------------------------------------------
 
 TEXT_BOXES_PANEL_BODY = r"""
+    <div class="field">
+      <label>Document</label>
+      <select id="docPicker">
+        <option value="">(loading…)</option>
+      </select>
+    </div>
+
     <div class="row">
       <button id="refreshBtn" title="Ask the daemon for every text shape (R)">
         Refresh from Krita
       </button>
     </div>
 
-    <div class="row">
-      <button id="addFilesBtn"
-              title="Pick .kra files to add to the board and open in Krita">
-        + Add files…
+    <div class="row" style="margin-top:4px;">
+      <button id="kritaCheckBtn">Check Krita</button>
+      <button id="rebindDocBtn"
+              title="Re-pin text_boxes to whatever document is currently active in Krita.  Use this if another playground or command stole activeDocument() while text_boxes was open.">
+        ⟲ Rebind doc
       </button>
-    </div>
-
-    <div class="row">
-      <button id="openAllBtn"
-              title="Open every picked file that Krita does not already have open">
-        Open all
-      </button>
+      <span id="kritaStatus">not checked</span>
     </div>
 
     <div class="row">

@@ -1,57 +1,104 @@
 """
 text_boxes_server.py — route handlers for text_boxes's HTTP endpoints.
 
-`pgkit.server.serve()` owns the actual HTTP server; this module supplies
-the routes dict it dispatches through.
+Built on the same shared pgruntime modules rmbg uses:
 
-    /log                 { tag, message }                browser error log
-    /debug               {}                              diagnostic dump
-    /krita/dump_text     {}                              pull every text shape
-    /krita/patch_text    { document_path, layer_name, text_index, patch }
-    /krita/activate      { name }
-    /krita/pick_files    {}                              native file picker
-    /krita/open          { path, add_view }              open a .kra in Krita
+    · `krita_pin`         — pinned target document state machine
+    · `standard_routes`   — version / comfy_status handlers
+    · `daemon_routes`     — daemon_route_handlers
+    · `daemon_registry`   — reregister_handler
+    · `ports`             — port_for
 
-LOG FORMAT
+DOCUMENT DISPLAY
+================
+The server no longer decides which document the canvas shows.  It
+returns *every* text shape across all open documents (plus a
+best-effort `active_document` field), and the client picks one to
+display.  Client-side state lives in `board.displayedDocumentPath`
+and `board.availableDocuments`.
+
+REBIND DOC
 ==========
-`_log(msg)` prints `[text_boxes] msg` with no timestamp.  Same shape
-as `[inpaint] ...`, `[multimask] ...`, `[segment] ...`,
-`[interceptor] ...`, `[board] ...`, and the
-`pgkit/server.py::_handle_log` output for `/__log` messages — one
-tagged-prefix convention across every playground, so a terminal
-running several side by side stays readable without a per-playground
-timestamp parser.  (`datetime` was previously used here for an
-`[HH:MM:SS]` prefix; it is now gone.)
+`/rebind_document` calls `krita_pin`'s rebind handler, then tries
+independently to detect the active document via
+`text_boxes_krita.get_active_document()`.  If either path finds the
+active doc, it is returned in the response as `active_document` and
+the client sets `board.displayedDocumentPath` to it.
 
-THE /log ROUTE
-==============
-Browser-side `reportError` in tbox_krita.py no longer posts here —
-it calls `console.error` and lets pgkit/panel_core.js's override
-route the message through `POST ./__log` (handled by
-`pgkit/server.py::_handle_log`).  This route is kept as a
-compatibility endpoint: any external caller that still POSTs `{tag,
-message}` gets a print in the standard `[text_boxes] js/{tag}: ...`
-format.  Nothing in the current tree reaches it.
+This makes rebind work even when krita_pin's internal pin state stays
+empty (`rebind: was '', now ''` in the terminal) — the fallback query
+is what actually finds the active document.
 """
+
+from __future__ import annotations
 
 import os
 import socket
 
-from . import text_boxes_krita
-
+from pgruntime import daemon_client as krita_client
+from pgruntime import krita_pin
+from pgruntime import standard_routes
+from pgruntime.daemon_registry import reregister_handler
+from pgruntime.daemon_routes import daemon_route_handlers
 from pgruntime.ports import port_for
 
-PLAYGROUND_PORT = port_for("text_boxes")
+from . import text_boxes_krita
 
 
-def _log(msg):
+PLAYGROUND_ID   = "text_boxes"
+PLAYGROUND_NAME = "Text boxes"
+PLAYGROUND_PORT = port_for(PLAYGROUND_ID)
+
+LAYER_SLOTS = []
+PARAM_SLOTS = []
+
+
+def _log(msg: str) -> None:
     print(f"[text_boxes] {msg}", flush=True)
 
 
-# ----------------------------------------------------------------------------
-#  Handlers — each takes a parsed JSON payload dict and returns a
-#  response dict.  `pgkit.server.serve` handles the wire.
-# ----------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+#  Shared pieces: pinned sender
+# ---------------------------------------------------------------------------
+
+_pin = krita_pin.make(krita_client, log_prefix="text_boxes")
+_h = daemon_route_handlers(send=_pin.send)
+
+
+# ---------------------------------------------------------------------------
+#  Handlers assembled from shared modules
+# ---------------------------------------------------------------------------
+
+handle_version = standard_routes.handle_version
+handle_status  = standard_routes.handle_status
+
+handle_playground_reregister = reregister_handler(
+    PLAYGROUND_ID, PLAYGROUND_NAME, PLAYGROUND_PORT,
+    layer_slots=LAYER_SLOTS,
+    param_slots=PARAM_SLOTS,
+)
+
+
+def handle_rebind_document(payload):
+    """Re-pin to whatever is active in Krita.
+
+    Tries `krita_pin`'s rebind handler first, then falls back to
+    `text_boxes_krita.get_active_document()` which tries multiple
+    daemon commands.  If either finds the active doc, it is returned
+    in the response so the client can update its displayed document.
+    """
+    result = _pin.rebind_handler(payload)
+    active = text_boxes_krita.get_active_document()
+    if active:
+        result["active_document"] = active
+        result["success"] = True
+        result["message"] = f"rebound to {active}"
+    return result
+
+
+# ---------------------------------------------------------------------------
+#  text_boxes-specific handlers
+# ---------------------------------------------------------------------------
 
 def handle_log(payload):
     tag = payload.get("tag", "js")
@@ -61,11 +108,6 @@ def handle_log(payload):
 
 
 def handle_debug(payload):
-    """Diagnostic: report daemon reachability and route table.
-
-    Hit this from a browser:  fetch('/debug', {method:'POST', body:'{}'})
-    or from curl:             curl -s -X POST http://127.0.0.1:<playground_port>/debug
-    """
     info = {
         "success": True,
         "cwd":     os.getcwd(),
@@ -84,13 +126,27 @@ def handle_debug(payload):
 
 
 def handle_dump_text(payload):
+    """Pull *every* text shape across every open Krita document.
+
+    The client filters to one document.  `active_document` is a
+    best-effort query — may be None.
+    """
     _log("dump_text")
     result = text_boxes_krita.dump_text_shapes()
     if not result.get("success"):
         _log(f"dump_text FAILED: {result.get('message')}")
-    else:
-        _log(f"dump_text ok: {len(result.get('shapes', []))} shape(s)")
-    return result
+        return result
+
+    shapes = result.get("shapes", [])
+    active = result.get("active_document") or text_boxes_krita.get_active_document()
+    n_docs = len(set(s.get("document_path") for s in shapes if s.get("document_path")))
+    _log(f"dump_text ok: {len(shapes)} shape(s) across {n_docs} doc(s)"
+         + (f", active={active!r}" if active else ""))
+    return {
+        "success":         True,
+        "shapes":          shapes,
+        "active_document": active,
+    }
 
 
 def handle_patch_text(payload):
@@ -132,16 +188,27 @@ def handle_open(payload):
     if not result.get("success"):
         _log(f"open FAILED: {result.get('message')}")
     else:
-        _log(f"open ok: name={result.get('name')!r}")
+        _log(f"open ok: name={result.get('name', '?')}")
     return result
 
 
+# ---------------------------------------------------------------------------
+#  Route table
+# ---------------------------------------------------------------------------
+
 ROUTES = {
-    "/log":               handle_log,
-    "/debug":             handle_debug,
-    "/krita/dump_text":   handle_dump_text,
-    "/krita/patch_text":  handle_patch_text,
-    "/krita/activate":    handle_activate,
-    "/krita/pick_files":  handle_pick_files,
-    "/krita/open":        handle_open,
+    "/version":               handle_version,
+    "/playground_reregister": handle_playground_reregister,
+    "/rebind_document":       handle_rebind_document,
+    "/log":                   handle_log,
+    "/debug":                 handle_debug,
+    "/krita/dump_text":       handle_dump_text,
+    "/krita/patch_text":      handle_patch_text,
+    "/krita/activate":        handle_activate,
+    "/krita/pick_files":      handle_pick_files,
+    "/krita/open":            handle_open,
+    "/krita/status":          _h["krita_status"],
+    "/comfy/status":          handle_status,
 }
+
+RAW_ROUTES = {}

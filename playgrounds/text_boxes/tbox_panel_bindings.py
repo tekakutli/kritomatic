@@ -2,42 +2,28 @@
 tbox_panel_bindings.py — buttons, remote actions, remote levels,
 pgkitHandleSelect, and pgkitBootSync.
 
-Exports: installPanelBindings, pgkitHandleSelect, pgkitBootSync,
-plus helper functions the boot module's actions use.
+DOCUMENT PICKER
+===============
+The panel's `<select id="docPicker">` lets the user switch which
+document the canvas shows.  Change handler sets
+`board.displayedDocumentPath` and re-refreshes.
 
-RETURN-YOUR-ASYNC-WORK
-======================
-Every action whose `run` calls an async function must `return` that
-call's Promise (or be `async function` itself).  pgkit's
-`pgkitRemoteHandleCommand` does `await entry.run(...)`; if the
-wrapper returns `undefined` — because it called the async function
-without returning it — the `await` resolves in one microtask, and
-the `command_result {ok: true}` fires *before* the async work has
-started.  A script that does `action action.X` then reads state
-immediately would race.
-
-The five `_*ByTarget` / `_*Action` helpers below all call an async
-function and therefore `return` that call.  The sync-only actions
-(arrangeGrid, fit, resetView, groupByFormat, exportCanvasJSON,
-saveBoard, clearBoard, deleteItem) do their work synchronously and
-return undefined, which is correct — there is nothing to wait on.
-
-The dynamically-imported `draw()` calls inside the sync helpers are
-fire-and-forget on purpose: a re-draw that would have happened
-anyway does not gate any state the caller reads.
+REBIND DOC
+==========
+`_rebindDocAction` POSTs `/rebind_document`, sets
+`board.displayedDocumentPath` from the response's `active_document`
+field if present, then calls `refreshFromKrita()`.
 """
 
 TEXT_BOXES_PANEL_BINDINGS_JS = r"""
 import {
-  board, view, bringToTop, arrangeGrid, fitAll, groupByFormat,
-  _documentSlots, _invalidateDocLayout, _docLayout, _pathBasename,
-  addWantedPath,
+  board, bringToTop, arrangeGrid, fitAll, groupByFormat,
 } from "./tbox_core.js";
-import { syncItemList, exportCanvasJSON, clearCursorReadout } from "./tbox_panel_lists.js";
+import { syncItemList, syncDocPicker, exportCanvasJSON, clearCursorReadout } from "./tbox_panel_lists.js";
 import { _syncEditor, syncPanelSliders } from "./tbox_panel_fields.js";
 import {
-  refreshFromKrita, pickFilesViaServer, openAllClosed,
-  activateItemDocument, openOneFileInKrita,
+  refreshFromKrita, activateItemDocument,
+  kritaClient, checkKritaStatus, rebindDocument,
 } from "./tbox_krita.js";
 import {
   saveBoardJSON, promptLoadBoard, loadBoardFromText,
@@ -47,6 +33,36 @@ import {
   pgkitNotifyAll,
 } from "./pgkit/remote_client.js";
 import { flashStatus } from "./pgkit/panel_core.js";
+import { installKritaStatusCheck }
+  from "./pgruntime/js/daemon_client.js";
+
+/* ==========================================================================
+   KRITA STATUS CHECK — shared factory
+   ========================================================================== */
+
+const _kritaCheck = installKritaStatusCheck({
+  client:   kritaClient,
+  titleOk:  "Kritomatic daemon at localhost:12346",
+  titleBad: "Start Krita with the Kritomatic Daemon plugin enabled",
+});
+
+/* ==========================================================================
+   REBIND DOC
+   ========================================================================== */
+
+async function _rebindDocAction() {
+  flashStatus("rebinding target document…", "");
+  const data = await rebindDocument();
+  if (!data || !data.success) {
+    flashStatus("rebind failed: " + ((data && data.message) || "unknown"), "bad");
+    return;
+  }
+  if (data.active_document) {
+    board.displayedDocumentPath = data.active_document;
+  }
+  flashStatus(data.message || "rebound", "ok");
+  await refreshFromKrita();
+}
 
 /* ==========================================================================
    HELPERS
@@ -78,8 +94,6 @@ function _clearBoardAction() {
   if (board.items.length === 0) return;
   board.items = [];
   board.selectedIdx = -1;
-  _documentSlots.clear();
-  _invalidateDocLayout();
   board._scaleUserSet = false;
   board._autoFitDone  = false;
   syncItemList();
@@ -94,9 +108,6 @@ function _activateSelectedAction() {
   const it = (idx >= 0 && idx < board.items.length) ? board.items[idx] : null;
   if (!it) { flashStatus("no card selected", "warn"); return; }
   flashStatus("activating " + (it.documentName || "document"), "ok");
-  // Return the promise — the fetch completes *after* this function
-  // returns, and command_result must fire on the fetch, not on the
-  // dispatch.
   return activateItemDocument(it);
 }
 
@@ -125,60 +136,14 @@ function _deleteItemByTarget(payload) {
   import("./tbox_dispatch.js").then(m => m.draw()).catch(() => {});
 }
 
-function _openDocumentByTarget(payload) {
-  if (!payload || !payload.target) return;
-  const name = payload.target.name || "";
-  const prefix = "document.";
-  if (!name.startsWith(prefix)) return;
-  const paths = _sortedDocumentPaths();
-  const idx = parseInt(name.slice(prefix.length), 10);
-  if (!(idx >= 0 && idx < paths.length)) return;
-  return openOneFileInKrita(paths[idx]);
-}
-
-function _addFilesWithPaths(payload) {
-  if (!payload || typeof payload.paths !== "string") return;
-  const parts = payload.paths.split(";").map(s => s.trim()).filter(Boolean);
-  for (const p of parts) addWantedPath(p);
-  syncItemList();
-  import("./tbox_dispatch.js").then(m => m.draw()).catch(() => {});
-  // openAllClosed is async — return it so the command_result fires
-  // when the open calls and the trailing refresh complete, not when
-  // they are dispatched.
-  return openAllClosed();
-}
-
 function _loadBoardFromPayload(payload) {
   if (!payload || typeof payload.board_json !== "string") return;
-  // loadBoardFromText is async (it re-parses, applies, refreshes from
-  // Krita, re-applies).  Return the promise so a subsequent step does
-  // not run against the pre-load scene.
   return loadBoardFromText(payload.board_json);
-}
-
-function _sortedDocumentPaths() {
-  return _docLayout().map(e => e.path);
 }
 
 /* ==========================================================================
    REMOTE LEVELS
    ========================================================================== */
-
-pgkitRegisterLevel("documents", {
-  label: "Documents",
-  items: () => {
-    const paths = _sortedDocumentPaths();
-    return paths.map((path, i) => {
-      const slot = _documentSlots.get(path);
-      return {
-        name:  "document." + i,
-        label: (slot && slot.name) || _pathBasename(path),
-      };
-    });
-  },
-  selected: () => null,
-  parent:   () => null,
-});
 
 pgkitRegisterLevel("items", {
   label: "Items",
@@ -188,15 +153,7 @@ pgkitRegisterLevel("items", {
     extra: { documentName: it.documentName, layerName: it.layerName },
   })),
   selected: () => board.selectedIdx >= 0 ? "item." + board.selectedIdx : null,
-  parent: () => {
-    const idx = board.selectedIdx;
-    const it  = (idx >= 0 && idx < board.items.length) ? board.items[idx] : null;
-    if (!it) return null;
-    const paths = _sortedDocumentPaths();
-    const di = paths.indexOf(it.documentPath);
-    if (di < 0) return null;
-    return { level: "documents", name: "document." + di };
-  },
+  parent:   () => null,
 });
 
 /* ==========================================================================
@@ -205,26 +162,6 @@ pgkitRegisterLevel("items", {
 
 export function pgkitHandleSelect(level, name) {
   if (typeof name !== "string") return false;
-
-  if (level === "documents") {
-    const prefix = "document.";
-    if (!name.startsWith(prefix)) return false;
-    const idx = parseInt(name.slice(prefix.length), 10);
-    const paths = _sortedDocumentPaths();
-    if (!(idx >= 0 && idx < paths.length)) return false;
-    const targetPath = paths[idx];
-    for (let i = 0; i < board.items.length; i++) {
-      if (board.items[i].documentPath === targetPath) {
-        board.selectedIdx = i;
-        bringToTop(i);
-        syncItemList();
-        _syncEditor();
-        import("./tbox_dispatch.js").then(m => m.draw()).catch(() => {});
-        return true;
-      }
-    }
-    return false;
-  }
 
   if (level === "items") {
     const prefix = "item.";
@@ -248,8 +185,6 @@ export function pgkitHandleSelect(level, name) {
 
 export function installPanelBindings() {
   const refreshBtn    = document.getElementById("refreshBtn");
-  const addFilesBtn   = document.getElementById("addFilesBtn");
-  const openAllBtn    = document.getElementById("openAllBtn");
   const gridBtn       = document.getElementById("gridBtn");
   const fitBtn        = document.getElementById("fitBtn");
   const resetBtn      = document.getElementById("resetBtn");
@@ -258,10 +193,10 @@ export function installPanelBindings() {
   const saveBtn       = document.getElementById("saveSceneBtn");
   const loadBtn       = document.getElementById("loadSceneBtn");
   const exportJsonBtn = document.getElementById("exportJsonBtn");
+  const rebindDocBtn  = document.getElementById("rebindDocBtn");
+  const docPicker     = document.getElementById("docPicker");
 
   if (refreshBtn)    refreshBtn.addEventListener("click", refreshFromKrita);
-  if (addFilesBtn)   addFilesBtn.addEventListener("click", pickFilesViaServer);
-  if (openAllBtn)    openAllBtn.addEventListener("click", openAllClosed);
   if (gridBtn)       gridBtn.addEventListener("click", _arrangeGridAction);
   if (fitBtn)        fitBtn.addEventListener("click", _fitAction);
   if (resetBtn)      resetBtn.addEventListener("click", _resetViewAction);
@@ -270,6 +205,16 @@ export function installPanelBindings() {
   if (saveBtn)       saveBtn.addEventListener("click", saveBoardJSON);
   if (loadBtn)       loadBtn.addEventListener("click", () => promptLoadBoard());
   if (exportJsonBtn) exportJsonBtn.addEventListener("click", exportCanvasJSON);
+  if (rebindDocBtn)  rebindDocBtn.addEventListener("click", _rebindDocAction);
+
+  if (docPicker) {
+    docPicker.addEventListener("change", () => {
+      const v = docPicker.value;
+      if (!v) return;
+      board.displayedDocumentPath = v;
+      refreshFromKrita();
+    });
+  }
 }
 
 /* ==========================================================================
@@ -283,31 +228,21 @@ pgkitRegisterAction("action.refreshFromKrita", {
   meta: { variant: "plain" },
 });
 
-pgkitRegisterAction("action.addFiles", {
-  label: "+ Add files…",
+pgkitRegisterAction("action.rebindDoc", {
+  label: "Rebind doc",
   scope: "global",
-  run: pickFilesViaServer,
+  run: _rebindDocAction,
   meta: {
     variant: "plain",
-    description: "Opens the native file picker on the server machine. Use action.addFilesWithPaths to add files by path from a remote client.",
+    description: "Re-pin text_boxes to the currently active Krita document.",
   },
 });
 
-pgkitRegisterAction("action.addFilesWithPaths", {
-  label: "+ Add files by path",
-  scope: "all",
-  level: "items",
-  run: _addFilesWithPaths,
-  meta: {
-    variant: "primary",
-    requires: [
-      { name: "paths", kind: "text", label: "paths (semicolon-separated)" },
-    ],
-  },
-});
-
-pgkitRegisterAction("action.openAll", {
-  label: "Open all", scope: "global", run: openAllClosed, meta: { variant: "plain" },
+pgkitRegisterAction("action.checkKrita", {
+  label: "Check Krita",
+  scope: "global",
+  run: _kritaCheck,
+  meta: { variant: "plain" },
 });
 
 pgkitRegisterAction("action.arrangeGrid", {
@@ -365,11 +300,6 @@ pgkitRegisterAction("action.deleteItem", {
   appliesTo: () => true, run: _deleteItemByTarget, meta: { variant: "danger" },
 });
 
-pgkitRegisterAction("action.openDocument", {
-  label: "Open", scope: "row", level: "documents",
-  appliesTo: () => true, run: _openDocumentByTarget, meta: { variant: "primary" },
-});
-
 /* ==========================================================================
    BOOT HOOK
    ========================================================================== */
@@ -377,7 +307,9 @@ pgkitRegisterAction("action.openDocument", {
 export function pgkitBootSync() {
   syncPanelSliders();
   syncItemList();
+  syncDocPicker();
   _syncEditor();
+  _kritaCheck();
   refreshFromKrita();
 }
 """

@@ -1,35 +1,15 @@
 """
-tbox_panel_lists.py — the item list, the cursor readout, and the
-canvas-JSON export.
+tbox_panel_lists.py — the item list, the cursor readout, the document
+picker, and the canvas-JSON export.
 
-ES module.  Exports the three DOM/refresh functions the boot module
-uses:
-
-    syncItemList         rebuild the panel's list of text shapes
-    updateCursorReadout  map the cursor to a document and coordinates
-    clearCursorReadout   blank the readout when the mouse leaves
-    exportCanvasJSON     download a JSON dump of every object
-
-`syncItemList` ends with `pgkitNotifyEntities()` — the item list is
-one of the two entity levels the remote panel consumes.
-
-DOM-WRITE GUARDS
-================
-`updateCursorReadout` runs on every mousemove.  It caches the last
-doc text, position text, and color-class name, and only reassigns
-when the value actually changed.  Without the guards, the browser
-performed a style recalc on every mouse pixel — measurable at high
-hover frequencies.  The color is tracked as a short string key
-("dim", "dim2", "brt", "accent") rather than read back from
-`style.color`, because the latter is normalized by the browser to
-"rgb(...)" form and never matches the hex string we wrote.
+`syncDocPicker()` populates the `<select id="docPicker">` from
+`board.availableDocuments` and highlights `board.displayedDocumentPath`.
 """
 
 TEXT_BOXES_PANEL_LISTS_JS = r"""
 import {
-  board, b2s, view, _rgba, _documentSlots, _docLayout, _invalidateDocLayout,
-  documentAtBoardPoint, bringToTop, _contentBounds, _pathBasename,
-  DOCUMENT_GAP,
+  board, b2s, view, _rgba, _docLayout, documentAtBoardPoint,
+  bringToTop, _contentBounds, _pathBasename,
 } from "./tbox_core.js";
 import { _syncEditor } from "./tbox_panel_fields.js";
 import { pgkitNotifyEntities } from "./pgkit/remote_client.js";
@@ -99,6 +79,35 @@ export function syncItemList() {
   }
 
   pgkitNotifyEntities();
+}
+
+/* ==========================================================================
+   DOCUMENT PICKER
+   ========================================================================== */
+
+export function syncDocPicker() {
+  const sel = document.getElementById("docPicker");
+  if (!sel) return;
+  sel.innerHTML = "";
+
+  if (board.availableDocuments.length === 0) {
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = "(no documents)";
+    sel.appendChild(opt);
+    sel.disabled = true;
+    return;
+  }
+
+  sel.disabled = false;
+  for (const d of board.availableDocuments) {
+    const opt = document.createElement("option");
+    opt.value = d.path;
+    opt.textContent = d.name + " \u00b7 " + d.shapeCount
+      + " shape" + (d.shapeCount === 1 ? "" : "s");
+    if (d.path === board.displayedDocumentPath) opt.selected = true;
+    sel.appendChild(opt);
+  }
 }
 
 /* ==========================================================================
@@ -198,28 +207,18 @@ export function exportCanvasJSON() {
       scaleUserSet:  board._scaleUserSet,
       autoFitDone:   board._autoFitDone,
       showWordBoxes: board.showWordBoxes,
-      documentGap:   DOCUMENT_GAP,
     },
+    document: board.documentPath
+      ? {
+          path:   board.documentPath,
+          name:   board.documentName || _pathBasename(board.documentPath),
+          width:  board.documentWidth,
+          height: board.documentHeight,
+        }
+      : null,
     contentBounds: _contentBounds(),
-    documentSlots: [],
     items:         [],
   };
-
-  for (const entry of _docLayout()) {
-    const [scrX, scrY] = b2s(entry.bx, entry.by);
-    data.documentSlots.push({
-      index: entry.slot.index,
-      name:  entry.slot.name || "",
-      docW:  entry.docW,
-      docH:  entry.docH,
-      board: {
-        x: entry.bx, y: entry.by, w: entry.bw, h: entry.bh,
-        screenX: scrX, screenY: scrY,
-        screenW: entry.bw * view.zoom,
-        screenH: entry.bh * view.zoom,
-      },
-    });
-  }
 
   for (const it of board.items) {
     const [scrX, scrY] = b2s(it.bx, it.by);

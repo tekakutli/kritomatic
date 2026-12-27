@@ -2,11 +2,9 @@
 tbox_scene.py — save and load the board.
 
 ES module.  Exports the scene read/write functions.  The scene format
-is deliberately settings-only: board defaults, view state, and each
-item's z-order.  Items themselves are always re-pulled from Krita;
-board rectangles are recomputed from document slots by
-`_rebaseAllItems`.  A saved board is therefore a stable set of
-settings, not a snapshot of a layout that will go stale.
+is settings-only: board defaults, view state, and each item's z-order.
+Items are always re-pulled from Krita; board rectangles are recomputed
+from document bounds by `_rebaseAllItems`.
 
 SCENE CONTENTS
 ==============
@@ -14,17 +12,9 @@ SCENE CONTENTS
     type          "text_boxes_scene"
     board         defaultWidth, gridGap, showWordBoxes, boardScale
     view          zoom, panX, panY
-    items         per-item { id, bx, by, bw, bh, bz } — position
-                  data is re-derived on load, but bz survives so a
-                  user's manual stacking is preserved across reloads
-
-REMOTE NOTIFICATION
-===================
-`applyBoardScene` replaces the board's settings and view state, so
-it ends with `pgkitNotifyAll()` — one patch reaches the wire with
-every value any registered field reads, on the next animation frame.
-`saveBoardJSON` is read-only from the model's perspective and does
-not notify.
+    items         per-item { id, bx, by, bw, bh, bz } — position data
+                  is re-derived on load, but bz survives so a user's
+                  manual stacking is preserved across reloads
 """
 
 SCENE_JS = r"""

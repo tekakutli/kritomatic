@@ -1,83 +1,48 @@
 """
 tbox_krita.py — fetch glue for the /krita endpoints.
 
-ES module.  Exports the async fetch wrappers, error reporters, and
-open/refresh helpers.  All POSTs return JSON with a `success` flag;
-a non-success response is mirrored to the server's terminal via
-`console.error`, which pgkit/panel_core.js's console override routes
-to `POST ./__log`.
+SINGLE-DOCUMENT DISPLAY
+=======================
+`refreshFromKrita` fetches ALL shapes from `/krita/dump_text`, extracts
+the set of available documents into `board.availableDocuments`,
+resolves `board.displayedDocumentPath` (kept if still valid, else
+default = active_document or most-shapes), filters shapes to that doc,
+and hands the filtered set to `mergeIncomingShapes`.
 
-EXPORTS
-=======
-    reportError(tag, message)     console.error only (mirrored by
-                                  pgkit/panel_core.js's override)
-    refreshFromKrita()            POST /krita/dump_text, merge the
-                                  result into the board, then
-                                  refresh the panel and canvas
-    activateItemDocument(it)      POST /krita/activate
-    pickFilesViaServer()          POST /krita/pick_files (native
-                                  dialog on the server machine)
-    openOneFileInKrita(path)      POST /krita/open, returns boolean
-    openAllClosed()               open every wanted path that is
-                                  not already open, then refresh
-
-The single-flight `_refreshInFlight` guard prevents two concurrent
-`dump_text` requests from clobbering each other's responses.
-
-REPORTERROR — WHY IT IS A THIN WRAPPER
-======================================
-Earlier this file carried two error channels:
-
-    1. a POST to /log, which text_boxes_server.py printed to the
-       terminal; and
-    2. a `console.error` call.
-
-With `pgkit/panel_core.js`'s console override in place, the second
-channel already mirrors to the server's terminal (`POST ./__log`
-→ `pgkit/server.py::_handle_log`).  The first channel is therefore
-redundant — each error was landing in the terminal twice, once as
-`[text_boxes] js/{tag}: ...` from /log and once as
-`[text_boxes] console-error: [{tag}] ...` from ./__log.
-
-`reportError` is now a single-channel wrapper over `console.error`.
-The `/log` route is kept in `text_boxes_server.py` (harmless dead
-endpoint) so any external caller posting there still gets a print,
-but nothing in this file reaches for it.
-
-The window-level hooks (`error` and `unhandledrejection`) that used
-to live here are also removed.  `pgkit/panel_core.js` installs one
-pair of hooks for the whole page; doubling them meant every uncaught
-error and unhandled rejection landed in the terminal twice — once as
-`js-error` / `js-rejection` from panel_core, once as `console-error`
-from this file's own hook that called `reportError` which called
-`console.error`.
+REBIND DOC
+==========
+`rebindDocument()` POSTs to `/rebind_document`.  The server returns
+`{success, message, active_document?}`.  `_rebindDocAction` (in
+tbox_panel_bindings.py) sets `board.displayedDocumentPath` from
+`active_document` if present, then calls `refreshFromKrita()`.
 """
 
 KRITA_JS = r"""
-import { board, fitAll, addWantedPath, closedWantedPaths,
-         mergeIncomingShapes }
-  from "./tbox_core.js";
-import { syncItemList }      from "./tbox_panel_lists.js";
-import { _syncEditor }       from "./tbox_panel_fields.js";
-import { draw }              from "./tbox_dispatch.js";
-import { flashStatus }       from "./pgkit/panel_core.js";
+import {
+  board, fitAll, mergeIncomingShapes, _pathBasename,
+} from "./tbox_core.js";
+import { syncItemList, syncDocPicker } from "./tbox_panel_lists.js";
+import { _syncEditor } from "./tbox_panel_fields.js";
+import { draw } from "./tbox_dispatch.js";
+import { flashStatus } from "./pgkit/panel_core.js";
+import { makeKritaClient } from "./pgruntime/js/daemon_client.js";
+
+/* ==========================================================================
+   KRITA CLIENT — shared factory, same as rmbg
+   ========================================================================== */
+
+export const kritaClient = makeKritaClient({
+  krita_status:   "/krita/status",
+  active_state:   "/comfy/active_state",
+  resource_image: "/krita/resource_image",
+  import_image:   "/krita/import",
+});
+
+export const checkKritaStatus = kritaClient.checkKritaStatus;
 
 /* ==========================================================================
    ERROR REPORTING
-   ==========================================================================
-   Thin wrapper over console.error.  pgkit/panel_core.js's console
-   override mirrors every console.error call to POST ./__log, which
-   the playground server prints to its stdout.  This is the one
-   channel for text_boxes's handled errors (try/catch failures).  See
-   the module docstring, REPORTERROR — WHY IT IS A THIN WRAPPER.
-
-   The tag becomes a bracketed prefix inside the message: a caller
-   that passes tag="refresh" and message="file not found" produces a
-   terminal line reading
-       [text_boxes] console-error: [refresh] file not found
-   where `[text_boxes]` is the document.title-derived playground
-   prefix and `console-error` is the class set by panel_core's
-   override. */
+   ========================================================================== */
 
 export function reportError(tag, message) {
   try {
@@ -86,7 +51,24 @@ export function reportError(tag, message) {
 }
 
 /* ==========================================================================
-   REFRESH
+   REBIND DOC
+   ========================================================================== */
+
+export async function rebindDocument() {
+  try {
+    const res = await fetch("/rebind_document", {
+      method:  "POST",
+      headers: { "Content-Type": "application/json" },
+      body:    "{}",
+    });
+    return await res.json();
+  } catch (e) {
+    return { success: false, message: e.message };
+  }
+}
+
+/* ==========================================================================
+   REFRESH — picker logic + client-side filtering
    ========================================================================== */
 
 let _refreshInFlight = false;
@@ -109,7 +91,6 @@ export async function refreshFromKrita() {
       headers: { "Content-Type": "application/json" },
       body:    "{}",
     });
-    console.log("[refresh] ← HTTP " + res.status);
     payload = await res.json();
   } catch (err) {
     console.error("[refresh] fetch or parse failed:", err);
@@ -122,7 +103,6 @@ export async function refreshFromKrita() {
   }
 
   _refreshInFlight = false;
-  console.log("[refresh] payload:", payload);
 
   if (!payload || !payload.success) {
     const msg = (payload && payload.message) ? payload.message : "unknown error";
@@ -134,19 +114,80 @@ export async function refreshFromKrita() {
     return;
   }
 
-  mergeIncomingShapes(payload.shapes || []);
+  const allShapes = payload.shapes || [];
+  const active    = payload.active_document || null;
+
+  /* ---- Extract available documents from the full dump ---- */
+  const docMap = new Map();
+  for (const s of allShapes) {
+    const p = s.document_path;
+    if (!p) continue;
+    if (!docMap.has(p)) {
+      docMap.set(p, {
+        path:       p,
+        name:       _pathBasename(p),
+        shapeCount: 0,
+      });
+    }
+    docMap.get(p).shapeCount++;
+  }
+
+  /* ---- Resolve displayed document ----
+     Keep current selection if it's set.  Otherwise pick: active
+     (if present in dump) or most-shapes. */
+  if (!board.displayedDocumentPath) {
+    if (active && docMap.has(active)) {
+      board.displayedDocumentPath = active;
+    } else if (docMap.size > 0) {
+      let best = null;
+      for (const d of docMap.values()) {
+        if (!best || d.shapeCount > best.shapeCount) best = d;
+      }
+      if (best) board.displayedDocumentPath = best.path;
+    }
+  }
+
+  /* Include the displayed doc in the picker even if it has no shapes
+     (e.g. after a rebind to an empty document). */
+  if (board.displayedDocumentPath
+      && !docMap.has(board.displayedDocumentPath)) {
+    docMap.set(board.displayedDocumentPath, {
+      path:       board.displayedDocumentPath,
+      name:       _pathBasename(board.displayedDocumentPath),
+      shapeCount: 0,
+    });
+  }
+
+  board.availableDocuments = Array.from(docMap.values())
+    .sort((a, b) => {
+      if (a.path === board.displayedDocumentPath) return -1;
+      if (b.path === board.displayedDocumentPath) return 1;
+      return b.shapeCount - a.shapeCount;
+    });
+
+  /* ---- Filter to the displayed document ---- */
+  const shapes = board.displayedDocumentPath
+    ? allShapes.filter(s => s.document_path === board.displayedDocumentPath)
+    : [];
+
+  mergeIncomingShapes(shapes);
 
   if (statusEl) {
     const n = board.items.length;
-    statusEl.textContent = "loaded " + n + " text shape" + (n === 1 ? "" : "s");
-    statusEl.className   = "ok";
+    const docName = board.documentName || "(no document)";
+    statusEl.textContent = n === 0
+      ? "loaded 0 shapes from " + docName
+      : "loaded " + n + " text shape" + (n === 1 ? "" : "s")
+        + " from " + docName;
+    statusEl.className = "ok";
   }
 
   syncItemList();
+  syncDocPicker();
   _syncEditor();
   draw();
 
-  if (!board._autoFitDone && board.items.length > 0) {
+  if (!board._autoFitDone) {
     board._autoFitDone = true;
     fitAll();
   }
@@ -170,45 +211,7 @@ export async function activateItemDocument(it) {
 }
 
 /* ==========================================================================
-   FILE PICKER
-   ========================================================================== */
-
-export async function pickFilesViaServer() {
-  const statusEl = document.getElementById("status");
-  if (statusEl) {
-    statusEl.textContent = "opening file picker…";
-    statusEl.className   = "";
-  }
-  try {
-    const res = await fetch("/krita/pick_files", { method: "POST" });
-    const payload = await res.json();
-    if (!payload || !payload.success) {
-      const msg = (payload && payload.message) ? payload.message : "unknown";
-      reportError("picker", msg);
-      if (statusEl) {
-        statusEl.textContent = "picker failed: " + msg;
-        statusEl.className   = "bad";
-      }
-      return;
-    }
-    const paths = payload.paths || [];
-    if (paths.length === 0) {
-      flashStatus("no files picked", "warn");
-      return;
-    }
-    for (const p of paths) addWantedPath(p);
-    syncItemList();
-    draw();
-    flashStatus("added " + paths.length + " file(s); opening…", "ok");
-    await openAllClosed();
-  } catch (err) {
-    reportError("picker", err.message);
-    flashStatus("picker request failed: " + err.message, "bad");
-  }
-}
-
-/* ==========================================================================
-   OPEN
+   OPEN (single file)
    ========================================================================== */
 
 export async function openOneFileInKrita(path) {
@@ -228,28 +231,5 @@ export async function openOneFileInKrita(path) {
     reportError("open", err.message);
     return false;
   }
-}
-
-export async function openAllClosed() {
-  const closed = closedWantedPaths();
-  if (closed.length === 0) {
-    await refreshFromKrita();
-    flashStatus("everything already open", "ok");
-    return;
-  }
-
-  const statusEl = document.getElementById("status");
-  let opened = 0;
-  for (let i = 0; i < closed.length; i++) {
-    if (statusEl) {
-      statusEl.textContent =
-        "opening " + (i + 1) + " / " + closed.length + ": " + closed[i].name;
-      statusEl.className = "";
-    }
-    const ok = await openOneFileInKrita(closed[i].path);
-    if (ok) opened++;
-  }
-
-  await refreshFromKrita();
 }
 """

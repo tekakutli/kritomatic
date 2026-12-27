@@ -2,32 +2,12 @@
 text_boxes_html.py — assemble text_boxes's HTML page and module
 manifest.
 
-Entry point.  `render()` is the only public function; it asks
-pgkit's `page()` to build the shell, passing the project's
-`_MODULE_SOURCES` dict (one entry per JS file — kit's own modules
-plus every text_boxes module) and the name of the boot module.
+Uses `pgruntime_modules()` for the shared pgruntime JS bundle — same
+as rmbg.  That gives the page `makeKritaClient`, `installKritaStatusCheck`,
+and the rest of the shared JS surface the new panel bindings rely on.
 
-`_boot.js` imports, in order:
-
-    · "./tbox_panel_scrubs.js"          (side effect: field registrations)
-    · installShellControls              from pgkit/shell
-    · setRemoteDraw/Select/Deselect     from pgkit/remote_client
-    · setPanelDraw                      from pgkit/panel_core
-    · installEditorBindings,
-      _syncEditor, syncPanelSliders     from tbox_panel_fields
-    · installPanelBindings,
-      pgkitHandleSelect, pgkitBootSync  from tbox_panel_bindings
-    · draw                              from tbox_dispatch
-    · board, resize, _setDraw           from tbox_core
-    · syncItemList                      from tbox_panel_lists
-
-SYNTAX ERRORS
-=============
-`page()` runs `pgkit.js_check.check_js` on every module before
-assembling HTML.  A syntax error — including the "missing export"
-class of error that blanked the canvas before this fix — is reported
-by `pgruntime.html.render_or_exit` in the standard shared format and
-exits with status 1.  No HTML is written; no server starts.
+`render_or_exit` wraps the page() call so a JS syntax error prints a
+diagnostic block and exits — no hand-rolled try/except.
 """
 
 from  .tbox_base           import TEXT_BOXES_CSS, TEXT_BOXES_PANEL_BODY
@@ -43,6 +23,7 @@ from  .tbox_dispatch       import DISPATCH_JS
 
 from pgkit.html_shell  import page
 from pgkit.modules     import pgkit_modules
+from pgruntime.modules import pgruntime_modules
 from pgruntime.html    import render_or_exit
 
 
@@ -93,6 +74,7 @@ try {
 
 _MODULE_SOURCES = {
     **pgkit_modules(),
+    **pgruntime_modules(),
     "tbox_core.js":             CORE_JS,
     "tbox_view.js":             VIEW_JS,
     "tbox_krita.js":            KRITA_JS,

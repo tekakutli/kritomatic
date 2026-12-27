@@ -1,46 +1,29 @@
 """
 tbox_dispatch.py — draw() and the canvas event listeners.
 
-ES module.  Exports `draw`; the module keeps `updateStatus` local
-because it's only called from this file's own `draw` and wheel
-handler.
+ES module.  Exports `draw`.  The module keeps `updateStatus` local.
 
 Two drag modes, mutually exclusive:
-
     dragCanvas   pan the view
     dragItem     move a card
 
-Dragging a card moves it off its document position; a subsequent
-Refresh snaps it back, because `_rebaseAllItems` recomputes board
-positions from the document slot on every merge.  That is the
-intended behaviour: the document is the source of truth for layout,
-and manual drags are a scratchpad on top of it.
-
 MOUSEMOVE FAST PATH
 ===================
-`draw()` runs only when the canvas is actually going to change.
-Pure hover — the mouse moving over the canvas with no button held —
-updates the cursor readout (pure DOM) and the CSS cursor style
+`draw()` runs only when the canvas is actually going to change.  Pure
+hover updates the cursor readout (pure DOM) and the CSS cursor style
 (a CSS property, not a canvas drawing), and nothing else.
 
 CURSOR STYLE — SET ONLY ON CHANGE
 =================================
-`canvas.style.cursor = X` triggers a style recalc even when X equals
-the current value, and the hover handler fires on every mousemove.
 `_setCursor()` tracks the last value in JS and only writes when it
-changes.  The hit test behind the decision is `_anyItemHitTest` —
-boolean, no allocation, no z-sort.
+changes.
 
 DYNAMIC IMPORTS
 ===============
 Several handlers reach for `refreshFromKrita`, `arrangeGrid`,
-`fitAll`, `openAllClosed`, and `activateItemDocument`.  A static
-import of any of those would introduce a cycle — `tbox_krita` imports
-`draw` from this file, `tbox_core` imports nothing, but `tbox_dispatch`
-and `tbox_krita` both chain through `tbox_panel_fields` and
-`tbox_panel_lists`, and a boot-time ordering mistake there causes a
-Temporal Dead Zone on `draw`.  The dynamic `import(...)` calls defer
-resolution until after the boot module has run.
+`fitAll`, and `activateItemDocument`.  Dynamic `import(...)` calls
+defer resolution until after the boot module has run — avoiding a
+Temporal Dead Zone on `draw`.
 """
 
 DISPATCH_JS = r"""
@@ -92,12 +75,10 @@ function updateStatus() {
 
   const total   = board.items.length;
   const formats = new Set(board.items.map(it => it.formatSig)).size;
-  const docs    = new Set(board.items.map(it => it.documentPath)).size;
 
   const parts = [
     total + " item" + (total === 1 ? "" : "s"),
     formats + " format" + (formats === 1 ? "" : "s"),
-    docs + " doc" + (docs === 1 ? "" : "s"),
     "zoom " + (view.zoom * 100).toFixed(0) + "%",
   ];
   const text = parts.join("  \u00b7  ");
@@ -230,7 +211,6 @@ window.addEventListener("keydown", (e) => {
   if (k === "r") { e.preventDefault(); import("./tbox_krita.js").then(m => m.refreshFromKrita()).catch(() => {}); }
   else if (k === "g") { e.preventDefault(); import("./tbox_core.js").then(m => { m.arrangeGrid(); draw(); }).catch(() => {}); }
   else if (k === "f") { e.preventDefault(); board._autoFitDone = true; import("./tbox_core.js").then(m => m.fitAll()).catch(() => {}); }
-  else if (k === "o") { e.preventDefault(); import("./tbox_krita.js").then(m => m.openAllClosed()).catch(() => {}); }
   else if (k === "w") {
     e.preventDefault();
     board.showWordBoxes = !board.showWordBoxes;

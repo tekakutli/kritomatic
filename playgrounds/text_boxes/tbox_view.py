@@ -1,43 +1,25 @@
 """
 tbox_view.py — draw the board.
 
-ES module.  Exports `drawBoardView`, which paints the canvas from the
-current board state.  Everything it needs — `board`, `view`, `ctx`,
-`_docLayout`, `_zSortedIndices` — is imported from `tbox_core.js`; the
-only state this file owns is a per-item label-width cache stored on
-each item as `_labelText` / `_labelWidth`, which is transient and
-never written to disk.
+Single document: `_drawDocumentBounds` draws one document rectangle
+centered at the origin.
 
-LAYERS, BACK TO FRONT
-=====================
-    1.  Background fill
-    2.  One dashed rectangle per document (the document slot)
-    3.  One dot grid, batched into a single path
-    4.  Cards, in ascending z-order
-    5.  Empty-board caption, if `board.items` is empty
+WORD LABELS
+===========
+Each word box in `it.wordBoxes` is drawn with its corresponding word
+inside it.  The word is resolved by index from `it.text` split on
+whitespace (`/\s+/`, empty tokens dropped) — this matches how Krita's
+`dump_all_text_shapes` reports word boxes (one per whitespace-separated
+token, in reading order).  If a word box ever carries its own `text`
+field, that takes precedence over the split.
 
-PERFORMANCE NOTES
-=================
-    VIEWPORT CULLING
-        `_drawItemCard` early-returns if the card's screen rect is
-        fully outside the viewport (plus a margin for its label).
-
-    SHADOW-ONLY-WHEN-SELECTED
-        `shadowBlur` is applied only to the selected card; every
-        other card gets a cheap flat offset rect.
-
-    BATCHED GRID
-        The dot grid is one `ctx.beginPath()` / many `ctx.rect()` /
-        one `ctx.fill()`, not N `fillRect` calls.
-
-    LABEL-WIDTH CACHE
-        `ctx.measureText` is only called when the label text has
-        changed for that item.
-
-    HOISTED DOC-TO-SCREEN
-        Word-box quads are drawn with three precomputed arithmetic
-        expressions (`ox`, `oy`, `s`), not a per-corner closure or
-        `b2s()` call.  Saves four array allocations per word.
+Each label is a small dark pill with a thin cyan border and cyan text —
+same visual language as the card label below the visor, just smaller
+and positioned inside the box.  Font size is chosen from the box height
+and shrunk until the word fits; if it still won't fit (box too small
+or word too long), the label is skipped and the box outline alone
+remains.  The card label below the visor — `layerName · text.slice(0,
+40)` — is unchanged.
 """
 
 VIEW_JS = r"""
@@ -47,37 +29,36 @@ import {
 } from "./tbox_core.js";
 
 /* ==========================================================================
-   DOCUMENT BOUNDS
+   DOCUMENT BOUNDS — one document, centered at origin
    ========================================================================== */
 
 function _drawDocumentBounds() {
   const layout = _docLayout();
   if (layout.length === 0) return;
+  const entry = layout[0];
 
-  for (const entry of layout) {
-    const [x0, y0] = b2s(entry.bx, entry.by);
-    const x1 = x0 + entry.bw * view.zoom;
-    const y1 = y0 + entry.bh * view.zoom;
+  const [x0, y0] = b2s(entry.bx, entry.by);
+  const x1 = x0 + entry.bw * view.zoom;
+  const y1 = y0 + entry.bh * view.zoom;
 
-    ctx.save();
-    ctx.fillStyle = "rgba(0, 229, 255, 0.025)";
-    ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+  ctx.save();
+  ctx.fillStyle = "rgba(0, 229, 255, 0.025)";
+  ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
 
-    ctx.strokeStyle = "rgba(0, 229, 255, 0.35)";
-    ctx.lineWidth = 1.2;
-    ctx.setLineDash([6, 6]);
-    ctx.strokeRect(x0 + 0.5, y0 + 0.5, (x1 - x0) - 1, (y1 - y0) - 1);
-    ctx.setLineDash([]);
+  ctx.strokeStyle = "rgba(0, 229, 255, 0.35)";
+  ctx.lineWidth = 1.2;
+  ctx.setLineDash([6, 6]);
+  ctx.strokeRect(x0 + 0.5, y0 + 0.5, (x1 - x0) - 1, (y1 - y0) - 1);
+  ctx.setLineDash([]);
 
-    if (x1 - x0 > 120) {
-      ctx.font = "700 11px 'JetBrains Mono', monospace";
-      ctx.textAlign    = "left";
-      ctx.textBaseline = "bottom";
-      ctx.fillStyle = "rgba(0, 229, 255, 0.55)";
-      ctx.fillText(entry.docW + " \u00d7 " + entry.docH, x0 + 2, y0 - 4);
-    }
-    ctx.restore();
+  if (x1 - x0 > 120) {
+    ctx.font = "700 11px 'JetBrains Mono', monospace";
+    ctx.textAlign    = "left";
+    ctx.textBaseline = "bottom";
+    ctx.fillStyle = "rgba(0, 229, 255, 0.55)";
+    ctx.fillText(entry.docW + " \u00d7 " + entry.docH, x0 + 2, y0 - 4);
   }
+  ctx.restore();
 }
 
 /* ==========================================================================
@@ -130,6 +111,7 @@ function _roundRect(x, y, w, h, r) {
 }
 
 const _CARD_LABEL_FONT = "700 11px 'JetBrains Mono', 'Fira Code', monospace";
+const _WORD_LABEL_FONT = "'JetBrains Mono', 'Fira Code', monospace";
 
 function _cardLabelWidth(it, label) {
   if (it._labelText === label && typeof it._labelWidth === "number") {
@@ -139,6 +121,110 @@ function _cardLabelWidth(it, label) {
   it._labelText  = label;
   it._labelWidth = w;
   return w;
+}
+
+/* ==========================================================================
+   WORD BOX + WORD LABEL
+   ==========================================================================
+   Draws each word box (cyan quad outline) and, when the box is big
+   enough, its corresponding word as a small dark pill + cyan text.
+
+   Word resolution:
+     · prefer `wb.text` if the daemon ever provides it,
+     · otherwise `words[wi]` where `words = it.text.split(/\s+/)`
+       (empty tokens dropped).
+
+   Geometry:
+     · center: average of the four corners (correct for rotated quads),
+     · boxW / boxH: average of opposite-edge lengths (also correct for
+       rotated quads — min/max bounding would overestimate them).
+   ========================================================================== */
+
+function _drawWordBoxes(it, ox, oy, s) {
+  const words = (it.text || "").split(/\s+/).filter(w => w.length > 0);
+
+  ctx.save();
+  ctx.strokeStyle = "rgba(0, 229, 255, 0.85)";
+  ctx.lineWidth   = 1.4;
+
+  for (let wi = 0; wi < it.wordBoxes.length; wi++) {
+    const wb = it.wordBoxes[wi];
+    const corners = wb.corners;
+    if (!corners || corners.length < 4) continue;
+
+    /* Screen-space corners. */
+    const sc = [];
+    for (let k = 0; k < 4; k++) {
+      sc.push([
+        ox + corners[k][0] * s,
+        oy + corners[k][1] * s,
+      ]);
+    }
+
+    /* Box outline. */
+    ctx.beginPath();
+    ctx.moveTo(sc[0][0], sc[0][1]);
+    for (let k = 1; k < 4; k++) {
+      ctx.lineTo(sc[k][0], sc[k][1]);
+    }
+    ctx.closePath();
+    ctx.stroke();
+
+    /* Word label. */
+    const word = (wb.text != null ? String(wb.text) : (words[wi] || ""));
+    if (!word) continue;
+
+    const cx = (sc[0][0] + sc[1][0] + sc[2][0] + sc[3][0]) / 4;
+    const cy = (sc[0][1] + sc[1][1] + sc[2][1] + sc[3][1]) / 4;
+    const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+    const boxW = (dist(sc[0], sc[1]) + dist(sc[3], sc[2])) / 2;
+    const boxH = (dist(sc[0], sc[3]) + dist(sc[1], sc[2])) / 2;
+
+    /* Skip if the box is too small to carry readable text. */
+    if (boxW < 14 || boxH < 8) continue;
+
+    /* Pick a font size from box height, then shrink until the word
+       fits the box width.  A word too long for even the minimum font
+       gets skipped — the outline alone remains. */
+    let fontSize = Math.max(7, Math.min(11, boxH * 0.6));
+
+    ctx.save();
+    ctx.font = `700 ${fontSize}px ${_WORD_LABEL_FONT}`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+
+    let textW = ctx.measureText(word).width;
+    while (textW > boxW - 4 && fontSize > 6) {
+      fontSize -= 0.5;
+      ctx.font = `700 ${fontSize}px ${_WORD_LABEL_FONT}`;
+      textW = ctx.measureText(word).width;
+    }
+    if (textW > boxW - 2) {
+      ctx.restore();
+      continue;
+    }
+
+    /* Dark pill + thin cyan border + cyan text — same visual language
+       as the card label below, just smaller and inside the box. */
+    const padX = 2, padY = 1;
+    const bh = fontSize + 2 * padY;
+    const bw = textW + 2 * padX;
+    const pillX = cx - bw / 2;
+    const pillY = cy - bh / 2;
+
+    ctx.fillStyle = "rgba(10, 14, 20, 0.86)";
+    ctx.fillRect(pillX, pillY, bw, bh);
+    ctx.strokeStyle = "rgba(0, 229, 255, 0.75)";
+    ctx.lineWidth = 0.6;
+    ctx.strokeRect(pillX + 0.3, pillY + 0.3, bw - 0.6, bh - 0.6);
+
+    ctx.fillStyle = "rgba(0, 229, 255, 0.95)";
+    ctx.fillText(word, cx, cy);
+
+    ctx.restore();
+  }
+
+  ctx.restore();
 }
 
 function _drawItemCard(it, isSelected) {
@@ -206,24 +292,7 @@ function _drawItemCard(it, isSelected) {
     const s  = board.scale * view.zoom;
     const ox = (it.bx - sb.x * board.scale) * view.zoom + view.panX;
     const oy = (it.by - sb.y * board.scale) * view.zoom + view.panY;
-
-    ctx.save();
-    ctx.strokeStyle = "rgba(0, 229, 255, 0.85)";
-    ctx.lineWidth   = 1.4;
-    for (const wb of it.wordBoxes) {
-      const corners = wb.corners;
-      if (!corners || corners.length < 4) continue;
-      ctx.beginPath();
-      for (let k = 0; k < 4; k++) {
-        const dx = ox + corners[k][0] * s;
-        const dy = oy + corners[k][1] * s;
-        if (k === 0) ctx.moveTo(dx, dy);
-        else         ctx.lineTo(dx, dy);
-      }
-      ctx.closePath();
-      ctx.stroke();
-    }
-    ctx.restore();
+    _drawWordBoxes(it, ox, oy, s);
   }
 
   if (sw > 40) {

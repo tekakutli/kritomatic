@@ -1,81 +1,17 @@
 """
-tbox_core.py — canvas, view, item model, formatting signature, wanted paths.
+tbox_core.py — canvas, view, item model, formatting signature.
 
-ES module.  Owns all state that other modules read or write and
-exports it.  Nothing here imports tbox_dispatch, tbox_view, or the panel;
-those depend on this file, so the module graph stays acyclic.
+SINGLE DOCUMENT
+===============
+The canvas shows exactly one document at a time.  The client-side
+picker state lives in `board.displayedDocumentPath` and
+`board.availableDocuments` — the server returns all shapes, the
+client filters to one document.
 
-STATE THAT CROSSES MODULE BOUNDARIES
-====================================
-Module `let` bindings are read-only from the import side (the
-classic ES-module gotcha: `import { x } from "m"; x = 5` throws).
-Any value another module needs to reassign therefore lives on the
-`board` const object, whose properties are mutable:
-
-    board.scale        replaces the old top-level `_boardScale` let
-    board.items        replaced via `board.items = [...]` inside
-                       mergeIncomingShapes (a property write, not a
-                       binding write)
-    board.selectedIdx  reassigned from the panel, the dispatch
-                       handlers, and the remote select handler
-
-`_setDraw(fn)` injects the `draw` implementation.  `resize()` and
-`fitAll()` both call the injected `_drawRef`; without this
-indirection, either function here would need to import `draw` from
-`tbox_dispatch.js`, which imports `tbox_core.js` — a cycle.
-
-    IMPORTANT: tbox_core.js does NOT import `draw` statically, so
-    a bare `if (typeof draw === "function") draw();` inside this
-    module is a silent no-op — `typeof` on an undeclared identifier
-    is `"undefined"` (it doesn't throw).  Any future edit that adds
-    a `draw()` call here must go through `_drawRef`.
-
-DOCUMENT SLOT LAYOUT
-====================
-`_docLayout()` is called from every frame (`_drawDocumentBounds`,
-`_drawItemCard`), from every cursor hover (`documentAtBoardPoint`,
-via `updateCursorReadout`), and from the panel's document-list
-refresh.  Its result is memoized; `_invalidateDocLayout()` is the
-only invalidation path and is called from `_rebaseAllItems` (after
-a refresh or scale change) and from `_clearBoardAction` (which
-empties `_documentSlots` directly).
-
-ITEM MODEL
-==========
-See `makeItemFromRecord` for the exact shape.  Briefly:
-
-    id              "<docPath>::<layerName>::<textIndex>"
-    document*       Krita-side identity and dimensions
-    layerName       Krita layer the text lives on
-    textIndex       which text shape on that layer
-    text, font*,    editable content and its presentation
-    color, alignment
-    rotationDeg
-    wordBoxes       per-word quad corners in document space
-    shapeBounds     axis-aligned bounds in document space
-    x, y            anchor in document space
-    bx, by, bw, bh  board-space rectangle (derived; recomputed by
-                    `_rebaseAllItems` on every scale change)
-    bz              z-order (higher is on top)
-    colorRGB        derived from `formatSig` via `_colorFromSig`
-    formatSig       a stable hash of (font, size, color, alignment)
-                    used to group cards by formatting
-
-FIT AND RESIZE
-==============
-`fitAll()` computes the view that frames every document slot and
-every item.  It used to call `draw()` directly; that name is not
-in scope in this module, so the call was a silent no-op, and the
-new view state sat un-painted until the next user interaction.  It
-now calls `_drawRef()`, which the boot module wires to `draw`
-before any of this runs.
-
-EXPORTS
-=======
-Canvas / DPR / ctx / view / board / palette / scale / document
-slots / document lookups / layout / content-bounds / hit testing /
-item selection / item construction / merge policy / wanted-paths /
-grid arrangement / fit-to-content / resize / `_setDraw`.
+`mergeIncomingShapes(shapes)` is called with shapes already filtered
+to `board.displayedDocumentPath`.  The doc-switch detection uses
+`board.displayedDocumentPath` (not `shapes[0].document_path`) so it
+works even when the new document has no shapes.
 """
 
 CORE_JS = r"""
@@ -106,13 +42,17 @@ export function s2b(sx, sy) {
 
 /* ==========================================================================
    BOARD STATE
-   ==========================================================================
-   board.scale replaces the old top-level `_boardScale` let.  Any
-   module can assign `board.scale = X` because `board` is a const
-   object, whereas a top-level `let _boardScale` cannot be assigned
-   from another module. */
+   ========================================================================== */
 
 export const board = {
+  documentPath:          "",
+  documentName:          "",
+  documentWidth:         0,
+  documentHeight:        0,
+
+  displayedDocumentPath: "",
+  availableDocuments:    [],
+
   items:        [],
   selectedIdx:  -1,
   scale:        0.25,
@@ -120,7 +60,6 @@ export const board = {
   defaultWidth: 320,
   nextZ:        1,
   showWordBoxes: true,
-  wantedPaths:  [],
   _scaleUserSet: false,
   _autoFitDone:  false,
   palette: [
@@ -139,100 +78,45 @@ export const MIN_SHAPE_PX_W = 12;
 export const MIN_SHAPE_PX_H = 8;
 
 /* ==========================================================================
-   DOCUMENT SLOTS
+   DOCUMENT LAYOUT — one entry, centered at origin
    ========================================================================== */
 
-export const _documentSlots = new Map();
-export const DOCUMENT_GAP   = 60;
-let _docLayoutCache = null;
-
-function _slotHash(docPath) {
-  let h = 0;
-  for (let i = 0; i < docPath.length; i++) {
-    h = ((h << 5) - h + docPath.charCodeAt(i)) | 0;
-  }
-  return h >>> 0;
-}
-
 export function _computeBoardScale() {
-  let widest = 0;
-  for (const s of _documentSlots.values()) {
-    if (s.docW > widest) widest = s.docW;
-  }
-  if (widest <= 0) return 0.25;
-  return board.defaultWidth / widest;
+  if (board.documentWidth <= 0) return 0.25;
+  return board.defaultWidth / board.documentWidth;
 }
 
-export function _documentOrigin(docPath, docW, docH) {
-  if (!_documentSlots.has(docPath)) {
-    const myHash = _slotHash(docPath);
-    const existing = Array.from(_documentSlots.values());
-    let index = 0;
-    for (const s of existing) {
-      if (s.hash < myHash) index++;
-    }
-    for (const s of existing) {
-      if (s.index >= index) s.index++;
-    }
-    _documentSlots.set(docPath, {
-      hash:  myHash,
-      index: index,
-      docW:  docW,
-      docH:  docH,
-      name:  _pathBasename(docPath),
-      path:  docPath,
-    });
-  } else {
-    const slot = _documentSlots.get(docPath);
-    slot.docW = docW;
-    slot.docH = docH;
-  }
-  return _documentSlots.get(docPath);
-}
-
-function _slotRowWidth() {
-  let total = 0;
-  let count = 0;
-  for (const s of _documentSlots.values()) {
-    total += s.docW * board.scale;
-    count++;
-  }
-  if (count > 1) total += DOCUMENT_GAP * (count - 1);
-  return total;
-}
-
-export function _invalidateDocLayout() {
-  _docLayoutCache = null;
+export function _pathBasename(path) {
+  if (!path) return "(untitled)";
+  const norm = String(path).replace(/\\/g, "/");
+  const base = norm.substring(norm.lastIndexOf("/") + 1);
+  const dot  = base.lastIndexOf(".");
+  return dot > 0 ? base.substring(0, dot) : base;
 }
 
 export function _docLayout() {
-  if (_docLayoutCache !== null) return _docLayoutCache;
-
-  const sorted = Array.from(_documentSlots.values())
-    .sort((a, b) => a.index - b.index);
-
-  const rowW = _slotRowWidth();
-  let x = -rowW / 2;
-
-  const layout = [];
-  for (const s of sorted) {
-    const bw = s.docW * board.scale;
-    const bh = s.docH * board.scale;
-    layout.push({
-      slot: s,
-      path: s.path,
-      bx: x,
-      by: -bh / 2,
-      bw: bw,
-      bh: bh,
-      docW: s.docW,
-      docH: s.docH,
-    });
-    x += bw + DOCUMENT_GAP;
+  if (!board.documentPath
+      || !board.documentWidth
+      || !board.documentHeight) {
+    return [];
   }
-
-  _docLayoutCache = layout;
-  return layout;
+  const bw = board.documentWidth  * board.scale;
+  const bh = board.documentHeight * board.scale;
+  return [{
+    slot: {
+      path: board.documentPath,
+      name: board.documentName || _pathBasename(board.documentPath),
+      docW: board.documentWidth,
+      docH: board.documentHeight,
+    },
+    path: board.documentPath,
+    bx:   -bw / 2,
+    by:   -bh / 2,
+    bw:    bw,
+    bh:    bh,
+    docW:  board.documentWidth,
+    docH:  board.documentHeight,
+  }];
 }
 
 /* ==========================================================================
@@ -240,17 +124,18 @@ export function _docLayout() {
    ========================================================================== */
 
 export function documentAtBoardPoint(bx, by) {
-  for (const entry of _docLayout()) {
-    if (bx >= entry.bx && bx <= entry.bx + entry.bw &&
-        by >= entry.by && by <= entry.by + entry.bh) {
-      return {
-        slot: entry.slot,
-        docX: (bx - entry.bx) / board.scale,
-        docY: (by - entry.by) / board.scale,
-        docW: entry.docW,
-        docH: entry.docH,
-      };
-    }
+  const layout = _docLayout();
+  if (layout.length === 0) return null;
+  const entry = layout[0];
+  if (bx >= entry.bx && bx <= entry.bx + entry.bw &&
+      by >= entry.by && by <= entry.by + entry.bh) {
+    return {
+      slot: entry.slot,
+      docX: (bx - entry.bx) / board.scale,
+      docY: (by - entry.by) / board.scale,
+      docW: entry.docW,
+      docH: entry.docH,
+    };
   }
   return null;
 }
@@ -325,11 +210,8 @@ function _cardSizeFor(shapeBounds) {
 
 function makeItemFromRecord(rec) {
   const sb  = rec.shape_bounds || { x:0, y:0, w:1, h:1 };
-  const docW = rec.document_width  || 1;
-  const docH = rec.document_height || 1;
-  const slot = _documentOrigin(rec.document_path || "", docW, docH);
+  const sig = computeFormatSig(rec);
   const size = _cardSizeFor(sb);
-  const sig  = computeFormatSig(rec);
   return {
     id:            itemId(rec),
     documentPath:  rec.document_path || "",
@@ -348,8 +230,8 @@ function makeItemFromRecord(rec) {
 
     wordBoxes:     rec.word_boxes    || [],
     shapeBounds:   sb,
-    documentWidth:  docW,
-    documentHeight: docH,
+    documentWidth:  rec.document_width  || board.documentWidth  || 1,
+    documentHeight: rec.document_height || board.documentHeight || 1,
 
     bx: 0, by: 0,
     bw: size.bw, bh: size.bh,
@@ -365,30 +247,16 @@ function makeItemFromRecord(rec) {
    ========================================================================== */
 
 export function _rebaseAllItems() {
-  _invalidateDocLayout();
-
-  const sorted = Array.from(_documentSlots.values())
-    .sort((a, b) => a.index - b.index);
-
-  const rowW = _slotRowWidth();
-  const rowLeft = -rowW / 2;
-
-  const slotX = new Map();
-  const slotY = new Map();
-  let x = rowLeft;
-  for (const s of sorted) {
-    slotX.set(s.index, x);
-    slotY.set(s.index, -(s.docH * board.scale) / 2);
-    x += s.docW * board.scale + DOCUMENT_GAP;
+  const layout = _docLayout();
+  if (layout.length === 0) {
+    for (const it of board.items) { it.bx = 0; it.by = 0; }
+    return;
   }
+  const entry = layout[0];
 
   for (const it of board.items) {
-    const slot = _documentSlots.get(it.documentPath);
-    if (!slot) continue;
-    const sx = slotX.get(slot.index) || 0;
-    const sy = slotY.get(slot.index) || 0;
-    it.bx = sx + it.shapeBounds.x * board.scale;
-    it.by = sy + it.shapeBounds.y * board.scale;
+    it.bx = entry.bx + it.shapeBounds.x * board.scale;
+    it.by = entry.by + it.shapeBounds.y * board.scale;
     const size = _cardSizeFor(it.shapeBounds);
     it.bw = size.bw;
     it.bh = size.bh;
@@ -397,9 +265,31 @@ export function _rebaseAllItems() {
 
 /* ==========================================================================
    MERGE POLICY
-   ========================================================================== */
+   ==========================================================================
+   `shapes` is already filtered to `board.displayedDocumentPath` by the
+   caller (refreshFromKrita).  The doc-switch test uses
+   `board.displayedDocumentPath` directly so it works even when the new
+   document has no shapes. */
 
 export function mergeIncomingShapes(shapes) {
+  const incomingDoc = board.displayedDocumentPath || "";
+  const sameDoc = incomingDoc && incomingDoc === board.documentPath;
+
+  board.documentWidth  = 0;
+  board.documentHeight = 0;
+  board.documentName   = _pathBasename(incomingDoc);
+  if (shapes.length > 0) {
+    board.documentWidth  = shapes[0].document_width  || 0;
+    board.documentHeight = shapes[0].document_height || 0;
+  }
+
+  if (!sameDoc) {
+    board.items = [];
+    board.selectedIdx = -1;
+    board._autoFitDone = false;
+  }
+  board.documentPath = incomingDoc;
+
   const byId = new Map();
   for (const it of board.items) byId.set(it.id, it);
 
@@ -429,8 +319,7 @@ export function mergeIncomingShapes(shapes) {
     } else {
       const dp = rec.document_path || "";
       if (!dp || dp.indexOf("untitled://") === 0) continue;
-      const it = makeItemFromRecord(rec);
-      next.push(it);
+      next.push(makeItemFromRecord(rec));
     }
   }
 
@@ -440,53 +329,9 @@ export function mergeIncomingShapes(shapes) {
   for (const it of board.items) if (it.bz > maxZ) maxZ = it.bz;
   board.nextZ = Math.max(board.nextZ, maxZ + 1);
 
-  if (!board._scaleUserSet) {
-    board.scale = _computeBoardScale();
-  }
-
+  if (!board._scaleUserSet) board.scale = _computeBoardScale();
   _rebaseAllItems();
-  _markWantedPathsFromItems();
-
   pgkitNotifyAll();
-}
-
-/* ==========================================================================
-   WANTED PATHS
-   ========================================================================== */
-
-export function _pathBasename(path) {
-  if (!path) return "(untitled)";
-  const norm = String(path).replace(/\\/g, "/");
-  const base = norm.substring(norm.lastIndexOf("/") + 1);
-  const dot  = base.lastIndexOf(".");
-  return dot > 0 ? base.substring(0, dot) : base;
-}
-
-export function addWantedPath(path) {
-  if (!path) return;
-  const norm = String(path);
-  for (const p of board.wantedPaths) {
-    if (p.path === norm) return;
-  }
-  board.wantedPaths.push({
-    path:   norm,
-    name:   _pathBasename(norm),
-    opened: false,
-  });
-}
-
-function _markWantedPathsFromItems() {
-  for (const wp of board.wantedPaths) wp.opened = false;
-  for (const it of board.items) {
-    if (!it.documentPath) continue;
-    for (const wp of board.wantedPaths) {
-      if (wp.path === it.documentPath) wp.opened = true;
-    }
-  }
-}
-
-export function closedWantedPaths() {
-  return board.wantedPaths.filter(wp => !wp.opened);
 }
 
 /* ==========================================================================
@@ -518,8 +363,6 @@ export function groupByFormat() {
   board.items.sort((a, b) => {
     if (a.formatSig !== b.formatSig)
       return a.formatSig < b.formatSig ? -1 : 1;
-    if (a.documentName !== b.documentName)
-      return a.documentName < b.documentName ? -1 : 1;
     if (a.layerName !== b.layerName)
       return a.layerName < b.layerName ? -1 : 1;
     return a.textIndex - b.textIndex;
@@ -529,18 +372,16 @@ export function groupByFormat() {
 
 /* ==========================================================================
    CONTENT BOUNDS
-   ==========================================================================
-   Union of every document slot and every card rectangle, in board
-   coordinates.  Used by `fitAll` and by `exportCanvasJSON` (imported
-   by `tbox_panel_lists.py`).  Returns null when the board has no
-   documents and no items. */
+   ========================================================================== */
 
 export function _contentBounds() {
   let minX =  Infinity, minY =  Infinity;
   let maxX = -Infinity, maxY = -Infinity;
   let any = false;
 
-  for (const entry of _docLayout()) {
+  const layout = _docLayout();
+  if (layout.length > 0) {
+    const entry = layout[0];
     minX = Math.min(minX, entry.bx);
     minY = Math.min(minY, entry.by);
     maxX = Math.max(maxX, entry.bx + entry.bw);
@@ -562,17 +403,7 @@ export function _contentBounds() {
 
 /* ==========================================================================
    FIT TO CONTENT
-   ==========================================================================
-   `fitAll` is called from `refreshFromKrita` (after the first merge,
-   when `board._autoFitDone` is false) and from the Fit and Reset
-   view buttons.
-
-   Both branches MUST paint through `_drawRef`, not a bare `draw`:
-   `draw` is not a binding in this module, and `typeof draw` on an
-   undeclared identifier silently returns `"undefined"` rather than
-   throwing — so a `typeof draw === "function"` guard here is a
-   no-op, and the freshly-computed view state never reaches the
-   canvas until some unrelated event calls `draw` again. */
+   ========================================================================== */
 
 export function fitAll() {
   const cw = window.innerWidth;
@@ -604,10 +435,7 @@ export function fitAll() {
 
 /* ==========================================================================
    RESIZE
-   ==========================================================================
-   `_setDraw(fn)` is called by the boot module with `draw`.  A static
-   import from tbox_dispatch.js would create a cycle because
-   tbox_dispatch imports resize. */
+   ========================================================================== */
 
 let _drawRef = null;
 export function _setDraw(fn) { _drawRef = fn; }

@@ -10,34 +10,27 @@ per-command wrapper, `open_file`, `activate_document`, and
 consistently with the rest of the tree.
 
 The two text_boxes-specific commands — `dump_all_text_shapes` and
-`patch_layer_text` — stay here.  They follow the same
-`err is not None` failure convention as `pgruntime.krita_api.call`;
-see that module's docstring for why `data is None` is the wrong
-test.
+`patch_layer_text` — stay here.
 
-BUGS FIXED BY THIS PORT
-=======================
-The previous version of this module checked `if data is None:` in
-four places to detect failure.  `_call` returns `(None, None)` on
-success for commands whose daemon response has `data: null` (no
-payload), so the check fired on *success* for `activate_document`,
-producing `{success: false, message: "unknown"}` while Krita
-actually activated the document.  `board_krita` already used the
-correct `err is not None` check; text_boxes never received the fix.
-
-The four call sites now follow the shared convention.  Payload
-access uses `(data or {})` so a `None` payload on success does not
-raise.
-
-CALLER-VISIBLE EFFECT
+ACTIVE-DOCUMENT QUERY
 =====================
-`/krita/activate` now returns `{"success": true, "message":
-"Activated <name>"}` on success instead of `{"success": false,
-"message": "unknown"}`.  The current JS in `tbox_krita.py`'s
-`activateItemDocument` fires the fetch and never inspects the body,
-so no UI behaviour changes today.  Any future caller — a curl from
-the shell, a script, a debugging session — now sees the correct
-response.
+`get_active_document()` uses `describe_active --target document` —
+the introspect module's read-only describe command (returns the
+document's `file_name`, `name`, dims, colour model, etc.).  We read
+the `file_name` field, which is the full path — the same value as
+`document_path` on each shape from `dump_all_text_shapes`, so a
+rebind response's `active_document` can be compared directly against
+`docMap` on the client.
+
+The earlier version of this helper tried five guessed command names
+(`get_active_document`, `active_document`, `active_doc`,
+`get_active_doc`, `current_document`) and logged a failure for each
+one.  On a daemon that has none of them (i.e., the normal case — the
+introspect module exposes `describe_active`, not any of those five),
+that produced five `Unknown CommandHandler` lines per refresh.  This
+version uses the one command the daemon actually exposes, so it logs
+at most one line per refresh — and only when there is genuinely no
+active document.
 """
 
 import json
@@ -73,15 +66,42 @@ def pick_files():
     )
 
 
+# ---- active-document query (fallback for rebind) ----------------
+
+def get_active_document():
+    """Best-effort: return the path of the currently-active Krita
+    document, or None.
+
+    Uses `describe_active --target document` — the introspect
+    module's read-only describe command.  Reads the `file_name` field
+    from the response (the full document path).  Returns None if the
+    daemon reports no active document, or if the introspect module is
+    unavailable in this daemon build.
+
+    See the module docstring, ACTIVE-DOCUMENT QUERY, for why the
+    earlier multi-probe version was replaced.
+    """
+    try:
+        data, err = _call("describe_active", target="document")
+    except Exception:
+        return None
+    if err is not None:
+        return None
+    if not isinstance(data, dict):
+        return None
+    path = data.get("file_name")
+    if path:
+        return str(path)
+    return None
+
+
 # ---- text_boxes-specific functionality -------------------------
 
 def dump_text_shapes():
     """Pull every text shape across every open Krita document.
 
-    Returns ``{success: True, shapes: [...]}`` on success or
-    ``{success: False, message: ...}`` on failure.  See the module
-    docstring, BUGS FIXED BY THIS PORT, for the failure-test
-    convention.
+    Returns ``{success: True, shapes: [...], active_document: str|None}``
+    on success or ``{success: False, message: ...}`` on failure.
     """
     try:
         data, err = _call("dump_all_text_shapes")
@@ -89,29 +109,17 @@ def dump_text_shapes():
         return {"success": False, "message": str(e)}
     if err is not None:
         return {"success": False, "message": err or "unknown"}
-    return {"success": True, "shapes": (data or {}).get("shapes", [])}
+    data = data or {}
+    return {
+        "success":         True,
+        "shapes":          data.get("shapes", []),
+        "active_document": data.get("active_document"),
+    }
 
 
 def patch_text_shape(document_path, layer_name, text_index, patch):
-    """Route a patch to one text shape via the daemon.
-
-    `patch_layer_text` operates on the active document, so the
-    target is activated first.  Activation failure is non-fatal: if
-    the wrong document stays active, the patch call will fail its
-    own layer lookup and report the real error.
-
-    Returns ``{success: True, **<daemon payload>}`` on success or
-    ``{success: False, message: ...}`` on failure.  The
-    ``(data or {})`` spread handles `patch_layer_text` returning
-    `data: null` on success without raising ``**None``.
-    """
+    """Route a patch to one text shape via the daemon."""
     try:
-        # Pre-patch activation: a low-level call is sufficient here.
-        # The higher-level wrapper exists for callers that care about
-        # the normalised `{success, message}` response; this site
-        # only cares about the side effect, and a failure is ignored
-        # on purpose — the patch will report the real error (layer
-        # not found) if activation did not take.
         if document_path:
             try:
                 _call("activate_document", name=document_path)

@@ -52,6 +52,15 @@ TEXT_BOXES_CSS = r"""
   #ui textarea:focus { border-color: #00e5ff; }
   #ui textarea:disabled { color: #3d4756; }
 
+  #ui hr {
+    border: 0;
+    border-top: 1px solid #1e2836;
+    margin: 10px 0;
+    height: 0;
+    padding: 0;
+    background: none;
+  }
+
   #ui select#docPicker {
     flex: 1 1 auto;
     min-width: 0;

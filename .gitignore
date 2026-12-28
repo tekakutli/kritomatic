@@ -208,6 +208,7 @@ data/taggedloras/state.json
 data/pattern_gen/state.json
 data/watermark/state.json
 data/glyphforge/state.json
+data/slides/state.json
 
 
 # LOGS, TRASH

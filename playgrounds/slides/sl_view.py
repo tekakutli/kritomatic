@@ -1,50 +1,52 @@
 """
 sl_view.py — mini-canvas rendering for one slot.
 
-Each slot (one .kra file) renders as a small canvas showing:
+Each slot (one .kra file) renders as a small canvas whose ASPECT RATIO
+matches the document — landscape .kra files get slim cells, portrait
+ones get tall cells, square ones stay square.
+
+Inside that canvas:
   · the document bounds (dashed outline)
   · every text shape as a rectangle, CLIPPED to the document
   · the text content (multi-line) clipped to the box, if space allows
 
+CANVAS SIZING
+=============
+The canvas is sized to fit the document within MAX_SIDE (400 CSS px),
+with PAD (12) pixels of breathing room on all sides:
+
+    scale    = min((MAX_SIDE - 2*PAD) / W,  (MAX_SIDE - 2*PAD) / H)
+    drawW/H  = W*scale, H*scale
+    canvasW/H = drawW + 2*PAD,  drawH + 2*PAD
+
+MIN_CANVAS (60) protects very thin documents — a 10000x100 banner at
+the natural aspect ratio would be a 400x28 strip; it gets a 400x60
+canvas with the doc centred inside instead.
+
 UNIFORM BOX STYLE
 =================
 Every text-shape box uses the same fill colour and a white contour —
-the shape's own `color` from the SVG (which is the text's ink colour)
-is ignored for rendering.  This gives the mini-canvas a consistent
-"these are text areas" look instead of a rainbow of boxes whose
-colours were chosen for legibility against the original artwork.
+the shape's own `color` from the SVG (the text ink colour) is ignored
+for rendering.  Fixed style:
+    fill   rgba(0, 229, 255, 0.18)
+    stroke #ffffff, 1.5 px
+    text   #dce6f2  (only drawn when the box is big enough for it)
 
-    fill   rgba(0, 229, 255, 0.18)   — faint cyan, same on every box
-    stroke #ffffff, 1.5 px           — white contour, same on every box
-    text   #dce6f2                   — light ink, drawn only when the
-                                       box is big enough for it
-
-CLIPPING
-========
-Shapes whose (x, y, w, h) extend past the document boundary are clipped
-to it — the visual "crop".  Without this, a text at x=-50 or extending
-past W visibly leaks outside the dashed document outline.
-
-MINIMUM VISIBLE SIZE
-====================
-No per-axis stretching — that broke the aspect ratio of wide-flat text.
-The 1.5px stroke of `strokeRect` provides visibility even when the fill
-is sub-pixel.
+No per-axis minimum box size — that broke aspect ratio of wide-flat
+text (a 100:1 doc box became 7.7:1 on screen).  Sub-pixel fills render
+as a faint anti-aliased line; the 1.5px stroke guarantees visibility.
 """
 
 SL_VIEW_JS = r"""
-const CANVAS_SIZE = 400;
-const PAD = 16;
+const PAD         = 12;
+const MAX_SIDE    = 400;
+const MIN_CANVAS  = 60;
 
-/* ==========================================================================
-   UNIFORM BOX STYLE
-   ==========================================================================
-   Fixed values — the shape's own colour is ignored. */
-
-const BOX_FILL        = "rgba(0, 229, 255, 0.18)";
-const BOX_STROKE      = "#ffffff";
-const BOX_STROKE_W    = 1.5;
-const BOX_TEXT_COLOR  = "#dce6f2";
+/* Fixed box style — shape colors are ignored. */
+const BOX_FILL       = "rgba(0, 229, 255, 0.18)";
+const BOX_STROKE     = "#ffffff";
+const BOX_STROKE_W   = 1.5;
+const BOX_TEXT_COLOR = "#dce6f2";
 
 /* ==========================================================================
    SLOT RENDERING
@@ -56,42 +58,55 @@ export function renderSlotCanvas(canvasEl, slot) {
     const ctx = canvasEl.getContext("2d");
     const dpr = window.devicePixelRatio || 1;
 
-    canvasEl.width  = CANVAS_SIZE * dpr;
-    canvasEl.height = CANVAS_SIZE * dpr;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-    ctx.fillStyle = "#0a0e14";
-    ctx.fillRect(0, 0, CANVAS_SIZE, CANVAS_SIZE);
-
     const W = slot.width  || 0;
     const H = slot.height || 0;
 
+    /* ---- Error case: small fixed canvas with the message ---- */
     if (W <= 0 || H <= 0) {
+        const errW = 300, errH = 120;
+        canvasEl.width  = errW * dpr;
+        canvasEl.height = errH * dpr;
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.fillStyle = "#0a0e14";
+        ctx.fillRect(0, 0, errW, errH);
         ctx.fillStyle = "#5a6774";
         ctx.font = "700 11px 'JetBrains Mono', monospace";
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
         const msg = slot.error || "no dimensions";
-        ctx.fillText(String(msg).slice(0, 40),
-                     CANVAS_SIZE / 2, CANVAS_SIZE / 2);
+        ctx.fillText(String(msg).slice(0, 40), errW / 2, errH / 2);
         return;
     }
 
-    const availW = CANVAS_SIZE - PAD * 2;
-    const availH = CANVAS_SIZE - PAD * 2;
-    const scale  = Math.min(availW / W, availH / H);
+    /* ---- Canvas size from document aspect ratio ---- */
+    const avail = MAX_SIDE - PAD * 2;
+    const scale = Math.min(avail / W, avail / H);
 
-    const drawW  = W * scale;
-    const drawH  = H * scale;
-    const offX   = (CANVAS_SIZE - drawW) / 2;
-    const offY   = (CANVAS_SIZE - drawH) / 2;
+    const drawW = W * scale;
+    const drawH = H * scale;
 
-    // Document background.
+    let canvasW = Math.round(drawW + PAD * 2);
+    let canvasH = Math.round(drawH + PAD * 2);
+    if (canvasW < MIN_CANVAS) canvasW = MIN_CANVAS;
+    if (canvasH < MIN_CANVAS) canvasH = MIN_CANVAS;
+
+    canvasEl.width  = canvasW * dpr;
+    canvasEl.height = canvasH * dpr;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    ctx.fillStyle = "#0a0e14";
+    ctx.fillRect(0, 0, canvasW, canvasH);
+
+    /* Centre the doc inside the canvas (for the MIN_CANVAS case,
+       offset grows; otherwise it's just PAD). */
+    const offX = (canvasW - drawW) / 2;
+    const offY = (canvasH - drawH) / 2;
+
+    /* ---- Document background ---- */
     ctx.fillStyle = "#0e1622";
     ctx.fillRect(offX, offY, drawW, drawH);
 
-    // Clip subsequent drawing to the document rectangle — overlays
-    // extending past the boundary are cropped to it.
+    /* ---- Clip subsequent drawing to the document bounds ---- */
     ctx.save();
     ctx.beginPath();
     ctx.rect(offX, offY, drawW, drawH);
@@ -104,20 +119,18 @@ export function renderSlotCanvas(canvasEl, slot) {
         const sw = (shape.w || 1) * scale;
         const sh = (shape.h || 1) * scale;
 
-        // Fully outside the document — skip.
+        /* Fully outside the document — skip. */
         if (sx + sw < offX || sy + sh < offY
             || sx > offX + drawW || sy > offY + drawH) {
             continue;
         }
 
-        // Fill — same colour on every box.
+        /* Fill — same colour on every box. */
         ctx.fillStyle = BOX_FILL;
         ctx.fillRect(sx, sy, sw, sh);
 
-        // White contour — same on every box.  The stroke is inset by
-        // half the line width so the entire outline sits inside the
-        // box's natural rectangle (avoids the outline spilling past
-        // the document clip when the shape is flush against the edge).
+        /* White contour — inset by half the stroke so the whole
+           outline sits inside the box's natural rectangle. */
         const half = BOX_STROKE_W / 2;
         ctx.strokeStyle = BOX_STROKE;
         ctx.lineWidth = BOX_STROKE_W;
@@ -128,8 +141,7 @@ export function renderSlotCanvas(canvasEl, slot) {
             Math.max(sh - BOX_STROKE_W, 0.5),
         );
 
-        // Text content — only when the box is big enough to be
-        // legible.
+        /* Text content — only when the box is big enough. */
         if (sh >= 11 && sw >= 22) {
             const text = shape.text || "";
             if (text) {
@@ -158,10 +170,9 @@ export function renderSlotCanvas(canvasEl, slot) {
         }
     }
 
-    ctx.restore();  // end document-bounds clip
+    ctx.restore();  /* end document clip */
 
-    // Document outline drawn ON TOP of shapes — the dashed border
-    // remains visible even when shapes are flush against the edge.
+    /* ---- Document outline on top ---- */
     ctx.strokeStyle = "rgba(0, 229, 255, 0.45)";
     ctx.lineWidth = 1;
     ctx.setLineDash([4, 4]);
@@ -173,8 +184,7 @@ export function renderSlotCanvas(canvasEl, slot) {
         ctx.font = "italic 10px 'JetBrains Mono', monospace";
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
-        ctx.fillText("no text found",
-                     CANVAS_SIZE / 2, CANVAS_SIZE / 2);
+        ctx.fillText("no text found", canvasW / 2, canvasH / 2);
     }
 }
 """

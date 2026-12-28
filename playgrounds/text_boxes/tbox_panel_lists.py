@@ -189,9 +189,23 @@ export function clearCursorReadout() {
 
 /* ==========================================================================
    CANVAS JSON EXPORT
+   ==========================================================================
+   Full per-word data for comparison against the scripter ink-dump.
+   Breaking change vs. the old export: `document.wordBoxes` is now an
+   array of `{word, docCorners, docBounds, screenCorners}` objects,
+   not a count.
    ========================================================================== */
 
 export function exportCanvasJSON() {
+  // doc-pixel -> screen-pixel transform (constant for the whole doc)
+  const [docOriginScreenX, docOriginScreenY] = b2s(0, 0);
+  const docToScreenScale = board.scale * view.zoom;
+
+  const docToScreen = (dx, dy) => [
+    dx * docToScreenScale + docOriginScreenX,
+    dy * docToScreenScale + docOriginScreenY,
+  ];
+
   const data = {
     exportedAt: new Date().toISOString(),
     window: {
@@ -217,30 +231,141 @@ export function exportCanvasJSON() {
         }
       : null,
     contentBounds: _contentBounds(),
-    items:         [],
+    canvasTransform: {
+      docToScreenScale,
+      docOriginOnScreen: { x: docOriginScreenX, y: docOriginScreenY },
+    },
+    items: [],
   };
 
   for (const it of board.items) {
     const [scrX, scrY] = b2s(it.bx, it.by);
     const sb = it.shapeBounds;
-    const ancBx = it.bx + (it.x - sb.x) * board.scale;
-    const ancBy = it.by + (it.y - sb.y) * board.scale;
-    const [ancX, ancY] = b2s(ancBx, ancBy);
+
+    const fullText = it.text || '';
+    const expectedLines = fullText.split('\n');
+    const expectedWordsPerLine = expectedLines.map(
+      l => l.split(/\s+/).filter(w => w.length > 0)
+    );
+    const expectedWords = expectedWordsPerLine.flat();
+
+    const rawWordBoxes = it.wordBoxes || [];
+    const detailedWordBoxes = rawWordBoxes.map((wb, idx) => {
+      const corners = (wb.corners || []).map(c => ({ x: c[0], y: c[1] }));
+      const xs = corners.map(c => c.x);
+      const ys = corners.map(c => c.y);
+      const docBounds = {
+        x: xs.length ? Math.min.apply(null, xs) : 0,
+        y: ys.length ? Math.min.apply(null, ys) : 0,
+        w: xs.length ? Math.max.apply(null, xs) - Math.min.apply(null, xs) : 0,
+        h: ys.length ? Math.max.apply(null, ys) - Math.min.apply(null, ys) : 0,
+      };
+      const screenCorners = corners.map(c => {
+        const [sx, sy] = docToScreen(c.x, c.y);
+        return { x: sx, y: sy };
+      });
+      return {
+        index: idx,
+        word: wb.word || '',
+        docCorners: corners,
+        docBounds,
+        screenCorners,
+      };
+    });
+
+    const actualWordLabels = detailedWordBoxes.map(wb => wb.word);
+
+    let unionBounds = null;
+    if (rawWordBoxes.length > 0) {
+      const allXs = [];
+      const allYs = [];
+      for (const wb of rawWordBoxes) {
+        const cs = wb.corners || [];
+        for (const c of cs) {
+          allXs.push(c[0]);
+          allYs.push(c[1]);
+        }
+      }
+      if (allXs.length) {
+        unionBounds = {
+          x: Math.min.apply(null, allXs),
+          y: Math.min.apply(null, allYs),
+          w: Math.max.apply(null, allXs) - Math.min.apply(null, allXs),
+          h: Math.max.apply(null, allYs) - Math.min.apply(null, allYs),
+        };
+      }
+    }
+
+    let shapeBoundsScreen = null;
+    if (sb) {
+      const [sx, sy] = docToScreen(sb.x, sb.y);
+      shapeBoundsScreen = {
+        x: sx, y: sy,
+        w: sb.w * docToScreenScale,
+        h: sb.h * docToScreenScale,
+      };
+    }
+
+    let labelsMatchExpected = false;
+    if (actualWordLabels.length === expectedWords.length) {
+      labelsMatchExpected = true;
+      for (let i = 0; i < expectedWords.length; i++) {
+        if (actualWordLabels[i] !== expectedWords[i]) {
+          labelsMatchExpected = false;
+          break;
+        }
+      }
+    }
+
     data.items.push({
-      id: it.id, documentPath: it.documentPath, documentName: it.documentName,
-      layerName: it.layerName, textIndex: it.textIndex, text: it.text,
-      fontFamily: it.fontFamily, fontSize: it.fontSize, color: it.color,
-      alignment: it.alignment, rotationDeg: it.rotationDeg,
+      id: it.id,
+      documentPath: it.documentPath,
+      documentName: it.documentName,
+      layerName: it.layerName,
+      textIndex: it.textIndex,
+      text: it.text,
+
+      fontFamily: it.fontFamily,
+      fontSize: it.fontSize,
+      color: it.color,
+      alignment: it.alignment,
+      rotationDeg: it.rotationDeg,
+
+      // expected vs actual comparison
+      expectedLines,
+      expectedWordsPerLine,
+      expectedWords,
+      expectedWordCount: expectedWords.length,
+      actualWordLabels,
+      actualWordBoxCount: detailedWordBoxes.length,
+      labelsMatchExpected,
+
+      // shape-level geometry in doc space
       document: {
-        x: it.x, y: it.y, shapeBounds: it.shapeBounds,
-        documentWidth: it.documentWidth, documentHeight: it.documentHeight,
-        wordBoxes: (it.wordBoxes || []).length,
+        x: it.x,
+        y: it.y,
+        shapeBounds: sb,
+        documentWidth: it.documentWidth,
+        documentHeight: it.documentHeight,
+        wordBoxes: detailedWordBoxes,
+        unionBounds,
       },
+
+      // shape-level geometry in screen space
+      documentScreen: {
+        shapeBounds: shapeBoundsScreen,
+      },
+
+      // card position in board space
       board: {
-        x: it.bx, y: it.by, w: it.bw, h: it.bh,
-        screenX: scrX, screenY: scrY,
-        screenW: it.bw * view.zoom, screenH: it.bh * view.zoom,
-        anchorScreenX: ancX, anchorScreenY: ancY,
+        x: it.bx,
+        y: it.by,
+        w: it.bw,
+        h: it.bh,
+        screenX: scrX,
+        screenY: scrY,
+        screenW: it.bw * view.zoom,
+        screenH: it.bh * view.zoom,
       },
     });
   }

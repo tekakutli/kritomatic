@@ -1,18 +1,31 @@
 """
 sl_client.py — HTTP bridge for the slides browser UI.
 
-Slides-specific: `scanDirectory` and `refreshSlots`.  Everything else
-(state, save/load, version) comes from the shared tagged client.
+Two entry points: `scanDirectory` (normal scan, cache-aware) and
+`scanDirectoryCacheOnly` (boot-time auto-restore — returns only cached
+entries, empty on miss).  No state endpoints — the server is stateless.
 """
 
-from pgruntime.js_tagged_client import TAGGED_CLIENT_CORE_JS
+SL_CLIENT_JS = r"""
+async function _post(url, body) {
+    try {
+        const res = await fetch(url, {
+            method:  "POST",
+            headers: { "Content-Type": "application/json" },
+            body:    JSON.stringify(body),
+        });
+        if (!res.ok) return { success: false, message: "HTTP " + res.status };
+        return await res.json();
+    } catch (e) {
+        return { success: false, message: e.message || String(e) };
+    }
+}
 
-SL_CLIENT_JS = TAGGED_CLIENT_CORE_JS + r"""
 export function scanDirectory(path) {
     return _post("/scan_directory", { path });
 }
 
-export function refreshSlots() {
-    return _post("/refresh_slots", {});
+export function scanDirectoryCacheOnly(path) {
+    return _post("/scan_directory", { path, cache_only: true });
 }
 """

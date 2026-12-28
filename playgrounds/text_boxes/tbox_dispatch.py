@@ -3,9 +3,9 @@ tbox_dispatch.py — draw() and the canvas event listeners.
 
 ES module.  Exports `draw`.  The module keeps `updateStatus` local.
 
-Two drag modes, mutually exclusive:
-    dragCanvas   pan the view
-    dragItem     move a card
+Single drag mode: `dragCanvas` (pan the view).  Text cards are
+read-only in the viewer — clicking selects, double-click activates
+the source document, but the card itself cannot be moved.
 
 MOUSEMOVE FAST PATH
 ===================
@@ -34,15 +34,13 @@ import {
 import { drawBoardView } from "./tbox_view.js";
 import { _syncEditor } from "./tbox_panel_fields.js";
 import { syncItemList, updateCursorReadout, clearCursorReadout } from "./tbox_panel_lists.js";
-import { pgkitNotifyEntities, pgkitNotifyLocal } from "./pgkit/remote_client.js";
+import { pgkitNotifyLocal } from "./pgkit/remote_client.js";
 import { flashStatus } from "./pgkit/panel_core.js";
 
 let _statusTimer = null;
 
-const DRAG_THRESHOLD = 3;
 const state = {
   dragCanvas: null,
-  dragItem:   null,
   mouse:      { sx: 0, sy: 0, inside: false },
 };
 
@@ -100,12 +98,6 @@ canvas.addEventListener("mousedown", (e) => {
   if (hit >= 0) {
     board.selectedIdx = hit;
     bringToTop(hit);
-    const it = board.items[hit];
-    state.dragItem = {
-      idx: hit, startSx: sx, startSy: sy,
-      startBx: it.bx, startBy: it.by, moved: false,
-    };
-    _setCursor("grabbing");
     syncItemList();
     _syncEditor();
     draw();
@@ -134,20 +126,6 @@ window.addEventListener("mousemove", (e) => {
   if (state.mouse.inside) updateCursorReadout(sx, sy);
   else                    clearCursorReadout();
 
-  if (state.dragItem) {
-    const di = state.dragItem;
-    const dx = sx - di.startSx;
-    const dy = sy - di.startSy;
-    if (!di.moved && Math.hypot(dx, dy) > DRAG_THRESHOLD) di.moved = true;
-    if (di.moved) {
-      const it = board.items[di.idx];
-      it.bx = di.startBx + dx / view.zoom;
-      it.by = di.startBy + dy / view.zoom;
-    }
-    draw();
-    return;
-  }
-
   if (state.dragCanvas) {
     const dc = state.dragCanvas;
     view.panX = dc.startPanX + (sx - dc.startSx);
@@ -156,16 +134,14 @@ window.addEventListener("mousemove", (e) => {
     return;
   }
 
-  _setCursor(_anyItemHitTest(sx, sy) ? "grab" : "default");
+  _setCursor(_anyItemHitTest(sx, sy) ? "default" : "grab");
 });
 
 window.addEventListener("mouseup", () => {
-  const hadDrag = !!(state.dragItem || state.dragCanvas);
-  state.dragItem   = null;
+  const hadDrag = !!state.dragCanvas;
   state.dragCanvas = null;
   _setCursor("default");
   if (hadDrag) {
-    pgkitNotifyEntities();
     pgkitNotifyLocal("view.panX");
     pgkitNotifyLocal("view.panY");
     draw();

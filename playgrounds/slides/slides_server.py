@@ -6,24 +6,45 @@ PLAYGROUND_PORTS.  Suggested entry (port 8796 — next free port):
 
     "slides": 8796,
 
-State machinery lives in `pgruntime.tagged_state.TaggedStateStore`.
-Slides-specific routes:
+STATELESS
+=========
+The previous version used `TaggedStateStore` (state.json at
+`data/slides/state.json`) to persist slots across restarts.  That
+machinery is gone — the playground is now fully stateless on the
+server.  The only persistence is the per-file render cache at
+`data/slides/render_cache.json` (managed by `sl_cache.py`).
 
-    POST /scan_directory  {path} -> {success, slots}
-        Scan a directory for .kra files, parse text shapes, REPLACE all
-        slots with the results.  Uses the Krita daemon for accurate
-        pixel-based bounds when available; falls back to SVG parsing.
+Client → server interaction:
+    · POST /scan_directory { path, cache_only? }
+        → list .kra files in `path`
+        · cache_only=True: return only cached entries; skip uncached
+          files silently.  For boot-time auto-restore.
+        · cache_only=False: cache hit → use cache; miss → parse via
+          sl_kra (Qt metrics, no Krita involvement); cache the result.
+    · POST /version            — health check stub
+    · POST /playground_reregister — daemon registration
 
-    POST /refresh_slots  -> {success, slots}
-        Re-read every existing slot's .kra file.  Preserves tag/order.
+NO DAEMON, NO FILES OPENED
+==========================
+Files are read with `zipfile`; text is measured with Qt font metrics
+inside sl_kra.py.  No `open_document` calls, no leaked tabs.
+
+CACHE
+=====
+`sl_cache.lookup` is keyed on the file's realpath and gated by
+(mtime, size).  `sl_cache.store_many` batches one atomic write per
+scan.
+
+To force re-processing: delete `data/slides/render_cache.json`.
 """
+
+from pathlib import Path
 
 from pgruntime.daemon_registry import reregister_handler
 from pgruntime.ports import port_for
-from pgruntime.tagged_state import TaggedStateStore
 
 from . import sl_kra
-from . import sl_daemon
+from . import sl_cache
 
 
 PLAYGROUND_ID   = "slides"
@@ -37,107 +58,76 @@ def _log(msg):
     print(f"[slides] {msg}", flush=True)
 
 
-def _normalize_shapes(raw_shapes):
-    out = []
-    for s in (raw_shapes or []):
-        if not isinstance(s, dict):
-            continue
-        text = s.get("text")
-        if not isinstance(text, str):
-            text = ""
-        out.append({
-            "text":       text,
-            "x":          float(s.get("x", 0) or 0),
-            "y":          float(s.get("y", 0) or 0),
-            "w":          float(s.get("w", 1) or 1),
-            "h":          float(s.get("h", 1) or 1),
-            "fontSize":   float(s.get("fontSize", 12) or 12),
-            "fontFamily": str(s.get("fontFamily", "sans-serif")
-                              or "sans-serif"),
-            "color":      str(s.get("color", "#000000") or "#000000"),
-        })
-    return out
-
-
-def _normalize_slots(raw_slots):
-    slots = []
-    for s in (raw_slots or []):
-        if not isinstance(s, dict):
-            continue
-        slots.append({
-            "tag":    str(s.get("tag") or ""),
-            "path":   str(s.get("path") or ""),
-            "width":  max(0, int(s.get("width") or 0)),
-            "height": max(0, int(s.get("height") or 0)),
-            "shapes": _normalize_shapes(s.get("shapes")),
-            "error":  s.get("error"),
-        })
-    return slots
-
-
-store = TaggedStateStore(
-    save_subdir     = "slides",
-    normalize_slots = _normalize_slots,
-    on_log          = _log,
-)
-
-
-def autoload_state_if_present():
-    return store.autoload()
-
-
 # ---------------------------------------------------------------------------
-#  SVG fallback helpers — fill in dims, and take over on daemon error
+#  File listing
 # ---------------------------------------------------------------------------
 
-def _fill_dims_via_svg(slot):
-    """If a slot has no dims (daemon returned 0x0), try SVG parsing
-    for dims only."""
-    if slot.get("width") and slot.get("height"):
-        return
-    path = slot.get("path")
-    if not path:
-        return
+def _list_kra_files(dir_path, max_files=100):
+    p = Path(dir_path).expanduser()
+    if not p.exists():
+        return None, f"directory not found: {dir_path}"
+    if not p.is_dir():
+        return None, f"not a directory: {dir_path}"
+
     try:
-        svg_parsed = sl_kra.parse_kra_text_shapes(path)
-        if svg_parsed.get("width") and svg_parsed.get("height"):
-            slot["width"] = int(svg_parsed["width"])
-            slot["height"] = int(svg_parsed["height"])
-    except Exception:
-        pass
+        p = p.resolve()
+    except OSError as e:
+        return None, f"resolve failed: {e}"
+
+    files = []
+    try:
+        for entry in sorted(p.iterdir()):
+            if entry.is_file() and entry.suffix.lower() in (".kra", ".krz"):
+                files.append(str(entry))
+                if len(files) >= max_files:
+                    break
+    except OSError as e:
+        return None, f"read directory failed: {e}"
+
+    return files, None
 
 
-def _fallback_svg_shape_data(slot):
-    """Replace a daemon-errored slot's shape data with SVG estimates.
+# ---------------------------------------------------------------------------
+#  Per-file processing
+# ---------------------------------------------------------------------------
 
-    Used only when the daemon specifically errored on a file (e.g.,
-    couldn't open it).  Dimension-only fallbacks use _fill_dims_via_svg
-    instead.
+def _cached_slot_for(kra_path):
+    """Return a slot dict if the file is cached, else None."""
+    cached = sl_cache.lookup(kra_path)
+    if cached is None:
+        return None
+    return {
+        "tag":    Path(kra_path).stem,
+        "path":   kra_path,
+        "width":  int(cached["width"]),
+        "height": int(cached["height"]),
+        "shapes": cached["shapes"],
+        "error":  cached["error"],
+    }
+
+
+def _process_one_kra(kra_path):
+    """Cache hit → slot; cache miss → parse with sl_kra, return slot.
+
+    Returns (slot_dict, source) where source is "cache" or "svg".
     """
-    path = slot.get("path")
-    if not path:
-        return
-    try:
-        svg_parsed = sl_kra.parse_kra_text_shapes(path)
-    except Exception as e:
-        _log(f"  fallback failed for {path}: {e}")
-        return
+    slot = _cached_slot_for(kra_path)
+    if slot is not None:
+        return (slot, "cache")
 
-    if svg_parsed.get("error"):
-        _log(f"  fallback also errored for {path}: "
-             f"{svg_parsed['error']}")
-        return
-
-    slot["width"] = int(svg_parsed.get("width", 0) or 0)
-    slot["height"] = int(svg_parsed.get("height", 0) or 0)
-    slot["shapes"] = svg_parsed.get("shapes", [])
-    slot["error"] = None
-    _log(f"  SVG fallback for {path}: "
-         f"{len(slot['shapes'])} shape(s)")
+    parsed = sl_kra.parse_kra_text_shapes(kra_path)
+    return ({
+        "tag":    Path(kra_path).stem,
+        "path":   kra_path,
+        "width":  int(parsed.get("width", 0) or 0),
+        "height": int(parsed.get("height", 0) or 0),
+        "shapes": parsed.get("shapes", []) or [],
+        "error":  parsed.get("error"),
+    }, "svg")
 
 
 # ---------------------------------------------------------------------------
-#  Scan directory
+#  Scan directory — two modes
 # ---------------------------------------------------------------------------
 
 def handle_scan_directory(payload):
@@ -148,93 +138,70 @@ def handle_scan_directory(payload):
     if not path or not isinstance(path, str):
         return {"success": False, "message": "path required"}
 
-    _log(f"scan_directory: {path!r}")
+    cache_only = bool(payload.get("cache_only", False))
 
-    daemon_ok = sl_daemon.check_daemon_available()
-    _log(f"  daemon available: {daemon_ok}")
+    _log(f"scan_directory: {path!r} (cache_only={cache_only})")
 
-    if daemon_ok:
-        result = sl_daemon.scan_directory(path)
-    else:
-        result = sl_kra.scan_directory(path)
+    kra_files, list_err = _list_kra_files(path)
+    if list_err:
+        if cache_only:
+            # Boot-time restore must fail silently — no error toast.
+            _log(f"  cache_only list failed (silent): {list_err}")
+            return {"success": True, "slots": []}
+        _log(f"scan_directory FAILED: {list_err}")
+        return {"success": False, "message": list_err}
 
-    if not result.get("success"):
-        _log(f"scan_directory FAILED: {result.get('message')}")
-        return result
+    # ---- cache_only: return only hits, skip uncached ----
+    if cache_only:
+        slots = []
+        for kra_path in kra_files:
+            slot = _cached_slot_for(kra_path)
+            if slot is not None:
+                slots.append(slot)
+        _log(f"scan_directory (cache_only) ok: {len(slots)} "
+             f"cached slot(s) out of {len(kra_files)} file(s)")
+        return {"success": True, "slots": slots}
 
-    slots = result.get("slots", [])
+    # ---- normal: cache hit or parse ----
+    _log(f"  cache: {sl_cache.describe()}")
 
-    # Per-file fallback — daemon errors → SVG, missing dims → SVG dims.
-    if daemon_ok:
-        for slot in slots:
-            if slot.get("error"):
-                _fallback_svg_shape_data(slot)
-            else:
-                _fill_dims_via_svg(slot)
+    slots = []
+    cache_hits = 0
+    cache_misses = 0
+    to_cache = []
 
-    state_resp = store.handle_state({"op": "set", "state": {"slots": slots}})
-    if not state_resp.get("success"):
-        return {"success": False, "message": "state update failed"}
+    for kra_path in kra_files:
+        slot, source = _process_one_kra(kra_path)
+        slots.append(slot)
+
+        if source == "cache":
+            cache_hits += 1
+        else:
+            cache_misses += 1
+            to_cache.append((kra_path, {
+                "width":  slot["width"],
+                "height": slot["height"],
+                "shapes": slot["shapes"],
+                "error":  slot["error"],
+            }))
+
+    if to_cache:
+        sl_cache.store_many(to_cache)
 
     total_shapes = sum(len(s.get("shapes", [])) for s in slots)
     _log(f"scan_directory ok: {len(slots)} file(s), "
-         f"{total_shapes} shape(s)")
+         f"{total_shapes} shape(s) "
+         f"({cache_hits} cached, {cache_misses} fresh)")
     return {"success": True, "slots": slots}
 
 
 # ---------------------------------------------------------------------------
-#  Refresh slots
+#  Health check + daemon registration
 # ---------------------------------------------------------------------------
 
-def handle_refresh_slots(payload):
-    state_response = store.handle_state({})
-    if not state_response.get("success"):
-        return {"success": False, "message": "could not read state"}
-    current = state_response.get("state", {}).get("slots", [])
+def handle_version(_payload):
+    return {"success": True, "version": ""}
 
-    daemon_ok = sl_daemon.check_daemon_available()
-    _log(f"refresh_slots: {len(current)} file(s), "
-         f"daemon={daemon_ok}")
-
-    new_slots = []
-    for slot in current:
-        path = slot.get("path", "")
-        if not path:
-            new_slots.append(slot)
-            continue
-
-        if daemon_ok:
-            parsed = sl_daemon.parse_kra_via_daemon(path)
-            if parsed.get("error"):
-                # Fall back to SVG for this file
-                fb = sl_kra.parse_kra_text_shapes(path)
-                if not fb.get("error"):
-                    parsed = fb
-        else:
-            parsed = sl_kra.parse_kra_text_shapes(path)
-
-        new_slot = {
-            "tag":    slot.get("tag", ""),
-            "path":   path,
-            "width":  parsed.get("width", 0),
-            "height": parsed.get("height", 0),
-            "shapes": parsed.get("shapes", []),
-            "error":  parsed.get("error"),
-        }
-        _fill_dims_via_svg(new_slot)
-        new_slots.append(new_slot)
-
-    store.handle_state({"op": "set", "state": {"slots": new_slots}})
-
-    total_shapes = sum(len(s.get("shapes", [])) for s in new_slots)
-    _log(f"refresh_slots ok: {len(new_slots)} file(s), "
-         f"{total_shapes} shape(s)")
-    return {"success": True, "slots": new_slots}
-
-
-# ---------------------------------------------------------------------------
-#  Daemon registration + ROUTES
-# ---------------------------------------------------------------------------
 
 handle_playground_reregister = reregister_handler(
     PLAYGROUND_ID, PLAYGROUND_NAME, PLAYGROUND_PORT,
@@ -243,16 +210,9 @@ handle_playground_reregister = reregister_handler(
 
 
 ROUTES = {
-    "/state":                    store.handle_state,
-    "/version":                  store.handle_version,
-    "/new_state":                store.handle_new_state,
-    "/save_state":               store.handle_save_state,
-    "/export_state":             store.handle_export_state,
-    "/load_state":               store.handle_load_state,
-    "/load_state_from_content":  store.handle_load_state_from_content,
-    "/scan_directory":           handle_scan_directory,
-    "/refresh_slots":            handle_refresh_slots,
-    "/playground_reregister":    handle_playground_reregister,
+    "/version":               handle_version,
+    "/scan_directory":        handle_scan_directory,
+    "/playground_reregister": handle_playground_reregister,
 }
 
 RAW_ROUTES = {}

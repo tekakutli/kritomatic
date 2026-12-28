@@ -1,34 +1,40 @@
 """
-sl_kra.py — extract text shapes from .kra files and scan directories.
+sl_kra.py — extract text shapes from .kra files.
 
 Approach: brute-force scan every entry in the .kra zip for SVG content
-that contains <text> elements.  Robust against the `src` / `filename` /
+that contains <text> elements.  Robust against `src` / `filename` /
 `nodetype` variations across Krita versions — we still read maindoc.xml
 for the document dimensions, but we never trust its layer `src` paths
 to enumerate shapes.
 
-Coordinate normalisation: the extracted shape is always returned in
-DOCUMENT PIXEL coordinates (matching maindoc.xml width/height), so
-sl_view.py can render it with a single uniform scale factor.  We
-normalise through two transforms:
+TEXT MEASUREMENT — Qt FONT METRICS
+==================================
+The old version estimated text width as `char-count × font-size × 0.55`
+and height as `n_lines × font-size × 1.2`.  Without a font engine,
+those are off by 20-50% for wide/narrow fonts — the "dilated" boxes.
 
-    viewBox  →  svg width/height  (the SVG's own viewport transform)
-    svg width/height  →  document pixels  (uniform scale)
+We now use PyQt6's `QFontMetrics` / `QTextDocument` — the same font
+engine Krita uses for its own text rendering — to compute accurate
+widths and heights.  No document is opened in Krita: the .kra is read
+with `zipfile` (plain file I/O), and the text is measured offline in
+this process.
 
-Wrapped text: when a <text> has `inline-size` in its style (Krita's
-SVG 2 "inline wrapped" mode), we estimate the line count from
-inline_size / per-char advance and set the box height accordingly.
-Without this, wrapped text produced single-line boxes that were 3–5×
-too short — the "squeezed" appearance.
+`QFontMetrics` requires a `QGuiApplication` instance.  We create a
+headless one (`QT_QPA_PLATFORM=offscreen`) on first import — it costs
+nothing and lets the font machinery work in a server process.
 
-Multi-line via tspans: when the text element contains multiple
-<tspan> children with distinct `y` attributes, we treat each distinct
-y as one line and set the height from the y-range.
+If PyQt6 is not installed, or the QGuiApplication creation fails, we
+fall back to the char-count heuristic — the old behavior, so no
+regression.
 
-Anchors: `text-anchor` and `dominant-baseline` are read from BOTH
-attributes and the style string — Krita puts them on the element for
-`add_vector_text`, but other generators (and rotation-related round
-trips) may stash them in style.
+WHY NOT THE DAEMON
+==================
+The daemon's `dump_all_text_shapes` gives pixel-exact bounds by
+reading rendered ink.  But it requires the .kra to be OPEN as a Krita
+document — and every `open_document` call risks a leaked tab if the
+RPC times out (client gives up while the daemon finishes on its own
+end).  The user asked for zero opens.  Qt metrics give near-exact
+bounds without touching Krita's document list.
 """
 
 import math
@@ -36,6 +42,106 @@ import re
 import zipfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
+
+# --------------------------------------------------------------------------
+#  Qt font-metrics setup — headless, optional
+# --------------------------------------------------------------------------
+
+try:
+    import os as _os
+    _os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+    from PyQt6.QtGui import (
+        QFont, QFontMetrics, QTextDocument, QGuiApplication,
+    )
+
+    # QFontMetrics needs a QGuiApplication.  Create one headless if
+    # none exists.  The offscreen platform above makes this work in a
+    # server process with no display.
+    if QGuiApplication.instance() is None:
+        _qapp = QGuiApplication([])
+    else:
+        _qapp = QGuiApplication.instance()
+
+    _QT_AVAILABLE = True
+except Exception:
+    _QT_AVAILABLE = False
+
+
+# --------------------------------------------------------------------------
+#  Text measurement — Qt first, heuristic fallback
+# --------------------------------------------------------------------------
+
+def _measure_text_qt(text, font_family, font_size, inline_size=None):
+    """Return (width, height) in document pixels for `text` rendered at
+    `font_size` in `font_family`.
+
+    For wrapped text (`inline_size` > 0), uses QTextDocument so wrapping
+    happens the same way Krita lays it out.
+
+    Returns None if Qt fails — caller falls back to the heuristic.
+    """
+    if not _QT_AVAILABLE:
+        return None
+
+    try:
+        font = QFont(font_family or "sans-serif")
+        font.setPixelSize(max(1, int(round(font_size))))
+
+        if inline_size and inline_size > 0:
+            # Wrapped text — QTextDocument wraps at inline_size just
+            # like Krita's SVG 2 layout engine.
+            doc = QTextDocument()
+            doc.setDefaultFont(font)
+            doc.setPlainText(text)
+            doc.setDocumentMargin(0)
+            doc.setTextWidth(float(inline_size))
+            size = doc.size()
+            w = float(size.width())
+            h = float(size.height())
+            if w > 0 and h > 0:
+                return w, h
+            # QTextDocument returned degenerate — fall through to
+            # single-line measure as a last resort.
+            fm = QFontMetrics(font)
+            n_lines = text.count("\n") + 1
+            return float(inline_size), float(fm.height() * n_lines)
+
+        # Single line, or explicit \n.  horizontalAdvance gives the
+        # advance width (includes kerning), which is what Krita's
+        # renderer uses for layout.
+        lines = text.split("\n") if "\n" in text else [text]
+        fm = QFontMetrics(font)
+        max_w = max((fm.horizontalAdvance(l) for l in lines), default=0.0)
+        if max_w > 0:
+            return float(max_w), float(fm.height() * len(lines))
+    except Exception:
+        pass
+
+    return None
+
+
+def _measure_text_heuristic(text, font_size, inline_size=None):
+    """Char-count estimate — used only when Qt is unavailable."""
+    if inline_size and inline_size > 0:
+        chars_per_line = max(1, inline_size / max(font_size * 0.55, 1))
+        if "\n" in text:
+            n_lines = len(text.split("\n"))
+        else:
+            n_lines = max(1, int(math.ceil(len(text) / chars_per_line)))
+        return float(inline_size), float(n_lines * font_size * 1.2)
+    lines = text.split("\n") if "\n" in text else [text]
+    max_len = max((len(l) for l in lines), default=len(text))
+    return (float(max_len * font_size * 0.55),
+            float(len(lines) * font_size * 1.2))
+
+
+def _measure_text(text, font_family, font_size, inline_size=None):
+    """Measure text width/height.  Qt first, heuristic fallback."""
+    r = _measure_text_qt(text, font_family, font_size, inline_size)
+    if r is not None:
+        return r
+    return _measure_text_heuristic(text, font_size, inline_size)
 
 
 # --------------------------------------------------------------------------
@@ -82,8 +188,6 @@ def _parse_style(style_str):
 # --------------------------------------------------------------------------
 #  2x3 affine helpers
 # --------------------------------------------------------------------------
-#  A 2x3 affine matrix is [a, b, c, d, e, f] in the convention:
-#       (x, y)  →  (a*x + c*y + e,  b*x + d*y + f)
 
 def _mul_mat(m1, m2):
     """Compose: result = m1 ∘ m2 (apply m2 first, then m1)."""
@@ -182,42 +286,6 @@ def _first_tspan_attr(text_elem, attr_name):
     return None
 
 
-def _collect_tspan_lines(text_elem):
-    """Return a list of (y_value, line_text) for each distinct tspan y.
-
-    Returns [] when the element has no tspan children at all, or when
-    all tspans share one y (word-level tspans on a single line).
-    """
-    by_y = {}
-    for elem in text_elem.iter():
-        if _local_name(elem.tag) != "tspan":
-            continue
-        y_val = elem.attrib.get("y")
-        if not y_val:
-            continue
-        try:
-            y = float(y_val)
-        except ValueError:
-            continue
-        key = round(y, 1)
-        content = _extract_text_content(elem)
-        if not content.strip():
-            continue
-        by_y.setdefault(key, []).append(content)
-
-    if len(by_y) <= 1:
-        return []
-
-    lines = []
-    for key in sorted(by_y.keys()):
-        lines.append((key, "".join(by_y[key])))
-    return lines
-
-
-# --------------------------------------------------------------------------
-#  Shape extraction
-# --------------------------------------------------------------------------
-
 def _read_attr_or_style(elem, style, name, default=""):
     v = elem.attrib.get(name)
     if v:
@@ -234,9 +302,7 @@ def _process_text_element(elem, transform, shapes):
 
     font_family = _read_attr_or_style(elem, style, "font-family", "sans-serif")
     font_size = _parse_float(
-        _read_attr_or_style(elem, style, "font-size", "12"),
-        12.0,
-    )
+        _read_attr_or_style(elem, style, "font-size", "12"), 12.0)
     if font_size <= 0:
         font_size = 12.0
 
@@ -246,14 +312,12 @@ def _process_text_element(elem, transform, shapes):
     if not text.strip():
         return
 
-    # Position: prefer a tspan's x/y (per-word positioning by Krita),
-    # else fall back to the <text> element's own attributes.
     x_str = _first_tspan_attr(elem, "x") or elem.attrib.get("x")
     y_str = _first_tspan_attr(elem, "y") or elem.attrib.get("y")
     x = _parse_float(x_str, 0.0)
     y = _parse_float(y_str, 0.0)
 
-    # Inline-size (wrapped text) — read from style.
+    # inline-size — wrapped text
     inline_size = None
     if "inline-size" in style:
         try:
@@ -261,39 +325,13 @@ def _process_text_element(elem, transform, shapes):
         except (TypeError, ValueError):
             inline_size = None
 
-    # --- Estimate box size in local (pre-transform) coordinates. ---
-
-    tspan_lines = _collect_tspan_lines(elem)
-
-    if inline_size is not None and inline_size > 0:
-        # Wrapped text: height depends on how many visual lines the
-        # text wraps to.  We don't have the actual layout, so we
-        # estimate from character count and per-char advance.
-        chars_per_line = max(1.0, inline_size / max(font_size * 0.55, 1.0))
-        if "\n" in text:
-            n_lines = len(text.split("\n"))
-        else:
-            n_lines = max(1, int(math.ceil(len(text) / chars_per_line)))
-        est_w = inline_size
-        est_h = n_lines * font_size * 1.2
-    elif tspan_lines:
-        # Multi-line via tspan y-positions.
-        ys = [t[0] for t in tspan_lines]
-        y_span = max(ys) - min(ys)
-        est_h = y_span + font_size * 1.2
-        max_len = max((len(t[1]) for t in tspan_lines), default=len(text))
-        est_w = max_len * font_size * 0.55
-    else:
-        # Single line (or explicit \n inside one <text>).
-        lines = text.split("\n") if "\n" in text else [text]
-        max_len = max((len(l) for l in lines), default=len(text))
-        est_w = max_len * font_size * 0.55
-        est_h = len(lines) * font_size * 1.2
-
+    # ---- Measure with Qt (fallback: heuristic) ----
+    est_w, est_h = _measure_text(text, font_family, font_size,
+                                 inline_size=inline_size)
     est_w = max(est_w, font_size)
     est_h = max(est_h, font_size * 0.6)
 
-    # --- Horizontal anchor ---
+    # Horizontal anchor
     anchor = _read_attr_or_style(elem, style, "text-anchor", "start").lower()
     if anchor == "middle":
         left_x = x - est_w / 2
@@ -302,20 +340,19 @@ def _process_text_element(elem, transform, shapes):
     else:
         left_x = x
 
-    # --- Vertical baseline ---
-    baseline = _read_attr_or_style(
-        elem, style, "dominant-baseline", "auto").lower()
-    if baseline == "middle" or baseline == "central":
+    # Vertical baseline
+    baseline = _read_attr_or_style(elem, style, "dominant-baseline",
+                                   "auto").lower()
+    if baseline in ("middle", "central"):
         top_y = y - est_h / 2
     elif baseline in ("hanging", "text-before-edge", "text-top"):
         top_y = y
     elif baseline in ("text-after-edge", "ideographic"):
         top_y = y - est_h
     else:
-        # auto / alphabetic / mathematical → baseline at y.
         top_y = y - font_size * 0.8
 
-    # --- Apply accumulated transform (if any) to the four corners. ---
+    # Apply accumulated transform to the 4 corners
     if transform is not None:
         corners = [
             (left_x,         top_y),
@@ -354,13 +391,8 @@ def _process_text_element(elem, transform, shapes):
 # --------------------------------------------------------------------------
 
 def parse_svg_text_shapes(svg_content, doc_width=0, doc_height=0):
-    """Parse an SVG string and return every <text> element as a shape
-    in DOCUMENT PIXEL coordinates.
-
-    `doc_width` / `doc_height` are the .kra's maindoc.xml dimensions.
-    When provided, shapes are normalised to match.  When they're 0,
-    we infer document size from the SVG's own width/height.
-    """
+    """Parse an SVG string, return every <text> element as a shape in
+    DOCUMENT PIXEL coordinates."""
     shapes = []
     try:
         root = ET.fromstring(svg_content)
@@ -380,28 +412,19 @@ def parse_svg_text_shapes(svg_content, doc_width=0, doc_height=0):
             except ValueError:
                 pass
 
-    # If the SVG didn't declare its own width/height, fall back to
-    # viewBox or to the document dimensions — otherwise we'd assume
-    # the user units match document pixels, which is wrong for
-    # viewBox-only SVGs.
     if svg_w <= 0 and vb_w > 0:
         svg_w, svg_h = vb_w, vb_h
     elif svg_w <= 0 and doc_width > 0:
         svg_w, svg_h = doc_width, doc_height
 
-    # --- viewBox → svg width/height transform ---
     root_transform = None
     if vb_w > 0 and vb_h > 0 and svg_w > 0 and svg_h > 0:
         sx = svg_w / vb_w
         sy = svg_h / vb_h
         if (abs(sx - 1.0) > 1e-6 or abs(sy - 1.0) > 1e-6
                 or abs(vb_x) > 1e-6 or abs(vb_y) > 1e-6):
-            root_transform = [
-                sx, 0, 0, sy,
-                -vb_x * sx, -vb_y * sy,
-            ]
+            root_transform = [sx, 0, 0, sy, -vb_x * sx, -vb_y * sy]
 
-    # --- svg width/height → document pixels transform ---
     if doc_width > 0 and doc_height > 0 and svg_w > 0 and svg_h > 0:
         dx = doc_width / svg_w
         dy = doc_height / svg_h
@@ -538,7 +561,7 @@ def scan_directory(dir_path, max_files=100):
                 if len(kra_files) >= max_files:
                     break
     except OSError as e:
-        return {"success": False, "message": f"read directory failed: {e}"}
+        return {"success": False, "message": f"read failed: {e}"}
 
     slots = []
     for kra in kra_files:

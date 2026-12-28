@@ -1,74 +1,54 @@
 """
-sl_panel.py — grid rendering, event handling, and state sync.
+sl_panel.py — grid rendering, filter, event handling, boot-from-cache.
 
-Shared action chrome (save/load/export/new/version-polling/warn banner)
-from `pgruntime.js_tagged_panel`.  Slides-specific: scan directory,
-reload files, per-slot canvas rendering.
+Simplified:
+  · Boot: read `slides.lastDirectory` from localStorage.  If set,
+    call `scanDirectoryCacheOnly` → populate grid from the cache.
+    Silent fail (empty grid) if no cache entries or the directory
+    doesn't exist.
+  · Scan: the only user action.  Re-clicking re-scans from disk: files
+    with unchanged (mtime, size) are served from cache instantly; new
+    or edited files are re-parsed.  While in flight, the button is
+    disabled, reads "Scanning…", and pulses.
+  · Filter: `#slFilterInput` narrows the visible grid to cards whose
+    filename OR any text-shape content matches, case-insensitive.
+    Live — updates on every keystroke.  Empty filter → all cards shown.
+  · Each card: slot-header (filename + shape count) above a
+    mini-canvas whose aspect ratio matches the .kra document.
+  · Grid is display-only — no delete button, no per-cell handlers.
 """
 
-from pgruntime.js_tagged_panel import TAGGED_PANEL_ACTIONS_JS
-
-SL_PANEL_PRELUDE = r"""
-import {
-    fetchState, setState, saveState, exportState, loadState,
-    loadStateFromJson, version, newState,
-    scanDirectory, refreshSlots,
-} from "./sl_client.js";
+SL_PANEL_JS = r"""
+import { scanDirectory, scanDirectoryCacheOnly } from "./sl_client.js";
 import { renderSlotCanvas } from "./sl_view.js";
 import { flashStatus } from "./pgkit/panel_core.js";
 
-const SYNC_DEBOUNCE_MS = 250;
-const VERSION_POLL_MS  = 2000;
+let _slots          = [];
+let _filterText     = "";
+let _scanInProgress = false;
+let _cellEls        = [];
 
-let _slots            = [];
-let _recentMissing    = [];
-let _version          = "";
-let _syncTimer        = null;
-let _lastSyncedJson   = "";
-let _saveInProgress   = false;
-let _exportInProgress = false;
-let _loadInProgress   = false;
-let _newInProgress    = false;
-let _refreshInProgress = false;
-let _versionPollTimer = null;
-
-let _cellEls = [];
-"""
-
-SL_PANEL_SPECIFIC = r"""
 /* ============================================================
    Install
    ============================================================ */
 
 export async function installPanel() {
-    document.getElementById("slRefreshBtn")
-        .addEventListener("click", refreshFromServer);
-    document.getElementById("slNewStateBtn")
-        .addEventListener("click", newStateAction);
-    document.getElementById("slSaveBtn")
-        .addEventListener("click", saveStateAction);
-    document.getElementById("slLoadBtn")
-        .addEventListener("click", loadStateAction);
-    document.getElementById("slSaveFileBtn")
-        .addEventListener("click", saveStateToFileAction);
-    document.getElementById("slLoadFileBtn")
-        .addEventListener("click", loadStateFromFileAction);
-
     const scanBtn = document.getElementById("slScanBtn");
     if (scanBtn) scanBtn.addEventListener("click", _scanDirectoryAction);
 
-    const reloadBtn = document.getElementById("slReloadBtn");
-    if (reloadBtn) reloadBtn.addEventListener("click", _reloadFilesAction);
-
     const dirInput = document.getElementById("slDirInput");
-    if (dirInput) dirInput.value = _loadLastDir();
+    const lastDir = _loadLastDir();
+    if (dirInput) dirInput.value = lastDir;
 
-    const grid = document.getElementById("slGrid");
-    grid.addEventListener("click",  onGridClick);
-    grid.addEventListener("input",  onGridInput);
+    const filterInput = document.getElementById("slFilterInput");
+    if (filterInput) {
+        filterInput.addEventListener("input", () => {
+            _filterText = filterInput.value || "";
+            render();
+        });
+    }
 
-    await refreshFromServer();
-    _startVersionPolling();
+    await _bootLoadFromCache(lastDir);
 }
 
 /* ============================================================
@@ -88,11 +68,21 @@ function _saveLastDir(path) {
 }
 
 /* ============================================================
-   Version-poll guard
+   Boot: auto-load from cache (silent)
    ============================================================ */
 
-function _shouldSkipVersionPoll() {
-    return false;
+async function _bootLoadFromCache(path) {
+    if (!path) return;
+    try {
+        const resp = await scanDirectoryCacheOnly(path);
+        if (!resp || !resp.success) return;  // silent fail
+        const slots = resp.slots || [];
+        if (slots.length === 0) return;      // silent — nothing cached
+        _applySlotsResponse(slots);
+        render();
+    } catch (_) {
+        // silent fail — nothing shown, nothing broken
+    }
 }
 
 /* ============================================================
@@ -117,56 +107,43 @@ function _applySlotsResponse(slotsRaw) {
         })) : [],
         error: s.error || null,
     }));
-    _lastSyncedJson = _snapshotJson();
 }
 
-async function refreshFromServer() {
-    if (_refreshInProgress) return;
-    _refreshInProgress = true;
-    try {
-        flashStatus("Refreshing\u2026", "");
-        const data = await fetchState();
-        if (!data || !data.success) {
-            flashStatus(
-                "Refresh failed: " + ((data && data.message) || "unknown"),
-                "bad",
-            );
-            return;
-        }
+/* ============================================================
+   Filter — case-insensitive substring match against filename,
+   full path, or any text-shape content.
 
-        _applySlotsResponse(data.slots);
-        _recentMissing = data.recent_missing || [];
-        _version       = data.version || "";
+   Matches if the needle appears in slot.tag, slot.path, or the
+   text of any shape in slot.shapes[].  Empty needle → match all.
+   ============================================================ */
 
-        render();
-        flashStatus("Loaded " + _slots.length + " slot(s)", "ok");
-    } catch (e) {
-        flashStatus("Refresh failed: " + (e && e.message || e), "bad");
-    } finally {
-        _refreshInProgress = false;
+function _matchesFilter(slot, needle) {
+    if (!needle) return true;
+    const n = needle.toLowerCase();
+    if ((slot.tag  || "").toLowerCase().includes(n)) return true;
+    if ((slot.path || "").toLowerCase().includes(n)) return true;
+    for (const sh of (slot.shapes || [])) {
+        if ((sh.text || "").toLowerCase().includes(n)) return true;
     }
+    return false;
+}
+
+function _filterSlots(slots, needle) {
+    if (!needle) return slots;
+    return slots.filter(s => _matchesFilter(s, needle));
 }
 
 /* ============================================================
-   Local → server snapshot
+   Scan — the only user action
    ============================================================ */
 
-function _snapshotJson() {
-    return JSON.stringify(_slots.map(s => ({
-        tag:    s.tag,
-        path:   s.path,
-        width:  s.width,
-        height: s.height,
-        shapes: s.shapes,
-        error:  s.error,
-    })));
+function _setScanButtonBusy(busy) {
+    const btn = document.getElementById("slScanBtn");
+    if (!btn) return;
+    btn.disabled = !!busy;
+    btn.textContent = busy ? "Scanning\u2026" : "Scan";
+    btn.classList.toggle("scanning", !!busy);
 }
-
-/* ============================================================
-   Scan directory
-   ============================================================ */
-
-let _scanInProgress = false;
 
 async function _scanDirectoryAction() {
     if (_scanInProgress) return;
@@ -176,10 +153,13 @@ async function _scanDirectoryAction() {
         flashStatus("Enter a directory path first", "warn");
         return;
     }
+
     _scanInProgress = true;
+    _setScanButtonBusy(true);
+    _saveLastDir(path);
+    flashStatus("Scanning " + path + "\u2026", "");
+
     try {
-        _saveLastDir(path);
-        flashStatus("Scanning " + path + "\u2026", "");
         const resp = await scanDirectory(path);
         if (!resp || !resp.success) {
             flashStatus(
@@ -204,81 +184,49 @@ async function _scanDirectoryAction() {
         flashStatus("Scan failed: " + (e && e.message || e), "bad");
     } finally {
         _scanInProgress = false;
+        _setScanButtonBusy(false);
     }
 }
 
 /* ============================================================
-   Reload files (re-read shapes from disk)
-   ============================================================ */
-
-let _reloadInProgress = false;
-
-async function _reloadFilesAction() {
-    if (_reloadInProgress) return;
-    if (_slots.length === 0) {
-        flashStatus("No slots to reload", "warn");
-        return;
-    }
-    _reloadInProgress = true;
-    try {
-        flashStatus("Reloading\u2026", "");
-        const resp = await refreshSlots();
-        if (!resp || !resp.success) {
-            flashStatus(
-                "Reload failed: " + ((resp && resp.message) || "?"),
-                "bad",
-            );
-            return;
-        }
-
-        _applySlotsResponse(resp.slots);
-        render();
-
-        const totalShapes = _slots.reduce(
-            (sum, s) => sum + (s.shapes || []).length, 0,
-        );
-        flashStatus(
-            "Reloaded " + _slots.length + " file(s), "
-            + totalShapes + " shape(s)",
-            "ok",
-        );
-    } catch (e) {
-        flashStatus("Reload failed: " + (e && e.message || e), "bad");
-    } finally {
-        _reloadInProgress = false;
-    }
-}
-
-/* ============================================================
-   Render
+   Render — filter-aware, diff-based
    ============================================================ */
 
 function _slotSig(slot) {
+    /* Include shape content (text + rounded coords) so a re-scan
+       that changes shape text without changing shape count still
+       invalidates the cell.  Without this, a filter that matches
+       new text would show stale cells. */
+    const shapesKey = (slot.shapes || []).map(sh =>
+        (sh.text || "") + "@" +
+        ((sh.x | 0) + "," + (sh.y | 0) + "," +
+         (sh.w | 0) + "," + (sh.h | 0))
+    ).join("\u0001");
     return [
         slot.tag || "",
         slot.path || "",
         slot.width || 0,
         slot.height || 0,
-        (slot.shapes || []).length,
+        shapesKey,
         slot.error || "",
-    ].join("|");
+    ].join("\u0001");
 }
 
 function render() {
     const grid = document.getElementById("slGrid");
     if (!grid) return;
 
-    _renderWarn("slWarn");
+    const visible = _filterSlots(_slots, _filterText);
 
-    while (_cellEls.length > _slots.length) {
+    while (_cellEls.length > visible.length) {
         const old = _cellEls.pop();
         if (old && old.parentNode) old.parentNode.removeChild(old);
     }
-    while (_cellEls.length < _slots.length) {
+    while (_cellEls.length < visible.length) {
         _cellEls.push(null);
     }
 
-    _slots.forEach((slot, i) => {
+    visible.forEach((slot, i) => {
         const sig  = _slotSig(slot);
         const cell = _cellEls[i];
 
@@ -305,6 +253,29 @@ function makeCell(slot, index) {
     if (slot.error) cell.classList.add("error");
     cell.dataset.index = String(index);
 
+    /* ---- header row: filename + count (above the canvas) ---- */
+    const header = document.createElement("div");
+    header.className = "slot-header";
+
+    const label = document.createElement("span");
+    label.className = "tag-label";
+    label.textContent = slot.tag || "(no name)";
+    label.title = slot.path || "";
+    header.appendChild(label);
+
+    const info = document.createElement("span");
+    info.className = "slot-info";
+    if (slot.error) {
+        info.textContent = "error";
+        info.title = slot.error;
+    } else {
+        const n = (slot.shapes || []).length;
+        info.textContent = n === 0 ? "no text" : n + " text";
+    }
+    header.appendChild(info);
+    cell.appendChild(header);
+
+    /* ---- canvas below the header ---- */
     const wrap = document.createElement("div");
     wrap.className = "thumb-wrap";
     const canvas = document.createElement("canvas");
@@ -314,75 +285,6 @@ function makeCell(slot, index) {
 
     requestAnimationFrame(() => renderSlotCanvas(canvas, slot));
 
-    const input = document.createElement("input");
-    input.type = "text";
-    input.className = "tag-input";
-    input.placeholder = "tag";
-    input.value = slot.tag || "";
-    input.dataset.action = "rename";
-    cell.appendChild(input);
-
-    const info = document.createElement("div");
-    info.className = "slot-info";
-    if (slot.error) {
-        info.textContent = "error: " + slot.error;
-    } else {
-        const parts = (slot.path || "").split("/");
-        const filename = parts[parts.length - 1] || "(no path)";
-        const n = (slot.shapes || []).length;
-        const shapeTag = n === 0
-            ? "no text"
-            : n + " text shape" + (n === 1 ? "" : "s");
-        info.textContent = filename + "  \u00b7  " + shapeTag;
-    }
-    info.title = slot.path || "";
-    cell.appendChild(info);
-
-    const actions = document.createElement("div");
-    actions.className = "row-actions";
-
-    const delBtn = document.createElement("button");
-    delBtn.type = "button";
-    delBtn.className = "del";
-    delBtn.textContent = "\u00d7";
-    delBtn.title = "Remove slot";
-    delBtn.dataset.action = "delete";
-    actions.appendChild(delBtn);
-
-    cell.appendChild(actions);
     return cell;
 }
-
-/* ============================================================
-   Clicks / edits
-   ============================================================ */
-
-function onGridClick(ev) {
-    const btn = ev.target.closest("[data-action]");
-    if (!btn) return;
-    const cell = btn.closest(".tag-cell");
-    if (!cell) return;
-    const idx = parseInt(cell.dataset.index, 10);
-    if (isNaN(idx) || idx < 0 || idx >= _slots.length) return;
-
-    const action = btn.dataset.action;
-    if (action === "delete") {
-        _slots.splice(idx, 1);
-        scheduleSync();
-        render();
-    }
-}
-
-function onGridInput(ev) {
-    const input = ev.target;
-    if (!input.classList.contains("tag-input")) return;
-    const cell = input.closest(".tag-cell");
-    if (!cell) return;
-    const idx = parseInt(cell.dataset.index, 10);
-    if (isNaN(idx) || idx < 0 || idx >= _slots.length) return;
-    _slots[idx].tag = input.value;
-    scheduleSync();
-}
 """
-
-SL_PANEL_JS = SL_PANEL_PRELUDE + TAGGED_PANEL_ACTIONS_JS + SL_PANEL_SPECIFIC

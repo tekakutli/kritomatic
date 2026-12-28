@@ -3,12 +3,18 @@
     python slides_playground.py
 
 Grid-of-slots UI at http://127.0.0.1:<port>/ .  Each slot is one .kra
-file's text-shape visualization (document outline + colored boxes for
-every text shape found).  Scanning a directory replaces all slots;
-Reload files re-reads shapes for existing slots (when files change on
-disk).
+file's text-shape visualization (document outline + white-outlined
+boxes for every text shape found).  Scanning a directory replaces all
+slots.
 
-No daemon, no Krita — just file I/O and SVG parsing.
+Fully stateless on the server.  The per-file render cache at
+`data/slides/render_cache.json` gives persistence — a second scan of
+the same unchanged directory returns instantly from the cache.  The
+client remembers the last scanned directory in `localStorage` and
+auto-restores the cache on boot (silently).
+
+No daemon, no Krita — just file I/O and Qt font metrics inside this
+process.
 """
 
 import os
@@ -51,8 +57,6 @@ def descriptor():
 
 
 def main():
-    slides_server.autoload_state_if_present()
-
     serve_playground(
         playground_id    = PLAYGROUND_ID,
         playground_name  = PLAYGROUND_NAME,

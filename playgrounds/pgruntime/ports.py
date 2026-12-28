@@ -56,6 +56,8 @@ PLAYGROUND_PORTS: dict[str, int] = {
     # ---- Krita-aware image utilities ----------------------------------
     # Standalone image processing that reads or writes Krita documents.
     "watermark":    8794,
+    "slides":       8796,
+    "kra_inspector": 8797,
 
     # ---- Magi pipeline -------------------------------------------------
     # `magi` (crop + embed) produces the data `layout` consumes; the

@@ -6,8 +6,14 @@ Handles:
   · watermark dropzone (accepts image)
   · clear buttons for both
   · Show-source toggle (enabled only for image sources)
-  · margin X / margin Y scrubs (nullable-free — always integers)
-  · sizeValue / opacity scrubs (rotation is a select)
+  · X/Y unit dropdown (px / 0..1 of travel) — auto-converts X/Y values on
+    change to preserve the visual position
+  · Snap-to-center checkbox (gates guide lines + middle-third position
+    snap on drag release)
+  · Snap-to-boundaries checkbox (gates edge position snap on drag
+    release)
+  · X / Y scrubs (float, so 0..1 fraction values work)
+  · sizeValue / opacity scrubs
   · anchor / sizeMode / sizeReference / embedMode dropdowns
   · rotation select (0/90/180/270 — parsed to a NUMBER before write)
   · flipH / flipV checkboxes
@@ -15,32 +21,69 @@ Handles:
   · Fit button, Generate .kra button
   · wm-cfg-changed listener (resyncs panel after drag release)
 
-ANCHOR DROPDOWN
-===============
-`cfg.anchor` is a string ("top_left", ..., "bottom_right").  The
-`<select id="anchorSel">` value is the same string — no parsing needed.
-Refreshed by `_refreshAllConfigInputs`.
+ANCHOR IS MANUAL
+================
+`cfg.anchor` is set ONLY by the anchor dropdown's change handler.  No
+auto-assignment:
+  · drag release does not change anchor (see wm_core.js,
+    POSITIONING — ANCHOR IS MANUAL)
+  · field edit does not change anchor (no _unsnapAxis)
+  · snap toggles only affect the position (via positionToAnchorMargins),
+    not the anchor
 
-MARGINS
+If the anchor's component for an axis is center-type (`center_h` /
+`center_v`), field edits to that axis's margin have no visual effect —
+the anchor ignores the margin.  That is the expected behavior of
+center anchors.  To make both fields effective, pick a corner anchor
+from the dropdown.
+
+FIELD WRITES ARE RAW
+====================
+Field edits apply the value literally.  No anchor promotion, no snap.
+
+Additionally, a field write clears `state.dragPosition` — the transient
+drag position that `_currentWmRect()` (wm_view.js) prefers over the
+computed position during an active drag.  If a `mouseup` was lost (drag
+out of window, tab switch, exception mid-release), `dragPosition` can
+be left stuck and would override the field value indefinitely — that's
+the "field edits don't move it until I drag" symptom.  Clearing it on
+every margin field write means the field is authoritative again: even
+if dragPosition was stuck, the first field edit takes effect.
+
+Write-time guards:
+  · NaN / invalid input (empty field, non-numeric text) is rejected —
+    the field restores the last valid value and no state change
+    happens.  Prevents a NaN margin from making the watermark
+    un-hittable (NaN positions break the drag hit test).
+
+  · Percent mode is clamped to [0, 1] on write — 0 = flush at anchor,
+    1 = flush at opposite.  Prevents off-canvas field edits (an
+    off-canvas watermark can't be dragged back — hit test fails).
+
+  · Absolute mode is not clamped to [0, 1] — pixel precision.
+
+UNIT CONVERSION ON MODE CHANGE
+==============================
+`cfg.marginMode` selects between "absolute" (px) and "percent" (0..1 of
+travel).  When the user switches, we convert the X/Y values to preserve
+the visual position:
+
+    absolute → percent:  new = old / (W - wmW)  (or H - wmH)
+    percent  → absolute: new = old * (W - wmW)
+
+Skipped when there's no source or watermark.
+
+DISPLAY
 =======
-`cfg.marginX` / `cfg.marginY` are non-negative integers by convention,
-but negative values are accepted (watermark can be pushed off-canvas).
-The scrub write path clamps to [-10000, 10000] as a sanity limit, not a
-hard requirement.
-
-GENERATE
-========
-Both source kinds are accepted:
-  · .kra  → embed source per embedMode, then watermark
-  · image → empty .kra at the source's dims, then watermark
-
-The button is disabled only when dims or watermark are missing.
+The X and Y fields each have a `<span class="margin-unit">` suffix
+showing `px` or `0..1`, driven by `_updateMarginModeUI()`.  A hint
+below the fields spells out the semantics in the active mode.
 """
 
 WM_PANEL_JS = r"""
 import {
   state, requestDraw, fileToDataUrl, loadImageFromDataUrl,
-  arrayBufferToBase64,
+  arrayBufferToBase64, computeWatermarkRect,
 } from "./wm_core.js";
 import { readKraDimensionsFromBuffer } from "./wm_kra.js";
 import { fitToViewport } from "./wm_view.js";
@@ -126,9 +169,9 @@ async function _handleSourceFile(file) {
       const img = await loadImageFromDataUrl(dataUrlFull);
       state.sourceKind       = "image";
       state.sourceName       = name;
-      state.sourceDataUrl    = "";             // never persisted for images
-      state.sourceImg        = img;            // session-only
-      state.sourceImgDataUrl = dataUrlFull;    // session-only
+      state.sourceDataUrl    = "";
+      state.sourceImg        = img;
+      state.sourceImgDataUrl = dataUrlFull;
       state.sourceWidth      = img.naturalWidth;
       state.sourceHeight     = img.naturalHeight;
       _maybeDeriveOutputPath(name);
@@ -278,13 +321,20 @@ function _installClearButtons() {
 }
 
 /* ==========================================================================
-   NUMERIC SCRUBS (non-nullable cfg fields, including margins)
+   NUMERIC SCRUBS
    ==========================================================================
-   Rotation is on a <select> — see _installRotationSelect below. */
+   Field writes are raw — the value is applied literally, with no anchor
+   promotion and no snap.  Percent mode clamps to [0, 1] to prevent
+   off-canvas placements; absolute mode is unclamped.  NaN / invalid
+   input is rejected.
+
+   For margin fields, `state.dragPosition` is cleared on write — a
+   field edit is an explicit override and must discard any stuck drag
+   state (see the module docstring, FIELD WRITES ARE RAW). */
 
 const CFG_SCRUB = [
-  ["marginX",  "marginX",  "int",   1,    1,    -10000, 10000],
-  ["marginY",  "marginY",  "int",   1,    1,    -10000, 10000],
+  ["marginX",  "marginX",  "float", 0.01, 0.01, -10000, 10000],
+  ["marginY",  "marginY",  "float", 0.01, 0.01, -10000, 10000],
   ["sizeValue","sizeValue","float", 0.005,0.05, 0.001,  100000],
   ["opacity",  "opacity",  "float", 0.5,  1,    0,      100],
 ];
@@ -292,7 +342,8 @@ const CFG_SCRUB = [
 function _formatNum(v, kind) {
   if (kind === "int") return String(Math.round(v));
   const f = Number(v);
-  return String(Number.isFinite(f) ? Math.round(f * 1000) / 1000 : 0);
+  if (!Number.isFinite(f)) return "0";
+  return String(Math.round(f * 10000) / 10000);
 }
 
 function _installConfigScrubs() {
@@ -305,10 +356,34 @@ function _installConfigScrubs() {
       snapStep,
       read: () => state.cfg[cfgKey],
       write: (raw) => {
-        let v = kind === "int" ? Math.round(raw) : raw;
+        let v = kind === "int" ? Math.round(Number(raw)) : Number(raw);
+        // NaN guard — empty or non-numeric input becomes NaN.
+        // Restore last valid value, no state change.
+        if (!Number.isFinite(v)) {
+          el.value = _formatNum(state.cfg[cfgKey], kind);
+          return;
+        }
         if (min !== null && v < min) v = min;
         if (max !== null && v > max) v = max;
+
+        // Percent-mode clamp for margin fields — prevents off-canvas
+        // field edits.  Absolute mode is not clamped to [0,1].
+        const isMargin = (cfgKey === "marginX" || cfgKey === "marginY");
+        if (isMargin && state.cfg.marginMode === "percent") {
+          if (v < 0) v = 0;
+          if (v > 1) v = 1;
+        }
+
         state.cfg[cfgKey] = v;
+
+        // Field edit is an explicit override — clear any stuck drag
+        // position so the position reflects the field value, not a
+        // stale dragPosition from a previous drag whose mouseup was
+        // lost.  See the module docstring, FIELD WRITES ARE RAW.
+        if (isMargin) {
+          state.dragPosition = null;
+        }
+
         const display = _formatNum(v, kind);
         if (el.value !== display) el.value = display;
         requestDraw();
@@ -320,9 +395,7 @@ function _installConfigScrubs() {
 
 /* ==========================================================================
    ROTATION SELECT
-   ==========================================================================
-   Values are strings in the DOM; we parseInt before storing so
-   `state.cfg.rotation` is always a NUMBER (0/90/180/270). */
+   ========================================================================== */
 
 function _installRotationSelect() {
   const el = document.getElementById("rotationSel");
@@ -337,7 +410,81 @@ function _installRotationSelect() {
 }
 
 /* ==========================================================================
-   DROPDOWNS + CHECKBOXES + TOGGLE
+   X/Y UNIT DISPLAY — updates the unit suffix + hint based on mode
+   ========================================================================== */
+
+function _updateMarginModeUI() {
+  const isPct   = state.cfg.marginMode === "percent";
+  const xUnitEl = document.getElementById("marginXUnit");
+  const yUnitEl = document.getElementById("marginYUnit");
+  const hintEl  = document.getElementById("marginHint");
+
+  if (xUnitEl) xUnitEl.textContent = isPct ? "0..1" : "px";
+  if (yUnitEl) yUnitEl.textContent = isPct ? "0..1" : "px";
+
+  if (hintEl) {
+    if (isPct) {
+      hintEl.innerHTML =
+        '<span class="hl">0</span> = flush at anchor edge, ' +
+        '<span class="hl">0.5</span> = centered, ' +
+        '<span class="hl">1</span> = flush at opposite edge.  ' +
+        'Fraction of available travel (canvas minus watermark).';
+    } else {
+      hintEl.innerHTML = 'Pixel distance from the anchor\'s edge.';
+    }
+  }
+}
+
+/* ==========================================================================
+   X/Y UNIT SELECT (with auto-conversion)
+   ========================================================================== */
+
+const _r4 = (v) => Math.round(v * 10000) / 10000;
+
+function _convertMargin(oldMode, newMode, val, axisLen, wmSize) {
+  if (oldMode === newMode) return val;
+  const travel = axisLen - wmSize;
+  if (oldMode === "absolute" && newMode === "percent") {
+    return travel > 0 ? _r4(val / travel) : 0;
+  }
+  if (oldMode === "percent" && newMode === "absolute") {
+    return travel > 0 ? _r4(val * travel) : 0;
+  }
+  return val;
+}
+
+function _installMarginModeSelect() {
+  const el = document.getElementById("marginModeSel");
+  if (!el) return;
+  el.value = state.cfg.marginMode || "absolute";
+  el.addEventListener("change", () => {
+    const oldMode = state.cfg.marginMode || "absolute";
+    const newMode = el.value;
+    if (oldMode === newMode) return;
+
+    const W = state.sourceWidth || 0;
+    const H = state.sourceHeight || 0;
+    if (W > 0 && H > 0 && state.watermarkImg) {
+      const rect = computeWatermarkRect(
+        state.cfg, W, H,
+        state.watermarkImg.width, state.watermarkImg.height,
+      );
+      if (rect) {
+        state.cfg.marginX = _convertMargin(oldMode, newMode, state.cfg.marginX, W, rect.w);
+        state.cfg.marginY = _convertMargin(oldMode, newMode, state.cfg.marginY, H, rect.h);
+      }
+    }
+
+    state.cfg.marginMode = newMode;
+    _updateMarginModeUI();
+    _refreshAllConfigInputs();
+    requestDraw();
+    scheduleSync();
+  });
+}
+
+/* ==========================================================================
+   DROPDOWNS + CHECKBOXES + TOGGLES
    ========================================================================== */
 
 function _installDropdown(id, cfgKey) {
@@ -469,9 +616,10 @@ export function _refreshAllConfigInputs() {
   if (anchorEl) anchorEl.value = state.cfg.anchor || "bottom_right";
 
   for (const [id, key] of [
-    ["sizeModeSel",  "sizeMode"],
-    ["sizeRefSel",   "sizeReference"],
-    ["embedModeSel", "sourceEmbedMode"],
+    ["marginModeSel", "marginMode"],
+    ["sizeModeSel",   "sizeMode"],
+    ["sizeRefSel",    "sizeReference"],
+    ["embedModeSel",  "sourceEmbedMode"],
   ]) {
     const el = document.getElementById(id);
     if (el) el.value = state.cfg[key];
@@ -479,12 +627,16 @@ export function _refreshAllConfigInputs() {
   for (const [id, key] of [
     ["flipH", "flipH"],
     ["flipV", "flipV"],
+    ["snapToCenter", "snapToCenter"],
+    ["snapToBoundaries", "snapToBoundaries"],
   ]) {
     const el = document.getElementById(id);
     if (el) el.checked = !!state.cfg[key];
   }
   const outEl = document.getElementById("outputPath");
   if (outEl) outEl.value = state.cfg.outputPath || "";
+
+  _updateMarginModeUI();
 }
 
 export function refreshSourceAndWatermarkUI() {
@@ -503,12 +655,15 @@ export function installPanelBindings() {
   _installShowSourceToggle();
   _installConfigScrubs();
   _installRotationSelect();
+  _installMarginModeSelect();
   _installDropdown("anchorSel",    "anchor");
   _installDropdown("sizeModeSel",  "sizeMode");
   _installDropdown("sizeRefSel",   "sizeReference");
   _installDropdown("embedModeSel", "sourceEmbedMode");
   _installCheckbox("flipH", "flipH");
   _installCheckbox("flipV", "flipV");
+  _installCheckbox("snapToCenter", "snapToCenter");
+  _installCheckbox("snapToBoundaries", "snapToBoundaries");
   _installOutputPath();
   _installButtons();
 

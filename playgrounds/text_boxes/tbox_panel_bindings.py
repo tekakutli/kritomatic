@@ -26,9 +26,6 @@ import {
   kritaClient, checkKritaStatus, rebindDocument,
 } from "./tbox_krita.js";
 import {
-  saveBoardJSON, promptLoadBoard, loadBoardFromText,
-} from "./tbox_scene.js";
-import {
   pgkitRegisterAction, pgkitRegisterLevel, pgkitNotifyLocal,
   pgkitNotifyAll,
 } from "./pgkit/remote_client.js";
@@ -136,11 +133,6 @@ function _deleteItemByTarget(payload) {
   import("./tbox_dispatch.js").then(m => m.draw()).catch(() => {});
 }
 
-function _loadBoardFromPayload(payload) {
-  if (!payload || typeof payload.board_json !== "string") return;
-  return loadBoardFromText(payload.board_json);
-}
-
 /* ==========================================================================
    REMOTE LEVELS
    ========================================================================== */
@@ -190,8 +182,6 @@ export function installPanelBindings() {
   const resetBtn      = document.getElementById("resetBtn");
   const groupBtn      = document.getElementById("groupBtn");
   const clearBtn      = document.getElementById("clearBtn");
-  const saveBtn       = document.getElementById("saveSceneBtn");
-  const loadBtn       = document.getElementById("loadSceneBtn");
   const exportJsonBtn = document.getElementById("exportJsonBtn");
   const rebindDocBtn  = document.getElementById("rebindDocBtn");
   const docPicker     = document.getElementById("docPicker");
@@ -202,8 +192,6 @@ export function installPanelBindings() {
   if (resetBtn)      resetBtn.addEventListener("click", _resetViewAction);
   if (groupBtn)      groupBtn.addEventListener("click", _groupByFormatAction);
   if (clearBtn)      clearBtn.addEventListener("click", _clearBoardAction);
-  if (saveBtn)       saveBtn.addEventListener("click", saveBoardJSON);
-  if (loadBtn)       loadBtn.addEventListener("click", () => promptLoadBoard());
   if (exportJsonBtn) exportJsonBtn.addEventListener("click", exportCanvasJSON);
   if (rebindDocBtn)  rebindDocBtn.addEventListener("click", _rebindDocAction);
 
@@ -262,23 +250,7 @@ pgkitRegisterAction("action.groupByFormat", {
 });
 
 pgkitRegisterAction("action.exportCanvasJSON", {
-  label: "Export canvas JSON", scope: "global", run: exportCanvasJSON, meta: { variant: "plain" },
-});
-
-pgkitRegisterAction("action.saveBoard", {
-  label: "Save board", scope: "global", run: saveBoardJSON, meta: { variant: "plain" },
-});
-
-pgkitRegisterAction("action.loadBoard", {
-  label: "Load board",
-  scope: "global",
-  run: _loadBoardFromPayload,
-  meta: {
-    variant: "plain",
-    requires: [
-      { name: "board_json", kind: "file", label: "board JSON", accept: ".json,application/json" },
-    ],
-  },
+  label: "Export as JSON", scope: "global", run: exportCanvasJSON, meta: { variant: "plain" },
 });
 
 pgkitRegisterAction("action.clearBoard", {

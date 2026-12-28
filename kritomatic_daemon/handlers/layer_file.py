@@ -132,6 +132,17 @@ class LayerFileHandler(AutoDispatchHandler):
         document dimensions sidesteps the case where a new layer's
         bounds start at the origin and a paste landing further down
         the canvas would be silently discarded.
+
+        VISIBILITY
+        ==========
+        The new layer is explicitly marked visible.  `createNode` on
+        some Krita builds returns a node whose `visible()` is False
+        until something toggles it — and a batch that creates a
+        layer and immediately saves gets a .kra whose layer is
+        present, has correct pixel data, and is marked hidden, so it
+        does not render until the user toggles visibility.  Calling
+        `setVisible(True)` (or the historically-typoed `setVisibile`
+        in some builds) removes that whole class of failure.
         """
         try:
             app = Krita.instance()
@@ -181,6 +192,19 @@ class LayerFileHandler(AutoDispatchHandler):
             layer = doc.createNode(name, "paintlayer")
             doc.rootNode().addChildNode(layer, None)
             layer.setPixelData(raw, 0, 0, fw, fh)
+
+            # Explicitly visible — see the method docstring, VISIBILITY.
+            # Krita's API spelling is `setVisible`; a few older builds
+            # shipped with the typo `setVisibile`.  Try both, ignore
+            # if neither exists.
+            for setter in ('setVisible', 'setVisibile'):
+                fn = getattr(layer, setter, None)
+                if fn is not None:
+                    try:
+                        fn(True)
+                    except Exception:
+                        pass
+                    break
 
             doc.setActiveNode(layer)
             refresh(doc)

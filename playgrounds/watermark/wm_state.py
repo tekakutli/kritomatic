@@ -8,28 +8,30 @@ SOURCE PERSISTENCE RULES
 For `.kra` sources: `dataUrl` (base64 archive) is sent and stored — it's
 needed to regenerate later.
 For image sources: `dataUrl` is sent as `""` — the pixels are session-
-only.  After a reload, `state.sourceImg` is `null`; the user re-drops
-to see the preview backdrop again (or leaves it blank — the canvas
-rectangle + dims are all Generate needs).
+only.
 
 `state.sourceImg` and `state.sourceImgDataUrl` are never in the payload.
-`state.showSourceImage` is session-only too (though harmless if lost).
+`state.showSourceImage` is session-only too.
 
 ROTATION NORMALIZATION
 ======================
-On load, `cfg.rotation` is snapped to the nearest cardinal (0/90/180/270).
-This is defensive — old saves (from before rotation was restricted to
-four values) may contain arbitrary angles.  Without the snap, the
-`<select id="rotationSel">` would try to show a non-existent option and
-render blank; with it, the value always matches a real option.
+On load, `cfg.rotation` is snapped to the nearest cardinal (0/90/180/270)
+— defensive against old saves.
 
-ANCHOR
-======
-`cfg.anchor` is a string.  On load, if the saved value isn't one of the
-nine valid anchors (a save from a pre-anchor version might lack the
-field entirely), the anchor defaults to "bottom_right" — that's the
-`state.cfg` default, and `Object.assign` preserves it when the incoming
-object doesn't carry the key.
+MARGIN MODE MIGRATION
+=====================
+`cfg.marginMode` was added in an earlier iteration with "of axis"
+semantics (0..100 scale).  This version switched to "of travel"
+semantics (0..1 scale) — industry-standard (CSS background-position,
+object-position, Figma constraints).  Old saves may carry 0..100 values
+in percent mode.  We migrate best-effort:
+
+    if marginMode == "percent" and |marginX| > 1: divide by 100
+
+This gets the watermark into a sane 0..1 range.  The visual position
+may shift slightly (of-axis 0.5 → of-travel 0.5 moves by wmW/2 for
+left-anchored watermarks) but stays in a reasonable area.  Users who
+care about exact placement should re-position after loading.
 """
 
 WM_STATE_JS = r"""
@@ -124,7 +126,6 @@ export async function _applyLoadedState(data) {
   } else {
     state.sourceDataUrl = "";
   }
-  // Session-only — never restored
   state.sourceImg        = null;
   state.sourceImgDataUrl = "";
 
@@ -149,8 +150,14 @@ export async function _applyLoadedState(data) {
   // ---- Cfg ----
   if (data.cfg && typeof data.cfg === "object") {
     state.cfg = Object.assign({}, state.cfg, data.cfg);
-    // Snap rotation to a valid select option (defensive against old saves).
     state.cfg.rotation = _normalizeRotation(state.cfg.rotation);
+
+    // Migration: old percent mode (0..100) → new (0..1).  See the
+    // module docstring, MARGIN MODE MIGRATION.
+    if (state.cfg.marginMode === "percent") {
+      if (Math.abs(state.cfg.marginX) > 1) state.cfg.marginX /= 100;
+      if (Math.abs(state.cfg.marginY) > 1) state.cfg.marginY /= 100;
+    }
   }
 
   const panel = await import("./wm_panel.js");
@@ -276,6 +283,9 @@ async function _newStateAction() {
       rotation: 0, flipH: false, flipV: false,
       sizeMode: "relative", sizeReference: "width", sizeValue: 0.15,
       anchor: "bottom_right", marginX: 40, marginY: 40,
+      marginMode: "absolute",
+      snapToCenter: true,
+      snapToBoundaries: true,
       opacity: 100, sourceEmbedMode: "kra_group",
       outputPath: "/tmp/watermarked.kra",
     };

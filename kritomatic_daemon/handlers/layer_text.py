@@ -7,6 +7,7 @@ from PyQt6.QtGui import QTransform
 from PyQt6.QtCore import QPointF
 from ..decorators import command, AutoDispatchHandler
 from ..utils.refresh import refresh
+from .layer_text_character import handle_character_patch
 
 
 # ==========================================================================
@@ -22,6 +23,24 @@ _STYLE_PROP_RE = re.compile(r'([a-zA-Z-]+)\s*:\s*([^;]+)')
 _INLINE_SIZE_RE  = re.compile(r'inline-size:\s*([0-9.]+)')
 _TEXT_ANCHOR_RE  = re.compile(r'text-anchor="([^"]*)"')
 
+# Matches the outer <text ...> ... </text> fragment including all
+# children, so we can preserve the original markup when rebuilding.
+_TEXT_FRAGMENT_RE = re.compile(
+    r'(<text\b[^>]*>)(.*?)(</text>)',
+    re.DOTALL,
+)
+
+# Attributes that Glyphforge manages.  Anything else found on the
+# original <text> opening tag is preserved verbatim.
+_MANAGED_TEXT_ATTRS = {
+    "x", "y",
+    "font-family", "font-size", "fill",
+    "text-anchor", "dominant-baseline",
+    "font-weight", "font-style",
+    "stroke", "stroke-width", "paint-order",
+    "style",
+}
+
 
 def _parse_text_svg(svg):
     out = {}
@@ -29,26 +48,20 @@ def _parse_text_svg(svg):
     m = _TEXT_BODY_RE.search(svg)
     if m:
         raw = m.group(1)
-        # Krita emits <tspan> elements when a run inside the string
-        # carries its own style (font, weight, stretch, ...).  The
-        # `text` field this function produces is meant to be the
-        # visible characters, not the SVG markup, so strip the
-        # nested tags and decode entities.
-        #
-        # Order matters.  Unescaping first would turn a literal
-        # "&lt;tspan&gt;" the user typed into "<tspan>", which the
-        # tag pass would then eat.  Stripping first leaves
-        # entity-encoded angle brackets intact through the tag pass,
-        # and the unescape restores them as literal characters in
-        # the visible text.
         raw = _TAG_RE.sub('', raw)
         raw = html.unescape(raw)
         out['text'] = raw
 
-    attrs = dict(_ATTR_RE.findall(svg))
+    # Attribute + style parsing must be restricted to the OUTER <text>
+    # opening tag only.  A <tspan fill="..."> must not override the
+    # paragraph's fill, and a <tspan style="..."> must not pollute the
+    # paragraph's style properties.
+    m_open = re.search(r'<text\b([^>]*)>', svg)
+    open_attrs = m_open.group(1) if m_open else ""
+    attrs = dict(_ATTR_RE.findall(open_attrs))
 
     style_props = {}
-    sm = _STYLE_RE.search(svg)
+    sm = _STYLE_RE.search(open_attrs)
     if sm:
         style_props = {k.strip(): v.strip()
                        for k, v in _STYLE_PROP_RE.findall(sm.group(1))}
@@ -91,20 +104,36 @@ def _parse_text_svg(svg):
     if 'white-space' in style_props:
         out['white_space'] = style_props['white-space']
 
+    fw = attrs.get('font-weight') or style_props.get('font-weight')
+    if fw:
+        out['font_weight'] = fw
+
+    fst = attrs.get('font-style') or style_props.get('font-style')
+    if fst:
+        out['font_style'] = fst
+
+    if 'stroke' in attrs:
+        out['stroke_color'] = attrs['stroke']
+
+    sw = attrs.get('stroke-width') or style_props.get('stroke-width')
+    if sw is not None:
+        try:
+            out['stroke_width'] = float(sw)
+        except ValueError:
+            pass
+
+    lh = attrs.get('line-height') or style_props.get('line-height')
+    if lh:
+        out['line_height'] = lh
+
+    ls = attrs.get('letter-spacing') or style_props.get('letter-spacing')
+    if ls:
+        out['letter_spacing'] = ls
+
     return out
 
 
 def _apply_transform(shape, qtransform):
-    """Apply an arbitrary QTransform to a shape, then nudge Krita into
-    recomputing its cached bounds.
-
-    Without the nudge, rotated or sheared text renders clipped: Krita
-    caches the shape's bounds at creation and does not recompute them
-    after setTransformation.  A user editing the text in the vector
-    editor triggers the same relayout this method performs
-    programmatically, which is why the clipping disappears as soon as
-    the text is touched by hand.
-    """
     if not hasattr(shape, 'setTransformation'):
         return
     shape.setTransformation(qtransform)
@@ -130,7 +159,6 @@ def _is_text_shape(shape):
 
 
 def _find_text_shape(layer):
-    """Return the first text shape in a vector layer, or None."""
     try:
         for s in layer.shapes():
             if _is_text_shape(s):
@@ -154,20 +182,105 @@ def _collect_vector_layers(doc):
 
 
 # ==========================================================================
+# Preserving the original <text> opening tag
+# ==========================================================================
+
+def _extra_text_attrs(svg):
+    """Return every attribute on the outer <text> opening tag that
+    Glyphforge does not manage, as a raw ' name="value" ...' string.
+
+    This is what keeps Krita-private attributes (krita:*, xml:space,
+    direction, writing-mode, etc.) alive across a rebuild.
+    """
+    m = re.search(r'<text\b([^>]*)>', svg)
+    if not m:
+        return ""
+    out = []
+    for name, value in re.findall(r'\b([a-zA-Z:_-]+)="([^"]*)"', m.group(1)):
+        if name in _MANAGED_TEXT_ATTRS:
+            continue
+        out.append(f' {name}="{value}"')
+    return "".join(out)
+
+
+def _preserved_body(svg, new_visible_text, replace_text):
+    """Return the inner body of the original <text> element, with the
+    visible text optionally replaced.
+
+    Two modes:
+
+      replace_text=False  — keep the original body exactly as-is,
+                            including every <tspan> and its
+                            x/y/dx/dy attributes.  Used for
+                            translation-only and paragraph-attribute
+                            patches, where the text content does not
+                            change.
+
+      replace_text=True   — replace the visible text but keep every
+                            child <tspan> element and its attributes.
+                            The character data inside each tspan is
+                            re-split from new_visible_text using the
+                            same lengths as the old character data.
+                            This preserves per-word positioning while
+                            allowing the string itself to change.
+
+    If no <tspan> children exist, the body is simply the escaped
+    visible text.
+    """
+    m = _TEXT_FRAGMENT_RE.search(svg)
+    if not m:
+        return html.escape(new_visible_text, quote=False)
+
+    body = m.group(2)
+
+    if not replace_text:
+        return body
+
+    if "<tspan" not in body:
+        return html.escape(new_visible_text, quote=False)
+
+    # Rebuild the body by walking the original tspan structure and
+    # filling each tspan's character data from new_visible_text.
+    # Lengths are taken from the old visible characters of each tspan.
+    parts = []
+    pos = 0
+    for match in re.finditer(
+        r'(<tspan\b[^>]*>)(.*?)(</tspan>)',
+        body,
+        re.DOTALL,
+    ):
+        open_tag, old_inner, close_tag = match.groups()
+        # Literal text before this tspan (spaces, punctuation).
+        literal = body[pos:match.start()]
+        literal_plain = html.unescape(_TAG_RE.sub('', literal))
+        parts.append(html.escape(literal_plain, quote=False))
+        pos = match.end()
+
+        old_inner_plain = html.unescape(_TAG_RE.sub('', old_inner))
+        old_len = len(old_inner_plain)
+
+        new_inner = new_visible_text[:old_len]
+        new_visible_text = new_visible_text[old_len:]
+
+        parts.append(open_tag)
+        parts.append(html.escape(new_inner, quote=False))
+        parts.append(close_tag)
+
+    # Any trailing literal text after the last tspan.
+    tail_plain = html.unescape(_TAG_RE.sub('', body[pos:]))
+    parts.append(html.escape(tail_plain, quote=False))
+
+    # If the new text is longer than the sum of tspan lengths, append
+    # the remainder as plain text rather than dropping it.
+    if new_visible_text:
+        parts.append(html.escape(new_visible_text, quote=False))
+
+    return "".join(parts)
+
+
+# ==========================================================================
 # Inline-size handle utilities
 # ==========================================================================
-#
-# Krita's SVG 2 "inline wrapped" text mode draws two vertical handles
-# at the wrapping area's left and right edges.  Those edges sit, in
-# the text shape's local frame:
-#
-#     text-anchor="start"    left = 0     right = +I
-#     text-anchor="middle"   left = -I/2  right = +I/2
-#     text-anchor="end"      left = -I    right = 0
-#
-# where I is the shape's inline-size.  In the parent frame the edges
-# are the images of those local points under the shape's
-# transformation.
 
 _ALPHA = {'start': 0.0,  'middle': -0.5, 'end': -1.0}
 _BETA  = {'start': 1.0,  'middle':  0.5, 'end':  0.0}
@@ -229,9 +342,6 @@ def _make_transform_like(T, new_m31, new_m32):
 
 
 def _get_inline_size_from_svg(svg):
-    """Return the numeric inline-size parsed out of a text SVG, or
-    None.  Used to identify a specific shape by its inline-size value
-    rather than by list position."""
     m = _INLINE_SIZE_RE.search(svg)
     if not m:
         return None
@@ -242,22 +352,6 @@ def _get_inline_size_from_svg(svg):
 
 
 def _rebuild_inline_shape(layer, old_shape, new_I, new_T):
-    """Replace `old_shape` on `layer` with the same SVG but a new
-    inline-size, and apply `new_T`.
-
-    Only the numeric inline-size value in the style attribute is
-    touched.  Fill, stroke, font-size, text-anchor,
-    dominant-baseline, and the text body itself are preserved
-    character-for-character.
-
-    The new shape is found by matching the inline-size value that
-    was just written, not by taking `layer.shapes()[-1]`.  Krita's
-    shape container order is not guaranteed to be creation order,
-    so index -1 can pick the OLD shape; when that happens the
-    transform is set on the shape about to be removed and the new
-    shape is left with an identity transform (which lands it at the
-    document origin).
-    """
     svg = old_shape.toSvg()
     svg_new = _INLINE_SIZE_RE.sub(
         'inline-size: %.6f' % new_I, svg, count=1,
@@ -273,7 +367,6 @@ def _rebuild_inline_shape(layer, old_shape, new_I, new_T):
 
     layer.addShapesFromSvg(wrapper)
 
-    # Find the newly-added shape by its inline-size value.
     new_shape = None
     for s in layer.shapes():
         try:
@@ -297,10 +390,6 @@ def _rebuild_inline_shape(layer, old_shape, new_I, new_T):
             except Exception:
                 continue
 
-    # Force the transform to be committed before the old shape is
-    # removed.  Inside a batch, refresh(doc) is deferred; a direct
-    # refreshProjection here ensures the renderer is looking at the
-    # new shape's state when the old one goes away.
     try:
         doc.refreshProjection()
     except Exception:
@@ -432,29 +521,7 @@ def _words_from_pixels(layer, transform, text):
     return result
 
 
-# ==========================================================================
-# Multi-line (inline-wrapped) word boxes
-# ==========================================================================
-#
-# SVG 2 inline-wrapped text flows across multiple lines within a single
-# text shape.  Two words on adjacent lines overlap in x, so the
-# x-projection gap test used by `_words_from_pixels` cannot separate
-# them: the whole wrapped block clusters into one run and the result is
-# a single box around the entire paragraph.  Clustering in y first
-# (into text lines) and then in x within each line recovers the
-# per-word boxes without changing how pre-positioned text is measured.
-
 def _split_ink_into_lines(ink):
-    """Partition ink pixels into text lines by y-coordinate.
-
-    Within a line, ink varies in y over roughly the font's cap-height,
-    so consecutive y-values are dense (usually step 1).  Between lines
-    there is a gutter of roughly line-height minus cap-height.  The
-    largest gap between consecutive y-values is therefore a real
-    gutter when the text has multiple lines, and tiny when it has one.
-    Splitting at half that gap separates lines without touching
-    within-line variation.
-    """
     if not ink:
         return []
     ink_by_y = sorted(ink, key=lambda p: p[1])
@@ -482,7 +549,6 @@ def _split_ink_into_lines(ink):
 
 
 def _cluster_line_by_x(line_pixels):
-    """Cluster one line's ink into x-runs (candidate words)."""
     xs = sorted(p[0] for p in line_pixels)
     x_span = xs[-1] - xs[0]
     threshold = max(4.0, x_span / 40.0)
@@ -499,14 +565,6 @@ def _cluster_line_by_x(line_pixels):
 
 
 def _words_from_pixels_wrapped(layer, transform, text):
-    """Per-word boxes for inline-wrapped text.
-
-    Identical setup to `_words_from_pixels` — same pixel read, same
-    inverse transform, same ink extraction.  The difference is the
-    clustering: lines first (by y), then words within each line (by
-    x).  Reading order is line 1 left-to-right, line 2 left-to-right,
-    which is the order `_source_words(text)` yields.
-    """
     try:
         b = layer.bounds()
     except Exception:
@@ -549,7 +607,6 @@ def _words_from_pixels_wrapped(layer, transform, text):
 
     lines = _split_ink_into_lines(ink)
 
-    # Collect candidate runs as (line_idx, x0, x1).
     runs = []
     for li, line_pixels in enumerate(lines):
         for x0, x1 in _cluster_line_by_x(line_pixels):
@@ -558,9 +615,6 @@ def _words_from_pixels_wrapped(layer, transform, text):
     words  = _source_words(text)
     target = max(1, len(words))
 
-    # Over-detection: merge the closest adjacent runs that are on the
-    # same line.  A cross-line merge is never valid — those are
-    # different words no matter how their x-ranges line up.
     while len(runs) > target:
         best_i = -1
         best_gap = None
@@ -726,8 +780,6 @@ class LayerTextHandler(AutoDispatchHandler):
                 is_wrapped = True
 
             if is_wrapped:
-                # Inline-wrapped: no x/y on the <text> element.  Every
-                # style property goes inside the style attribute.
                 style = (
                     f'inline-size: {inline_size};'
                     f'font-size: {font_size};'
@@ -767,19 +819,6 @@ class LayerTextHandler(AutoDispatchHandler):
 
             if new_shape is not None:
                 if is_wrapped:
-                    # Inline-wrapped shapes carry no x/y in their SVG,
-                    # so the shape's local origin is the anchor.  The
-                    # transformation must map local (0,0) to (x, y) in
-                    # the parent frame, with the rotation applied
-                    # around the anchor.
-                    #
-                    # Qt composes transforms by POST-multiplying, so
-                    # to get T = T_rot(θ) · T_trans(x, y) we must call
-                    # rotate() BEFORE translate().  Calling translate()
-                    # first would give T_trans(x, y) · T_rot(θ), whose
-                    # fixed point is (-x, -y) rather than the origin —
-                    # every rotated shape would land at the rotated
-                    # anchor instead of at (x, y).
                     if transform_raw:
                         try:
                             if isinstance(transform_raw, str):
@@ -1345,7 +1384,11 @@ class LayerTextHandler(AutoDispatchHandler):
         category='layer',
         help_text='Patch some fields of one text shape in a layer.  Any '
                   'field omitted from the patch is preserved from the '
-                  'shape\'s current state.',
+                  'shape\'s current state.  `translate_dx` and '
+                  '`translate_dy` move the shape by that many document '
+                  'pixels after all other field changes are applied.  '
+                  'When `character_ranges` is present, the patch is '
+                  'handled by layer_text_character.',
         args={
             '--layer_name': {'type': 'str', 'required': True,
                              'help': 'Name of the vector layer'},
@@ -1353,7 +1396,13 @@ class LayerTextHandler(AutoDispatchHandler):
                              'help': 'Index of the target shape within the '
                                      'layer\'s shapes() list.'},
             '--patch': {'type': 'str', 'required': True,
-                        'help': 'JSON object with the fields to change'},
+                        'help': 'JSON object with the fields to change.  '
+                                'Recognised keys: text, font_family, '
+                                'font_size, color, x, y, alignment, '
+                                'rotation_deg, inline_size, translate_dx, '
+                                'translate_dy, line_height, letter_spacing, '
+                                'font_weight, font_style, stroke_color, '
+                                'stroke_width, character_ranges.'},
         }
     )
     def patch_layer_text(self, params):
@@ -1402,12 +1451,57 @@ class LayerTextHandler(AutoDispatchHandler):
                 svg_current = ''
 
             current = _parse_text_svg(svg_current)
+
+            if "character_ranges" in patch:
+                return handle_character_patch(
+                    doc, layer, shape, patch, current, _apply_transform,
+                )
+
             old_transform = None
             if hasattr(shape, 'transformation'):
                 try:
                     old_transform = shape.transformation()
                 except Exception:
                     old_transform = None
+
+            # ------------------------------------------------------------------
+            # Fast path: translation-only.  Do NOT rebuild the SVG.
+            # Rebuilding drops <tspan> positioning metadata.
+            # ------------------------------------------------------------------
+            only_translate = (
+                "translate_dx" in patch or "translate_dy" in patch
+            ) and all(
+                k in ("translate_dx", "translate_dy")
+                for k in patch.keys()
+            )
+            if only_translate:
+                try:
+                    dx = float(patch.get('translate_dx', 0) or 0)
+                except (TypeError, ValueError):
+                    dx = 0.0
+                try:
+                    dy = float(patch.get('translate_dy', 0) or 0)
+                except (TypeError, ValueError):
+                    dy = 0.0
+                if dx or dy:
+                    base = old_transform or QTransform()
+                    t2 = QTransform(
+                        base.m11(), base.m12(), base.m13(),
+                        base.m21(), base.m22(), base.m23(),
+                        base.m31() + dx, base.m32() + dy, base.m33(),
+                    )
+                    _apply_transform(shape, t2)
+                    refresh(doc)
+                return {
+                    'success': True,
+                    'message': f'Translated "{layer_name}" text {text_index}',
+                    'data': {
+                        'layer_name': layer_name,
+                        'text_index': text_index,
+                        'applied': sorted(patch.keys()),
+                        'mode': 'translation-only',
+                    },
+                }
 
             def merged(key, default):
                 if key in patch:
@@ -1435,6 +1529,56 @@ class LayerTextHandler(AutoDispatchHandler):
                     inline_size = None
             is_wrapped = inline_size is not None and inline_size > 0
 
+            try:
+                translate_dx = float(patch.get('translate_dx', 0))
+            except (TypeError, ValueError):
+                translate_dx = 0.0
+            try:
+                translate_dy = float(patch.get('translate_dy', 0))
+            except (TypeError, ValueError):
+                translate_dy = 0.0
+
+            line_height    = merged('line_height',
+                                    current.get('line_height'))
+            font_weight    = merged('font_weight',
+                                    current.get('font_weight', 'normal'))
+            font_style     = merged('font_style',
+                                    current.get('font_style', 'normal'))
+            stroke_color   = merged('stroke_color',
+                                    current.get('stroke_color', ''))
+            stroke_width   = merged('stroke_width',
+                                    current.get('stroke_width', 0))
+            letter_spacing = merged('letter_spacing',
+                                    current.get('letter_spacing', 0))
+
+            weight_attr = (
+                f' font-weight="{font_weight}"'
+                if font_weight and str(font_weight).lower()
+                not in ('normal', '400') else ''
+            )
+            style_attr = (
+                f' font-style="{font_style}"'
+                if font_style and str(font_style).lower() != 'normal'
+                else ''
+            )
+            stroke_attr = ''
+            try:
+                if stroke_color and float(stroke_width or 0) > 0:
+                    stroke_attr = (
+                        f' stroke="{stroke_color}"'
+                        f' stroke-width="{stroke_width}"'
+                        f' paint-order="stroke fill"'
+                    )
+            except (TypeError, ValueError):
+                stroke_attr = ''
+
+            extra_style = []
+            if line_height not in (None, ""):
+                extra_style.append(f"line-height: {line_height};")
+            if letter_spacing not in (None, "", 0, "0"):
+                extra_style.append(f"letter-spacing: {letter_spacing}px;")
+            extra_style_str = " ".join(extra_style)
+
             if isinstance(color, str) and not color.startswith('#'):
                 color = '#' + color
 
@@ -1458,6 +1602,14 @@ class LayerTextHandler(AutoDispatchHandler):
             W = doc.width()
             H = doc.height()
 
+            # Preserve all attributes on the original <text> tag that
+            # Glyphforge does not manage, and preserve the original
+            # body (including <tspan> positioning) unless the visible
+            # text itself changed.
+            extra_attrs = _extra_text_attrs(svg_current)
+            text_changed = ('text' in patch) and (patch['text'] != current.get('text', ''))
+            body = _preserved_body(svg_current, text, replace_text=text_changed)
+
             shape.remove()
 
             if is_wrapped:
@@ -1465,21 +1617,31 @@ class LayerTextHandler(AutoDispatchHandler):
                     f'inline-size: {inline_size};'
                     f'font-size: {font_size};'
                     f'white-space: pre-wrap;'
+                    + (" " + extra_style_str if extra_style_str else '')
                 )
                 svg = (
                     f'<svg width="{W}" height="{H}" '
                     f'xmlns="http://www.w3.org/2000/svg">'
                     f'<text font-family="{font_family}" fill="{color}" '
-                    f'style="{style}"{text_align}>{text}</text>'
+                    f'style="{style}"{text_align}'
+                    f'{weight_attr}{style_attr}{stroke_attr}'
+                    f'{extra_attrs}>'
+                    f'{body}</text>'
                     f'</svg>'
                 )
             else:
+                style_attr_full = (
+                    f' style="{extra_style_str}"' if extra_style_str else ''
+                )
                 svg = (
                     f'<svg width="{W}" height="{H}" '
                     f'xmlns="http://www.w3.org/2000/svg">'
                     f'<text font-family="{font_family}" '
                     f'font-size="{font_size}" fill="{color}" '
-                    f'x="{x}" y="{y}"{text_align}>{text}</text>'
+                    f'x="{x}" y="{y}"{text_align}'
+                    f'{weight_attr}{style_attr}{stroke_attr}'
+                    f'{style_attr_full}{extra_attrs}>'
+                    f'{body}</text>'
                     f'</svg>'
                 )
             layer.addShapesFromSvg(svg)
@@ -1499,25 +1661,54 @@ class LayerTextHandler(AutoDispatchHandler):
                     new_shape = all_shapes[-1]
 
             if new_shape is not None:
+                base_T = None
+
                 if is_wrapped:
-                    # Preserve the old transformation if the shape
-                    # already had one; otherwise fall back to
-                    # rotate-then-translate to put the anchor at
-                    # (x, y).
                     if old_transform is not None:
-                        _apply_transform(new_shape, old_transform)
+                        base_T = QTransform(
+                            old_transform.m11(), old_transform.m12(),
+                            old_transform.m13(),
+                            old_transform.m21(), old_transform.m22(),
+                            old_transform.m23(),
+                            old_transform.m31(), old_transform.m32(),
+                            old_transform.m33(),
+                        )
                     else:
-                        t = QTransform()
+                        base_T = QTransform()
                         if rotation_deg:
-                            t.rotate(rotation_deg)
-                        t.translate(x, y)
-                        _apply_transform(new_shape, t)
-                elif rotation_deg:
-                    t = QTransform()
-                    t.translate(x, y)
-                    t.rotate(rotation_deg)
-                    t.translate(-x, -y)
-                    _apply_transform(new_shape, t)
+                            base_T.rotate(rotation_deg)
+                        base_T.translate(x, y)
+                else:
+                    if 'rotation_deg' in patch:
+                        base_T = QTransform()
+                        base_T.translate(x, y)
+                        base_T.rotate(rotation_deg)
+                        base_T.translate(-x, -y)
+                    elif old_transform is not None:
+                        base_T = QTransform(
+                            old_transform.m11(), old_transform.m12(),
+                            old_transform.m13(),
+                            old_transform.m21(), old_transform.m22(),
+                            old_transform.m23(),
+                            old_transform.m31(), old_transform.m32(),
+                            old_transform.m33(),
+                        )
+                    else:
+                        base_T = QTransform()
+
+                if translate_dx != 0.0 or translate_dy != 0.0:
+                    if base_T is None:
+                        base_T = QTransform()
+                    base_T = QTransform(
+                        base_T.m11(), base_T.m12(), base_T.m13(),
+                        base_T.m21(), base_T.m22(), base_T.m23(),
+                        base_T.m31() + translate_dx,
+                        base_T.m32() + translate_dy,
+                        base_T.m33(),
+                    )
+
+                if not base_T.isIdentity():
+                    _apply_transform(new_shape, base_T)
 
             refresh(doc)
 
@@ -1808,9 +1999,6 @@ class LayerTextHandler(AutoDispatchHandler):
                         if t is None:
                             t = QTransform()
 
-                        # Inline-wrapped text needs the line-then-word
-                        # clustering; pre-positioned text is unaffected
-                        # and keeps the original single-line clustering.
                         inline_size = rec.get('inline_size')
                         if inline_size is not None:
                             word_boxes = _words_from_pixels_wrapped(

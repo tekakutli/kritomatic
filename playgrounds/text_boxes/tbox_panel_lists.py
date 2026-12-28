@@ -249,7 +249,7 @@ export function exportCanvasJSON() {
   const url  = "data:application/json;charset=utf-8," + encodeURIComponent(text);
   const a = document.createElement("a");
   a.href = url;
-  a.download = "canvas_dump.json";
+  a.download = "text_boxes.json";
   a.style.display = "none";
   document.body.appendChild(a);
   a.click();

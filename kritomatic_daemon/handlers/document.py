@@ -97,6 +97,61 @@ class DocumentHandler(AutoDispatchHandler):
 
         return doc.thumbnail(max_size, max_size)
 
+    @staticmethod
+    def _force_refresh_projection(doc):
+        """Force a fresh whole-stack projection composite.
+
+        Mirrors the pattern proven in
+        LayerFileHandler.paste_document_transform_as_layer: toggle
+        batchmode off briefly, call refreshProjection twice with a
+        short sleep between, then restore batchmode.
+
+        Why this ceremony:
+
+          · In batchmode, `refreshProjection()` alone is not enough —
+            the composite the cache actually serves can lag behind.
+            `paste_document_transform_as_layer` works around this by
+            temporarily flipping batchmode off before refreshing; the
+            same workaround is needed here.
+
+          · The sleep lets the composite settle — `refreshProjection`
+            is not fully synchronous internally (it schedules some work
+            through Qt's event queue), so calling it once and then
+            saving a millisecond later can race the composite.
+
+          · The second `refreshProjection` picks up any remaining
+            pending work after the sleep.
+
+        After this helper returns, `doc.projection()` (and therefore
+        `saveAs`'s composite write into `mergedimage.png`) reflects the
+        current layer stack — including any layer whose pixel data was
+        just set via `setPixelData` on the same GUI thread, which the
+        daemon's batched `refresh()` deferral would otherwise leave
+        stale.
+        """
+        try:
+            prev_batch = doc.batchmode()
+        except Exception:
+            prev_batch = False
+        try:
+            if prev_batch:
+                doc.setBatchmode(False)
+            doc.refreshProjection()
+            try:
+                from PyQt6.QtCore import QThread
+                QThread.msleep(50)
+            except Exception:
+                pass
+            doc.refreshProjection()
+        except Exception:
+            pass
+        finally:
+            if prev_batch:
+                try:
+                    doc.setBatchmode(True)
+                except Exception:
+                    pass
+
     # ------------------------------------------------------------------
     #  Commands
     # ------------------------------------------------------------------
@@ -260,16 +315,40 @@ class DocumentHandler(AutoDispatchHandler):
 
     @command(
         category='doc',
-        help_text='Save current document to file path',
+        help_text='Save current document to file path.  Pass '
+                  '--force_refresh to force a fresh projection composite '
+                  'before saving.  This is needed when a batch has just '
+                  'added layers whose pixel data should appear in the '
+                  '.kra\'s mergedimage.png — saveAs writes that from the '
+                  'projection cache, and if the cache is stale (as it is '
+                  'after setPixelData in a batch), the saved file\'s '
+                  'mergedimage.png will not include the new layer, and '
+                  'Krita will display the layer as invisible on reopen '
+                  'until the user toggles visibility to force a '
+                  'recomposite.  force_refresh uses the same '
+                  'batchmode-off / double-refresh / sleep pattern as '
+                  'paste_document_transform_as_layer.',
         args={
-            '--file_path': {'type': 'str', 'required': True, 'help': 'File path to save to'}
+            '--file_path': {'type': 'str', 'required': True,
+                            'help': 'File path to save to'},
+            '--force_refresh': {'type': 'bool', 'default': False,
+                                'help': 'Force a fresh projection composite '
+                                        'before saveAs.  Slower (one '
+                                        'synchronous composite + 50ms '
+                                        'sleep) but ensures the '
+                                        'mergedimage.png written into the '
+                                        '.kra reflects the current layer '
+                                        'stack.'},
         }
     )
-    def save_document(self, file_path):
+    def save_document(self, file_path, force_refresh=False):
         try:
             doc = Krita.instance().activeDocument()
             if not doc:
                 return {'success': False, 'message': 'No active document'}
+
+            if force_refresh:
+                self._force_refresh_projection(doc)
 
             doc.saveAs(file_path)
             return {

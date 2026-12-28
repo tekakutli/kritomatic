@@ -285,12 +285,8 @@ TEXT_BOXES_PANEL_BODY = r"""
 
     <div class="row">
       <button id="exportJsonBtn"
-              title="Download a JSON dump of every canvas object, with document, board, and screen coordinates">
-        Export canvas JSON
+              title="Download a JSON dump of the text shapes pulled from Krita">
+        Export as JSON
       </button>
-    </div>
-    <div class="row">
-      <button id="saveSceneBtn">Save board</button>
-      <button id="loadSceneBtn">Load board</button>
     </div>
 """

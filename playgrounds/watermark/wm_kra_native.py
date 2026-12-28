@@ -4,8 +4,6 @@ playground.
 
 Reimplements the pieces of the old watermark_kra.py script that the
 playground needs, so the playground doesn't have to import that script.
-The CLI script remains a separate tool; this module is the in-process
-equivalent with an API tuned for HTTP payloads.
 
 WHAT IT PROVIDES
 ================
@@ -23,29 +21,57 @@ WHAT IT PROVIDES
 
 DIFFERENCES FROM watermark_kra.py
 =================================
-    · Rotation is limited to 0/90/180/270 — arbitrary angles are snapped
-      to the nearest cardinal.  This matches the playground's UI (a
-      four-option select) and avoids the lossy interpolation path.
-    · Size reference is computed from PRE-rotation dims.  In the old
-      script, `WATERMARK_SIZE_REFERENCE = "width"` used the post-rotation
-      width, so rotating 90° changed the effective scale factor and
-      therefore the visible size.  Here it uses the original width (or
-      height, or longest, or shortest) so rotation preserves size.
-    · Placement uses anchor + margins.  `cfg.anchor` selects one of nine
-      corners/edges; `cfg.marginX` / `cfg.marginY` are pixel distances
-      from that anchor's edges toward the watermark.  `compute_position`
-      returns the top-left that `embed_image_as_layer` needs — same
-      convention as the JS-side `computePosition` in wm_core.js.
-    · Config is passed as a dict (`cfg`), not via module globals.  Same
-      field names as the JS-side `state.cfg`.
+    · Rotation is limited to 0/90/180/270.
+    · Size reference is computed from PRE-rotation dims.
+    · Placement uses anchor + margins with margin unit selected by
+      cfg.marginMode:
+
+          "absolute"  — pixels from the anchor's edge
+          "percent"   — fraction (0..1) of AVAILABLE TRAVEL along the
+                        axis.  Travel = (W - wmW) for horizontal,
+                        (H - wmH) for vertical.  0 = flush at anchor,
+                        0.5 = centered, 1 = flush at opposite edge.
+                        The watermark is always fully contained.
+                        Industry-standard semantics (CSS
+                        background-position, object-position, Figma
+                        constraints).
+
+      `compute_position` interprets accordingly.  The result matches
+      the JS-side `computePosition` in wm_core.js — preview and
+      generated .kra agree.
+    · Config is passed as a dict (`cfg`), not via module globals.
+
+COMPOSITE ORDERING — WHY save_document CARRIES force_refresh=True
+=================================================================
+`embed_image_as_layer` adds the watermark layer and writes its pixels
+via `setPixelData`.  Inside a batch the daemon's `refresh()` helper is
+deferred (FLUSH_ON_END=False in kritomatic_daemon/utils/refresh.py),
+so no synchronous composite runs between the layer creation and
+`save_document`.
+
+`save_document` calls `doc.saveAs(file_path)`.  Krita's .kra writer
+serializes each layer's pixel data **and** writes a `mergedimage.png`
+— a cached whole-stack composite — into the archive.  That composite
+is written from the document's projection cache.  If the cache is
+stale, the saved .kra has correct layer data but a stale mergedimage,
+and on reopen Krita shows the layer as invisible until toggled.
+
+The fix is `save_document --force_refresh` in the daemon's document
+handler — mirrors the working pattern from
+`paste_document_transform_as_layer`: batchmode off briefly,
+refreshProjection() twice with a 50ms sleep, restore batchmode.
+After that the projection cache is fresh, and saveAs writes a
+mergedimage.png that reflects the full layer stack.
+
+`embed_image_as_layer` was also updated to explicitly call
+`setVisible(True)` — belt-and-suspenders against a Krita build that
+returns a hidden node from createNode.
 
 KRITOMATIC IMPORT
 =================
 `BatchExecutor` from `kritomatic.batch` is required to reach the daemon.
-The import is lazy — it's attempted on the first `run_batch` call, with
-a fallback that appends common repo locations to `sys.path`.  If the
-playground itself is already running under the kritomatic tree, the
-direct import succeeds with no path manipulation.
+The import is lazy — attempted on first `run_batch` call, with a
+fallback that appends common repo locations to `sys.path`.
 """
 
 import math
@@ -105,11 +131,7 @@ def _get_batch_executor():
 # --------------------------------------------------------------------------
 
 def get_kra_dimensions(path):
-    """Read width and height from a .kra's maindoc.xml.
-
-    Tolerant of flat (root maindoc.xml) and single-directory-prefixed
-    archive layouts.
-    """
+    """Read width and height from a .kra's maindoc.xml."""
     with zipfile.ZipFile(path) as zf:
         main = next(
             (n for n in zf.namelist()
@@ -160,13 +182,8 @@ def compute_wm_size(img_w, img_h, canvas_w, canvas_h, cfg):
     """Compute final watermark dims (post-rotation, post-scale).
 
     `img_w, img_h` are the ORIGINAL (pre-rotation) image dims.  Size
-    reference is taken from these — never from the post-rotation dims —
-    so a 90° rotation swaps width↔height without changing the effective
-    scale factor.  Visual size stays constant across the four rotation
-    states.
-
-    Returns (wm_w, wm_h) or (None, None) if the config yields a
-    non-positive scale.
+    reference is taken from these so a 90° rotation swaps width↔height
+    without changing the effective scale factor.
     """
     rot = normalize_rotation(cfg.get("rotation", 0))
 
@@ -178,7 +195,7 @@ def compute_wm_size(img_w, img_h, canvas_w, canvas_h, cfg):
     elif ref == "longest":
         img_ref = max(img_w, img_h)
         canvas_ref = max(canvas_w, canvas_h)
-    else:  # "shortest"
+    else:
         img_ref = min(img_w, img_h)
         canvas_ref = min(canvas_w, canvas_h)
 
@@ -213,17 +230,9 @@ def compute_wm_size(img_w, img_h, canvas_w, canvas_h, cfg):
 # --------------------------------------------------------------------------
 
 def prepare_watermark(src_path, out_png_path, canvas_w, canvas_h, cfg):
-    """Load, transform, size, and save the watermark as a PNG.
+    """Load, transform, size, save the watermark as a PNG.
 
-    Applies, in order:
-        1. flip H (if cfg.flipH)
-        2. flip V (if cfg.flipV)
-        3. rotate by normalize_rotation(cfg.rotation)  (0/90/180/270)
-        4. opacity baked into alpha (if cfg.opacity < 100)
-        5. uniform resize to (wm_w, wm_h) from compute_wm_size
-
-    Returns (wm_w, wm_h) — the final dims.  Position is the caller's
-    job (via compute_position).
+    Returns (wm_w, wm_h).
     """
     from PIL import Image
 
@@ -232,7 +241,7 @@ def prepare_watermark(src_path, out_png_path, canvas_w, canvas_h, cfg):
     except Exception as e:
         raise ValueError(f"could not open watermark image {src_path}: {e}")
 
-    orig_w, orig_h = im.size  # pre-rotation; used for size reference
+    orig_w, orig_h = im.size
 
     if cfg.get("flipH"):
         im = im.transpose(Image.FLIP_LEFT_RIGHT)
@@ -241,11 +250,11 @@ def prepare_watermark(src_path, out_png_path, canvas_w, canvas_h, cfg):
 
     rot = normalize_rotation(cfg.get("rotation", 0))
     if rot == 90:
-        im = im.transpose(Image.ROTATE_270)   # PIL ROTATE_270 = CW 90
+        im = im.transpose(Image.ROTATE_270)
     elif rot == 180:
         im = im.transpose(Image.ROTATE_180)
     elif rot == 270:
-        im = im.transpose(Image.ROTATE_90)    # PIL ROTATE_90  = CW 270
+        im = im.transpose(Image.ROTATE_90)
 
     try:
         opacity_pct = float(cfg.get("opacity", 100))
@@ -271,7 +280,17 @@ def prepare_watermark(src_path, out_png_path, canvas_w, canvas_h, cfg):
 def compute_position(canvas_w, canvas_h, wm_w, wm_h, cfg):
     """Top-left (x, y) of the watermark given cfg.anchor + margins.
 
-    Mirrors the JS-side `computePosition` in wm_core.js exactly:
+    Mirrors the JS-side `computePosition` in wm_core.js exactly.
+    Margins are interpreted per `cfg.marginMode`:
+
+        "absolute" — mx, my are pixel distances from the anchor
+        "percent"  — mx, my are fractions (0..1) of AVAILABLE TRAVEL
+                     along the axis.  Travel = (W - wmW) for marginX,
+                     (H - wmH) for marginY.  0 = flush at anchor,
+                     0.5 = centered, 1 = flush at opposite edge.
+                     The watermark is always fully contained.
+
+    Anchor placement semantics:
 
         anchor = "top_left"     → x = mx,                y = my
         anchor = "top_right"    → x = W - wmW - mx,      y = my
@@ -282,6 +301,8 @@ def compute_position(canvas_w, canvas_h, wm_w, wm_h, cfg):
     "bottom_right".
     """
     anchor = str(cfg.get("anchor", "bottom_right"))
+    margin_mode = str(cfg.get("marginMode", "absolute"))
+
     try:
         mx = float(cfg.get("marginX", 40))
     except (TypeError, ValueError):
@@ -290,6 +311,15 @@ def compute_position(canvas_w, canvas_h, wm_w, wm_h, cfg):
         my = float(cfg.get("marginY", 40))
     except (TypeError, ValueError):
         my = 40.0
+
+    # Interpret margins per mode.  Percent is a fraction of available
+    # travel (canvas minus watermark), industry-standard semantics for
+    # percentage-based positioning.  0..1 stays fully contained.
+    if margin_mode == "percent":
+        travel_x = max(0.0, canvas_w - wm_w)
+        travel_y = max(0.0, canvas_h - wm_h)
+        mx = mx * travel_x
+        my = my * travel_y
 
     if anchor == "top_left":
         return int(round(mx)), int(round(my))
@@ -354,10 +384,21 @@ def _embed_watermark_cmd(wm_png, wm_x, wm_y, wm_w, wm_h):
 
 
 def _save_and_composite_cmds(out_path):
+    """Save + post-save composite, with forced projection refresh.
+
+    `save_document --force_refresh` is what fixes the invisible-
+    watermark bug: it forces a synchronous whole-stack composite
+    immediately before saveAs so the mergedimage.png written into the
+    .kra reflects the current layer stack.
+
+    A `get_document_thumbnail` after save keeps in-memory document
+    state consistent for any subsequent batch operation.
+    """
     return [
         {
             "type": "save_document",
             "file_path": str(out_path),
+            "force_refresh": True,
         },
         {
             "type": "get_document_thumbnail",
@@ -370,8 +411,9 @@ def build_kra_commands(src_w, src_h, src_kra_path, wm_png,
                        wm_x, wm_y, wm_w, wm_h, out_path, cfg):
     """Assemble the batch for a .kra source.
 
-    Pipeline: create clone canvas → embed source (per sourceEmbedMode) →
-    embed watermark on top → save → composite.
+    Pipeline: create clone canvas → embed source (per sourceEmbedMode)
+    → embed watermark on top → save (force_refresh) → post-save
+    composite.
     """
     embed_mode = str(cfg.get("sourceEmbedMode", "kra_group"))
     if embed_mode not in VALID_EMBED_MODES:

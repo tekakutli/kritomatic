@@ -51,6 +51,7 @@ PLAYGROUND_PORTS: dict[str, int] = {
     "text_wall":    8784,
     "cone":         8783,
     "text_boxes":   8771,
+    "glyphforge":   8795,
 
     # ---- Krita-aware image utilities ----------------------------------
     # Standalone image processing that reads or writes Krita documents.

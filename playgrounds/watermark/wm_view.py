@@ -8,7 +8,9 @@ Draw order (inside the world transform):
     2. the watermark, positioned at its resolved (x, y) — computed from
        cfg.anchor + cfg.marginX/marginY (or from state.dragPosition
        during an active drag)
-    3. the chrome — dashed AABB around the watermark + 4 corner dots
+    3. guide lines at x = W/2 and y = H/2 (when cfg.snapToCenter) —
+       the visual counterpart to the middle-third position snap
+    4. the chrome — dashed AABB around the watermark + 4 corner dots
 
 DRAG SEMANTICS
 ==============
@@ -16,18 +18,56 @@ DRAG SEMANTICS
                                    state.dragPosition to the new
                                    top-left on every move
     mousedown elsewhere          → pan the view
-    mouseup after watermark drag → convert dragPosition → (anchor,
-                                    marginX, marginY) via a 3×3 zone
-                                    test on the box's center, write
-                                    those into cfg, clear dragPosition,
-                                    dispatch "wm-cfg-changed"
+    mouseup after watermark drag → snap the position based on
+                                    cfg.snapToCenter and
+                                    cfg.snapToBoundaries, then write
+                                    the resulting margins into cfg
+                                    (relative to the CURRENT manual
+                                    anchor).  Anchor is NOT touched.
+                                    Dispatch "wm-cfg-changed".
 
-The 3×3 zone test picks the anchor whose zone contains the box's
-center.  That means dragging a small box from the bottom-right toward
-the top-left will (a) move it, and (b) re-anchor it as it crosses the
-zone boundaries.  This matches what the user sees: the margin inputs
-in the panel flip from "from bottom-right" to "from top-left" as the
-box crosses the middle of the canvas.
+The anchor is fully manual — set only by the dropdown in the panel.
+Dragging never changes it.  See wm_core.py, POSITIONING — ANCHOR IS
+MANUAL.
+
+STUCK-DRAG GUARDS
+=================
+`state.dragPosition` is the transient top-left of the dragged chrome
+during an active drag.  `_currentWmRect()` prefers it over the
+computed position, so if it's left behind (a `mouseup` that didn't
+fire, an exception during margin computation, a tab switch mid-drag),
+it would override the field value indefinitely — the "field edits
+don't move it until I drag" symptom.
+
+Three guards prevent that:
+  · `mouseup` wraps the margin-compute + write + event-dispatch in
+    `try/finally` — `state.dragPosition` and `_wmDrag` are cleared
+    unconditionally.
+  · `window blur` clears the drag state — if the mouseup was genuinely
+    lost (drag out of window, tab switch), this catches it.
+  · `state.dragPosition` is also cleared by field writes (in
+    wm_panel.js) — a field edit is an explicit override, so any stuck
+    drag state must be discarded.
+
+See the FIELD WRITES ARE RAW section in wm_panel.js for the field-side
+guard.
+
+GUIDE LINES
+===========
+Drawn at x = W/2 (vertical) and y = H/2 (horizontal), dashed yellow,
+matching the middle-third snap zone.  Visible when cfg.snapToCenter
+is true; hidden otherwise.  Drawn on top of the watermark but below
+the chrome.
+
+BOUNDARY SNAP
+=============
+Handled by `positionToAnchorMargins` on release.  When
+cfg.snapToBoundaries is true and a watermark edge is within the snap
+threshold of a canvas boundary, the position snaps so that edge lands
+on the boundary.  No dedicated boundary guides are drawn; the visual
+feedback is the watermark jumping flush against the canvas edge on
+release.  Canvas rect gets a slightly brighter border when
+snapToBoundaries is on, hinting the edge-snap zone.
 """
 
 WM_VIEW_JS = r"""
@@ -56,6 +96,7 @@ export function draw() {
 
   _drawSourceCanvas();
   _drawWatermark();
+  _drawGuides();
   _drawChrome();
 
   ctx.restore();
@@ -92,12 +133,13 @@ function _drawSourceCanvas() {
   ctx.fillStyle = "#0e1622";
   ctx.fillRect(0, 0, W, H);
 
-  // Preview backdrop — image source only, behind Show-source toggle.
   if (state.sourceKind === "image" && state.sourceImg && state.showSourceImage) {
     ctx.drawImage(state.sourceImg, 0, 0, W, H);
   }
 
-  ctx.strokeStyle = "rgba(0, 229, 255, 0.35)";
+  ctx.strokeStyle = state.cfg.snapToBoundaries
+    ? "rgba(0, 229, 255, 0.55)"
+    : "rgba(0, 229, 255, 0.35)";
   ctx.lineWidth = 1.2 / view.zoom;
   ctx.setLineDash([6 / view.zoom, 6 / view.zoom]);
   ctx.strokeRect(0, 0, W, H);
@@ -109,6 +151,31 @@ function _drawSourceCanvas() {
   ctx.textBaseline = "bottom";
   ctx.fillStyle = "rgba(0, 229, 255, 0.55)";
   ctx.fillText(`${W} \u00d7 ${H}`, 4 / view.zoom, -4 / view.zoom);
+  ctx.restore();
+}
+
+function _drawGuides() {
+  if (!state.cfg.snapToCenter) return;
+  if (!state.sourceWidth || !state.sourceHeight) return;
+
+  const W = state.sourceWidth;
+  const H = state.sourceHeight;
+
+  ctx.save();
+  ctx.strokeStyle = "rgba(255, 230, 0, 0.55)";
+  ctx.lineWidth = 1 / view.zoom;
+  ctx.setLineDash([8 / view.zoom, 6 / view.zoom]);
+
+  ctx.beginPath();
+  ctx.moveTo(W / 2, 0);
+  ctx.lineTo(W / 2, H);
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.moveTo(0, H / 2);
+  ctx.lineTo(W, H / 2);
+  ctx.stroke();
+
   ctx.restore();
 }
 
@@ -222,11 +289,13 @@ function _updateStatus() {
     cls = "warn";
   } else {
     const rect = _currentWmRect();
+    const modeTag = state.cfg.marginMode === "percent" ? "frac" : "px";
     text =
       `${state.sourceWidth}\u00d7${state.sourceHeight} px` +
       `  \u00b7  wm ${rect ? rect.w : "?"}\u00d7${rect ? rect.h : "?"}` +
       `  \u00b7  rot ${state.cfg.rotation}\u00b0` +
       `  \u00b7  anchor ${state.cfg.anchor}` +
+      `  \u00b7  X/Y(${modeTag}) ${state.cfg.marginX}/${state.cfg.marginY}` +
       `  \u00b7  zoom ${(view.zoom * 100).toFixed(0)}%`;
     cls = "ok";
   }
@@ -287,6 +356,7 @@ canvas.addEventListener("mousedown", (e) => {
     _wmDrag = {
       startSx: sx, startSy: sy,
       startRectX: wm.x, startRectY: wm.y,
+      wmW: wm.w, wmH: wm.h,
       moved: false,
     };
     canvas.style.cursor = "grabbing";
@@ -332,27 +402,52 @@ window.addEventListener("mousemove", (e) => {
 
 window.addEventListener("mouseup", () => {
   if (_wmDrag) {
-    if (_wmDrag.moved && state.dragPosition) {
-      const rect = _currentWmRect();
-      const { anchor, mx, my } = positionToAnchorMargins(
-        state.sourceWidth, state.sourceHeight,
-        rect.w, rect.h,
-        state.dragPosition.x, state.dragPosition.y,
-      );
-      state.cfg.anchor  = anchor;
-      state.cfg.marginX = mx;
-      state.cfg.marginY = my;
-      window.dispatchEvent(new CustomEvent("wm-cfg-changed"));
+    // Wrap in try/finally so `state.dragPosition` and `_wmDrag` are
+    // cleared unconditionally — even if `positionToAnchorMargins`
+    // or the event dispatch throws mid-release, we must not leave a
+    // stuck dragPosition behind (see the module docstring,
+    // STUCK-DRAG GUARDS).
+    try {
+      if (_wmDrag.moved && state.dragPosition) {
+        const rect = _currentWmRect();
+        const { mx, my } = positionToAnchorMargins(
+          state.sourceWidth, state.sourceHeight,
+          rect.w, rect.h,
+          state.dragPosition.x, state.dragPosition.y,
+          state.cfg.anchor,
+          state.cfg.snapToCenter,
+          state.cfg.snapToBoundaries,
+          state.cfg.marginMode,
+        );
+        state.cfg.marginX = mx;
+        state.cfg.marginY = my;
+        // Note: state.cfg.anchor is NOT modified — anchor is manual.
+        window.dispatchEvent(new CustomEvent("wm-cfg-changed"));
+      }
+    } finally {
+      state.dragPosition = null;
+      _wmDrag = null;
+      requestDraw();
     }
-    state.dragPosition = null;
-    _wmDrag = null;
-    requestDraw();
   }
   if (_viewDrag) {
     _viewDrag = null;
     requestDraw();
   }
   canvas.style.cursor = "default";
+});
+
+// Safety net — if the mouseup was genuinely lost (drag out of the
+// browser window, tab switch mid-drag, focus change), clear the
+// stuck drag state on blur.  See the module docstring,
+// STUCK-DRAG GUARDS.
+window.addEventListener("blur", () => {
+  if (_wmDrag || _viewDrag || state.dragPosition) {
+    _wmDrag = null;
+    _viewDrag = null;
+    state.dragPosition = null;
+    requestDraw();
+  }
 });
 
 canvas.addEventListener("wheel", (e) => {

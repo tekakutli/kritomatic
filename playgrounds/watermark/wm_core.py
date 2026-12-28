@@ -5,62 +5,91 @@ SESSION-ONLY FIELDS
 ===================
 `state.sourceImg` and `state.sourceImgDataUrl` are session-only — they
 carry decoded pixels for a source *image* (never for a `.kra`).  They
-are never included in the sync payload sent to the server; on reload
-they come back `null` / `""`.  The user re-drops an image to see the
-preview backdrop after a reload — that is by design.
+are never included in the sync payload sent to the server.
 
-`state.showSourceImage` is the "Show source" toggle.  Also session-only,
-but it's meaningful only when `state.sourceImg` is present.
-
-For `.kra` sources, `sourceDataUrl` holds the base64 archive (persisted
-— needed to regenerate).  For image sources, `sourceDataUrl` is `""`.
+`state.showSourceImage` is the "Show source" toggle.  Also session-only.
 
 `state.dragPosition` is the transient top-left of the dragged chrome
 during a watermark drag.  Non-null only while the user is mid-drag.
-The renderer uses it in preference to the anchor+margins-derived
-position; on release wm_view converts dragPosition → (anchor, marginX,
-marginY) via `positionToAnchorMargins` and clears dragPosition.
 
 ROTATION
 ========
-`cfg.rotation` is restricted to four values — 0, 90, 180, 270.  The
-panel exposes this as a `<select>`; the geometry helpers below always
-reduce to one of these four (`rotMod`).  Sending an arbitrary angle is
-tolerated (it snaps to the nearest cardinal) but not the intended
-path — this is a defensive fixup, not a feature.
+`cfg.rotation` is restricted to four values — 0, 90, 180, 270.
 
 SIZE
 ====
 `cfg.sizeReference` selects which DIMENSION of the ORIGINAL
-(pre-rotation) watermark image is used as the size target base.  Using
-the pre-rotation dims is deliberate — with the reference taken from
-post-rotation dims, a 90° rotation swaps width↔height and the effective
-scale factor would jump, changing the visible size.  Using pre-rotation
-dims keeps the visible size constant across the four rotations (only
-the orientation changes).
+(pre-rotation) watermark image is used as the size target base.
 
-POSITIONING
-===========
-`cfg.anchor` selects one of nine corners/edges.  `cfg.marginX` /
-`cfg.marginY` are pixel distances from that anchor's edges toward the
-watermark:
+POSITIONING — ANCHOR IS MANUAL
+==============================
+`cfg.anchor` selects one of nine corners/edges — and it is set ONLY by
+the user via the dropdown.  No auto-assignment:
 
-    anchor = "top_left"     → x = mx,                y = my
-    anchor = "top_right"    → x = W - wmW - mx,      y = my
-    anchor = "bottom_right" → x = W - wmW - mx,      y = H - wmH - my
-    anchor = "center"       → margins ignored (auto-center)
+    · On drag release, `positionToAnchorMargins` no longer picks an
+      anchor from the zone/snap tests.  It snaps the *position* based
+      on `cfg.snapToCenter` / `cfg.snapToBoundaries`, then computes
+      `marginX`/`marginY` relative to the CURRENT `cfg.anchor`.
+      The anchor itself is not modified.
 
-`computePosition(W, H, wmW, wmH, anchor, mx, my)` returns [x, y]
-(top-left, canvas coords).  `positionToAnchorMargins(W, H, wmW, wmH,
-x, y)` is its inverse: given a box, find the closest anchor (via a
-3×3 zone test on the box's center) and derive (anchor, mx, my).  Both
-helpers are called from wm_view on drag release.
+    · On field edit, the value is applied literally.  There is no
+      `_unsnapAxis` — anchor is never promoted from center-type to
+      corner-type behind the user's back.
 
-`computeWatermarkRect(cfg, canvasW, canvasH, imgW, imgH)` returns
-`{ x, y, w, h, scale, rotMod, rw, rh }` — `x, y` are top-left, `w, h`
-are the scaled + rotated dims.  The server reproduces this same
-computation on its side (wm_kra_native) so preview and generated `.kra`
-agree.
+    · The only thing that changes `cfg.anchor` is the anchor dropdown
+      itself (its change handler writes the value directly).
+
+Consequence: if the anchor's component for an axis is center-type
+(`center_h` / `center_v`), dragging or editing that axis has no visual
+effect on the axis — the anchor ignores the margin.  That is the
+expected behavior of center anchors.  To make field edits effective on
+both axes, pick a corner anchor from the dropdown.
+
+`cfg.marginX` / `cfg.marginY` hold the watermark's distance from the
+anchor's edges.  Their unit is chosen by `cfg.marginMode`:
+
+    "absolute" — pixels.
+    "percent"  — fraction (0..1) of AVAILABLE TRAVEL along the axis.
+                 Travel = (W - wmW) for horizontal, (H - wmH) for
+                 vertical.  0 = flush at anchor edge; 0.5 = centered;
+                 1 = flush at opposite edge.  Always fully contained.
+
+`_interpretMargin(val, axisLen, mode, wmSize)` converts a stored
+margin value to pixels per the mode.
+
+`computePosition(W, H, wmW, wmH, anchor, mx, my, marginMode)` returns
+[x, y] after interpretation — the anchor's center-type branches ignore
+the corresponding margin, the corner-type branches use both.
+
+`positionToAnchorMargins(W, H, wmW, wmH, x, y, anchor, snapCenter,
+snapBoundaries, marginMode)` is its inverse-ish — called on drag
+release only.  Snaps the position based on the snap toggles, then
+returns `{mx, my}` computed relative to the given anchor.  Does not
+return an anchor — the caller keeps its current `cfg.anchor`.
+
+SNAP TO CENTER
+==============
+`cfg.snapToCenter` (default true) gates two things:
+
+    · Visual guide lines at x = W/2 and y = H/2 (drawn in wm_view).
+    · The middle-third position snap in `positionToAnchorMargins`.
+      With snap true, dropping the watermark with its center in the
+      middle third of an axis puts the axis at exact center (as far as
+      the anchor allows — a center-type anchor ignores the margin, a
+      corner-type anchor uses it).  With snap false, the drop position
+      is preserved as-is.
+
+SNAP TO BOUNDARIES
+==================
+`cfg.snapToBoundaries` (default true) gates a separate snap:
+
+    · In `positionToAnchorMargins`, if any edge (x, x+wmW, y, y+wmH)
+      is within T = max(40, axis * 0.03) of the corresponding canvas
+      boundary, the position snaps so that edge lands exactly on the
+      boundary.  The margins are then computed relative to the current
+      `cfg.anchor` — the anchor is NOT changed.
+
+    · Priority: boundary snap > center snap > no snap.
 """
 
 WM_CORE_JS = r"""
@@ -84,20 +113,20 @@ export const state = {
   sourceHeight:     0,
 
   // ---- Source image preview — session-only ----
-  sourceImg:        null,     // Image object (decoded), session-only
-  sourceImgDataUrl: "",       // data URL, session-only
-  showSourceImage:  true,     // toggle, session-only
+  sourceImg:        null,
+  sourceImgDataUrl: "",
+  showSourceImage:  true,
 
   // ---- Watermark ----
   watermarkName:    "",
   watermarkDataUrl: "",
   watermarkW:       0,
   watermarkH:       0,
-  watermarkImg:     null,     // Image object, decoded from dataUrl
+  watermarkImg:     null,
 
   // ---- Cfg (persisted) ----
   cfg: {
-    rotation:        0,       // 0 | 90 | 180 | 270
+    rotation:        0,
     flipH:           false,
     flipV:           false,
     sizeMode:        "relative",
@@ -106,6 +135,9 @@ export const state = {
     anchor:          "bottom_right",
     marginX:         40,
     marginY:         40,
+    marginMode:      "absolute",
+    snapToCenter:    true,
+    snapToBoundaries:true,
     opacity:         100,
     sourceEmbedMode: "kra_group",
     outputPath:      "/tmp/watermarked.kra",
@@ -135,10 +167,7 @@ window.addEventListener("resize", resize);
 
 /* ==========================================================================
    ROTATION NORMALIZATION
-   ==========================================================================
-   Only 0/90/180/270 are meaningful.  Anything else snaps to the nearest
-   cardinal.  This mirrors the server-side normalize_rotation in
-   wm_kra_native.py. */
+   ========================================================================== */
 
 function _normalizeRotation(r) {
   const n = Number(r);
@@ -148,12 +177,32 @@ function _normalizeRotation(r) {
 }
 
 /* ==========================================================================
+   MARGIN INTERPRETATION
+   ==========================================================================
+   "absolute": the margin is used as-is (canvas pixels).
+   "percent":  the margin is a fraction (0..1) of AVAILABLE TRAVEL along
+               the axis.  Travel = axisLen - wmSize.  0 = flush at
+               anchor edge, 0.5 = centered, 1 = flush at opposite edge.
+               Industry-standard semantics (CSS background-position,
+               object-position, Figma constraints).  Fully contained. */
+
+function _interpretMargin(val, axisLen, mode, wmSize) {
+  const n = Number(val);
+  if (!isFinite(n)) return 0;
+  if (mode === "percent") {
+    const travel = Math.max(0, axisLen - wmSize);
+    return n * travel;
+  }
+  return n;
+}
+
+/* ==========================================================================
    POSITION — anchor + margins (and its inverse)
    ========================================================================== */
 
-export function computePosition(W, H, wmW, wmH, anchor, mx, my) {
-  mx = Number(mx) || 0;
-  my = Number(my) || 0;
+export function computePosition(W, H, wmW, wmH, anchor, mx, my, marginMode) {
+  mx = _interpretMargin(mx, W, marginMode, wmW);
+  my = _interpretMargin(my, H, marginMode, wmH);
   switch (anchor) {
     case "top_left":      return [mx, my];
     case "top_center":    return [(W - wmW) / 2, my];
@@ -168,43 +217,76 @@ export function computePosition(W, H, wmW, wmH, anchor, mx, my) {
   }
 }
 
-export function positionToAnchorMargins(W, H, wmW, wmH, x, y) {
+export function positionToAnchorMargins(W, H, wmW, wmH, x, y, anchor,
+                                        snapCenter, snapBoundaries, marginMode) {
   const cx = x + wmW / 2;
   const cy = y + wmH / 2;
-  const tx = cx / W;
-  const ty = cy / H;
 
-  const horiz = tx < 1 / 3 ? "left" : tx > 2 / 3 ? "right" : "center_h";
-  const vert  = ty < 1 / 3 ? "top"  : ty > 2 / 3 ? "bottom" : "center_v";
+  const T_X = Math.max(40, W * 0.03);
+  const T_Y = Math.max(40, H * 0.03);
 
-  let anchor;
-  if (vert === "top") {
-    anchor = horiz === "left"   ? "top_left"
-           : horiz === "right"  ? "top_right"
-           :                       "top_center";
-  } else if (vert === "center_v") {
-    anchor = horiz === "left"   ? "left_center"
-           : horiz === "right"  ? "right_center"
-           :                       "center";
-  } else {
-    anchor = horiz === "left"   ? "bottom_left"
-           : horiz === "right"  ? "bottom_right"
-           :                       "bottom_center";
+  // ---- Snap position (does not change the anchor) ----
+  // Priority: boundary snap > center snap > no snap.
+  //
+  // The anchor is manual — it comes from the dropdown and is never
+  // re-derived here.  The snap toggles only affect where the
+  // watermark lands; the anchor stays as the user picked it.  See
+  // the module docstring, POSITIONING — ANCHOR IS MANUAL.
+  let finalX = x;
+  let finalY = y;
+
+  if (snapBoundaries && x < T_X) {
+    finalX = 0;
+  } else if (snapBoundaries && (x + wmW) > W - T_X) {
+    finalX = W - wmW;
+  } else if (snapCenter && cx >= W / 3 && cx <= W * 2 / 3) {
+    finalX = (W - wmW) / 2;
   }
 
-  let mx = 0, my = 0;
+  if (snapBoundaries && y < T_Y) {
+    finalY = 0;
+  } else if (snapBoundaries && (y + wmH) > H - T_Y) {
+    finalY = H - wmH;
+  } else if (snapCenter && cy >= H / 3 && cy <= H * 2 / 3) {
+    finalY = (H - wmH) / 2;
+  }
+
+  // ---- Compute margins relative to the (manual) anchor ----
+  //
+  // For center-type anchors (top_center / left_center / center /
+  // right_center / bottom_center), the corresponding margin is
+  // ignored by computePosition — but we still store the coordinate
+  // implied by (finalX, finalY) relative to the anchor's edge.  That
+  // way, if the user later switches the anchor to a corner-type, the
+  // position stays where the drag left it (no surprise jump).
+  let mx_abs = 0, my_abs = 0;
   switch (anchor) {
-    case "top_left":      mx = x;                my = y;                break;
-    case "top_center":                            my = y;                break;
-    case "top_right":     mx = W - wmW - x;      my = y;                break;
-    case "left_center":   mx = x;                                       break;
-    case "center":                                                      break;
-    case "right_center":  mx = W - wmW - x;                             break;
-    case "bottom_left":   mx = x;                my = H - wmH - y;      break;
-    case "bottom_center":                         my = H - wmH - y;      break;
-    case "bottom_right":  mx = W - wmW - x;      my = H - wmH - y;      break;
+    case "top_left":      mx_abs = finalX;                my_abs = finalY;                break;
+    case "top_center":    mx_abs = finalX;                my_abs = finalY;                break;
+    case "top_right":     mx_abs = W - wmW - finalX;      my_abs = finalY;                break;
+    case "left_center":   mx_abs = finalX;                my_abs = finalY;                break;
+    case "center":        mx_abs = finalX;                my_abs = finalY;                break;
+    case "right_center":  mx_abs = W - wmW - finalX;      my_abs = finalY;                break;
+    case "bottom_left":   mx_abs = finalX;                my_abs = H - wmH - finalY;      break;
+    case "bottom_center": mx_abs = finalX;                my_abs = H - wmH - finalY;      break;
+    case "bottom_right":  mx_abs = W - wmW - finalX;      my_abs = H - wmH - finalY;      break;
+    default:              mx_abs = W - wmW - finalX;      my_abs = H - wmH - finalY;      break;
   }
-  return { anchor, mx: Math.round(mx), my: Math.round(my) };
+
+  // ---- Convert to the requested unit ----
+  let mx_out = mx_abs;
+  let my_out = my_abs;
+  if (marginMode === "percent") {
+    const travelX = Math.max(0, W - wmW);
+    const travelY = Math.max(0, H - wmH);
+    mx_out = travelX > 0 ? mx_abs / travelX : 0;
+    my_out = travelY > 0 ? my_abs / travelY : 0;
+  }
+
+  return {
+    mx: Math.round(mx_out * 10000) / 10000,
+    my: Math.round(my_out * 10000) / 10000,
+  };
 }
 
 /* ==========================================================================
@@ -216,10 +298,6 @@ export function computeWatermarkRect(cfg, canvasW, canvasH, imgW, imgH) {
 
   const rotMod = _normalizeRotation(cfg.rotation);
 
-  // Size reference uses ORIGINAL (pre-rotation) dims so rotation does
-  // not change the visual size.  A 90° rotation swaps which dimension
-  // is width vs height in the output, but the effective scale factor
-  // stays the same.
   let imgRef, canvasRef;
   if (cfg.sizeReference === "width") {
     imgRef = imgW; canvasRef = canvasW;
@@ -238,7 +316,6 @@ export function computeWatermarkRect(cfg, canvasW, canvasH, imgW, imgH) {
   const scale = target / imgRef;
   if (!isFinite(scale) || scale <= 0) return null;
 
-  // Post-rotation dims (swapped for 90/270).
   let rw, rh;
   if (rotMod === 90 || rotMod === 270) {
     rw = imgH; rh = imgW;
@@ -251,6 +328,7 @@ export function computeWatermarkRect(cfg, canvasW, canvasH, imgW, imgH) {
   const [x, y] = computePosition(
     canvasW, canvasH, wmW, wmH,
     cfg.anchor, cfg.marginX, cfg.marginY,
+    cfg.marginMode,
   );
 
   return { x, y, w: wmW, h: wmH, scale, rotMod, rw, rh };

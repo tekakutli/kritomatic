@@ -18,7 +18,6 @@ from  .tbox_panel_fields   import TEXT_BOXES_PANEL_FIELDS_JS
 from  .tbox_panel_lists    import TEXT_BOXES_PANEL_LISTS_JS
 from  .tbox_panel_scrubs   import TEXT_BOXES_PANEL_SCRUBS_JS
 from  .tbox_panel_bindings import TEXT_BOXES_PANEL_BINDINGS_JS
-from  .tbox_scene          import SCENE_JS
 from  .tbox_dispatch       import DISPATCH_JS
 
 from pgkit.html_shell  import page
@@ -82,7 +81,6 @@ _MODULE_SOURCES = {
     "tbox_panel_lists.js":      TEXT_BOXES_PANEL_LISTS_JS,
     "tbox_panel_scrubs.js":     TEXT_BOXES_PANEL_SCRUBS_JS,
     "tbox_panel_bindings.js":   TEXT_BOXES_PANEL_BINDINGS_JS,
-    "tbox_scene.js":            SCENE_JS,
     "tbox_dispatch.js":         DISPATCH_JS,
     "_boot.js":                 _BOOT_JS,
 }

@@ -1,20 +1,20 @@
 """
 tbox_scene.py — save and load the board.
 
-ES module.  Exports the scene read/write functions.  The scene format
-is settings-only: board defaults, view state, and each item's z-order.
-Items are always re-pulled from Krita; board rectangles are recomputed
-from document bounds by `_rebaseAllItems`.
-
 SCENE CONTENTS
 ==============
     sceneVersion  2
-    type          "text_boxes_scene"
-    board         defaultWidth, gridGap, showWordBoxes, boardScale
+    type          "glyphforge_scene"  (also accepts "text_boxes_scene"
+                                       on load)
+    board         defaultWidth, gridGap, showWordBoxes, boardScale,
+                  formatBundles
     view          zoom, panX, panY
-    items         per-item { id, bx, by, bw, bh, bz } — position data
-                  is re-derived on load, but bz survives so a user's
-                  manual stacking is preserved across reloads
+    items         per-item { id, bx, by, bw, bh, bz,
+                             paragraphFormatId, characterRanges }
+
+Format bundles are persisted so a saved board reloads with the same
+bundles and item assignments.  Character-range assignments are saved
+per item.
 """
 
 SCENE_JS = r"""
@@ -27,8 +27,17 @@ import { pgkitNotifyAll } from "./pgkit/remote_client.js";
 import { flashStatus } from "./pgkit/panel_core.js";
 
 const SCENE_VERSION = 2;
-const SCENE_TYPE    = "text_boxes_scene";
-const SCENE_FILE    = "text_boxes_scene.json";
+const SCENE_TYPE    = "glyphforge_scene";
+const LEGACY_TYPE   = "text_boxes_scene";
+const SCENE_FILE    = "glyphforge_scene.json";
+
+const DEFAULT_FORMAT = {
+  fontFamily: "sans-serif", fontSize: 12, color: "#000000",
+  alignment: "left", rotationDeg: 0,
+  lineHeight: null, letterSpacing: 0,
+  fontWeight: "normal", fontStyle: "normal",
+  strokeColor: "", strokeWidth: 0, inlineSize: 0,
+};
 
 export function buildBoardScene() {
   return {
@@ -40,10 +49,18 @@ export function buildBoardScene() {
       gridGap:       board.gridGap,
       showWordBoxes: board.showWordBoxes,
       boardScale:    board.scale,
+      formatBundles: (board.formatBundles || []).map(b => ({
+        id:     b.id,
+        name:   b.name,
+        mode:   b.mode,
+        format: { ...b.format },
+      })),
     },
     view: { zoom: view.zoom, panX: view.panX, panY: view.panY },
     items: board.items.map(it => ({
       id: it.id, bx: it.bx, by: it.by, bw: it.bw, bh: it.bh, bz: it.bz,
+      paragraphFormatId: it.paragraphFormatId || "",
+      characterRanges:   it.characterRanges || [],
     })),
   };
 }
@@ -63,8 +80,12 @@ export function saveBoardJSON() {
 
 export function applyBoardScene(data) {
   if (!data || typeof data !== "object") throw new Error("not an object");
-  if (data.type && data.type !== SCENE_TYPE) throw new Error("wrong type '" + data.type + "'");
-  if (data.sceneVersion !== SCENE_VERSION) throw new Error("unsupported sceneVersion " + data.sceneVersion);
+  if (data.type && data.type !== SCENE_TYPE && data.type !== LEGACY_TYPE) {
+    throw new Error("wrong type '" + data.type + "'");
+  }
+  if (data.sceneVersion !== SCENE_VERSION) {
+    throw new Error("unsupported sceneVersion " + data.sceneVersion);
+  }
 
   if (data.board) {
     if (typeof data.board.defaultWidth === "number") board.defaultWidth = data.board.defaultWidth;
@@ -72,6 +93,15 @@ export function applyBoardScene(data) {
     if (typeof data.board.showWordBoxes === "boolean") board.showWordBoxes = data.board.showWordBoxes;
     if (typeof data.board.boardScale === "number") board.scale = data.board.boardScale;
     else board.scale = _computeBoardScale();
+
+    if (Array.isArray(data.board.formatBundles)) {
+      board.formatBundles = data.board.formatBundles.map(b => ({
+        id:     b.id,
+        name:   b.name,
+        mode:   b.mode || "paragraph",
+        format: { ...DEFAULT_FORMAT, ...b.format },
+      }));
+    }
   }
   if (data.view) {
     if (typeof data.view.zoom === "number") view.zoom = data.view.zoom;
@@ -80,12 +110,25 @@ export function applyBoardScene(data) {
   }
 
   const savedBz = new Map();
+  const savedBundleAssignments = new Map();
   for (const s of (data.items || [])) {
     if (s && s.id && typeof s.bz === "number") savedBz.set(s.id, s.bz);
+    if (s && s.id) {
+      savedBundleAssignments.set(s.id, {
+        paragraphFormatId: s.paragraphFormatId || "",
+        characterRanges:   Array.isArray(s.characterRanges) ? s.characterRanges : [],
+      });
+    }
   }
   for (const it of board.items) {
     const bz = savedBz.get(it.id);
     if (typeof bz === "number") it.bz = bz;
+
+    const assignment = savedBundleAssignments.get(it.id);
+    if (assignment) {
+      it.paragraphFormatId = assignment.paragraphFormatId;
+      it.characterRanges   = assignment.characterRanges;
+    }
   }
 
   let maxZ = 0;

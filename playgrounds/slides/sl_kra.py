@@ -296,15 +296,15 @@ def _read_attr_or_style(elem, style, name, default=""):
     return default
 
 
-def _process_text_element(elem, transform, shapes):
+def _process_text_element(elem, transform, shapes, dpi=300, doc_scale=(1.0, 1.0)):
     """Extract one <text> element as a shape dict and append to `shapes`."""
     style = _parse_style(elem.attrib.get("style", ""))
 
     font_family = _read_attr_or_style(elem, style, "font-family", "sans-serif")
-    font_size = _parse_float(
+    font_size_pt = _parse_float(
         _read_attr_or_style(elem, style, "font-size", "12"), 12.0)
-    if font_size <= 0:
-        font_size = 12.0
+    if font_size_pt <= 0:
+        font_size_pt = 12.0
 
     fill = _read_attr_or_style(elem, style, "fill", "#000000")
 
@@ -314,75 +314,90 @@ def _process_text_element(elem, transform, shapes):
 
     x_str = _first_tspan_attr(elem, "x") or elem.attrib.get("x")
     y_str = _first_tspan_attr(elem, "y") or elem.attrib.get("y")
-    x = _parse_float(x_str, 0.0)
-    y = _parse_float(y_str, 0.0)
+    x_pt = _parse_float(x_str, 0.0)
+    y_pt = _parse_float(y_str, 0.0)
 
     # inline-size — wrapped text
-    inline_size = None
+    inline_size_pt = None
     if "inline-size" in style:
         try:
-            inline_size = float(style["inline-size"])
+            inline_size_pt = float(style["inline-size"])
         except (TypeError, ValueError):
-            inline_size = None
+            inline_size_pt = None
+
+    dpi_scale = float(dpi) / 72.0
+    x_px = x_pt * dpi_scale
+    y_px = y_pt * dpi_scale
+    font_size_px = font_size_pt * dpi_scale
+    inline_size_px = inline_size_pt * dpi_scale if inline_size_pt else None
 
     # ---- Measure with Qt (fallback: heuristic) ----
-    est_w, est_h = _measure_text(text, font_family, font_size,
-                                 inline_size=inline_size)
-    est_w = max(est_w, font_size)
-    est_h = max(est_h, font_size * 0.6)
+    est_w, est_h = _measure_text(text, font_family, font_size_px,
+                                 inline_size=inline_size_px)
+    est_w = max(est_w, font_size_px)
+    est_h = max(est_h, font_size_px * 0.6)
 
     # Horizontal anchor
     anchor = _read_attr_or_style(elem, style, "text-anchor", "start").lower()
     if anchor == "middle":
-        left_x = x - est_w / 2
+        left_x_px = x_px - est_w / 2
     elif anchor == "end":
-        left_x = x - est_w
+        left_x_px = x_px - est_w
     else:
-        left_x = x
+        left_x_px = x_px
 
     # Vertical baseline
     baseline = _read_attr_or_style(elem, style, "dominant-baseline",
                                    "auto").lower()
     if baseline in ("middle", "central"):
-        top_y = y - est_h / 2
+        top_y_px = y_px - est_h / 2
     elif baseline in ("hanging", "text-before-edge", "text-top"):
-        top_y = y
+        top_y_px = y_px
     elif baseline in ("text-after-edge", "ideographic"):
-        top_y = y - est_h
+        top_y_px = y_px - est_h
     else:
-        top_y = y - font_size * 0.8
+        top_y_px = y_px - font_size_px * 0.8
+
+    dx_doc, dy_doc = doc_scale
+    inv_dx = 1.0 / dx_doc if dx_doc else 1.0
+    inv_dy = 1.0 / dy_doc if dy_doc else 1.0
 
     # Apply accumulated transform to the 4 corners
     if transform is not None:
-        corners = [
-            (left_x,         top_y),
-            (left_x + est_w, top_y),
-            (left_x + est_w, top_y + est_h),
-            (left_x,         top_y + est_h),
+        inv_dpi = 1.0 / dpi_scale if dpi_scale > 0 else 1.0
+        corners_pt = [
+            (left_x_px * inv_dpi,           top_y_px * inv_dpi),
+            ((left_x_px + est_w) * inv_dpi, top_y_px * inv_dpi),
+            ((left_x_px + est_w) * inv_dpi, (top_y_px + est_h) * inv_dpi),
+            (left_x_px * inv_dpi,           (top_y_px + est_h) * inv_dpi),
         ]
-        tcorners = [_apply_mat(transform, cx, cy) for cx, cy in corners]
+        tcorners = [_apply_mat(transform, cx, cy) for cx, cy in corners_pt]
         xs = [p[0] for p in tcorners]
         ys = [p[1] for p in tcorners]
         doc_x = min(xs)
         doc_y = min(ys)
         doc_w = max(xs) - doc_x
         doc_h = max(ys) - doc_y
+        m11, m12, m21, m22, _, _ = transform
+        linear_transform = [m11 * inv_dx, m12, m21, m22 * inv_dy, 0.0, 0.0]
     else:
-        doc_x = left_x
-        doc_y = top_y
+        doc_x = left_x_px
+        doc_y = top_y_px
         doc_w = est_w
         doc_h = est_h
+        linear_transform = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
 
     shapes.append({
-        "text":       text,
-        "x":          doc_x,
-        "y":          doc_y,
-        "w":          max(doc_w, 1.0),
-        "h":          max(doc_h, 1.0),
-        "fontSize":   font_size,
-        "fontFamily": font_family,
-        "color":      fill,
-        "inlineSize": inline_size,
+        "text":            text,
+        "x":               doc_x,
+        "y":               doc_y,
+        "w":               max(doc_w, 1.0),
+        "h":               max(doc_h, 1.0),
+        "fontSize":        font_size_px,
+        "fontFamily":      font_family,
+        "color":           fill,
+        "inlineSize":      inline_size_px,
+        "linearTransform": linear_transform,
     })
 
 
@@ -390,7 +405,7 @@ def _process_text_element(elem, transform, shapes):
 #  SVG parsing
 # --------------------------------------------------------------------------
 
-def parse_svg_text_shapes(svg_content, doc_width=0, doc_height=0):
+def parse_svg_text_shapes(svg_content, doc_width=0, doc_height=0, dpi=300):
     """Parse an SVG string, return every <text> element as a shape in
     DOCUMENT PIXEL coordinates."""
     shapes = []
@@ -425,9 +440,11 @@ def parse_svg_text_shapes(svg_content, doc_width=0, doc_height=0):
                 or abs(vb_x) > 1e-6 or abs(vb_y) > 1e-6):
             root_transform = [sx, 0, 0, sy, -vb_x * sx, -vb_y * sy]
 
+    doc_scale = (1.0, 1.0)
     if doc_width > 0 and doc_height > 0 and svg_w > 0 and svg_h > 0:
         dx = doc_width / svg_w
         dy = doc_height / svg_h
+        doc_scale = (dx, dy)
         if abs(dx - 1.0) > 1e-6 or abs(dy - 1.0) > 1e-6:
             doc_transform = [dx, 0, 0, dy, 0, 0]
             if root_transform is not None:
@@ -445,7 +462,9 @@ def parse_svg_text_shapes(svg_content, doc_width=0, doc_height=0):
             combined = inherited
 
         if _local_name(elem.tag) == "text":
-            _process_text_element(elem, combined, shapes)
+            _process_text_element(
+                elem, combined, shapes, dpi=dpi, doc_scale=doc_scale
+            )
 
         for child in elem:
             visit(child, combined)
@@ -460,7 +479,7 @@ def parse_svg_text_shapes(svg_content, doc_width=0, doc_height=0):
 
 def parse_kra_text_shapes(kra_path):
     """Parse a .kra file: return document dims and every text shape."""
-    result = {"width": 0, "height": 0, "shapes": [], "error": None}
+    result = {"width": 0, "height": 0, "shapes": [], "error": None, "dpi": 300}
 
     try:
         with zipfile.ZipFile(kra_path) as zf:
@@ -481,6 +500,13 @@ def parse_kra_text_shapes(kra_path):
                     try:
                         result["width"] = int(float(elem.attrib["width"]))
                         result["height"] = int(float(elem.attrib["height"]))
+                        for attr in ("x-res", "y-res", "resolution", "dpi"):
+                            if attr in elem.attrib:
+                                try:
+                                    result["dpi"] = int(float(elem.attrib[attr]))
+                                    break
+                                except ValueError:
+                                    pass
                         break
                     except ValueError:
                         pass
@@ -520,6 +546,7 @@ def parse_kra_text_shapes(kra_path):
                     svg_content,
                     doc_width=result["width"],
                     doc_height=result["height"],
+                    dpi=result["dpi"],
                 )
                 if layer_shapes:
                     all_shapes.extend(layer_shapes)

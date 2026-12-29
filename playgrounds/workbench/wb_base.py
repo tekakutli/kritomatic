@@ -308,6 +308,61 @@ WB_CSS = """
     width: 100%; height: 100%; border: 0;
   }
 
+  /* ---- Empty state — shown when there are zero open tabs --------- *
+   * See wb_client.py, wbUpdateEmptyState().  The element lives in  *
+   * WB_BODY (below) with no `hidden` attribute, so it is visible   *
+   * by default when the page loads; wbCreateTab / wbRemoveTab      *
+   * toggle it as the tab count changes.                            *
+   * -------------------------------------------------------------- */
+  #wbEmptyState {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 24px;
+    pointer-events: none;
+    user-select: none;
+    overflow: hidden;
+    padding: 20px;
+  }
+  #wbEmptyState[hidden] { display: none; }
+
+  #wbEmptyState .wb-empty-word {
+    font-family: 'JetBrains Mono', 'Fira Code', 'Consolas', 'SF Mono', monospace;
+    font-weight: 700;
+    font-size: clamp(16px, min(18vmin, 10vw), 280px);
+    letter-spacing: 0.10em;
+    text-transform: lowercase;
+    color: rgba(0, 229, 255, 0.025);
+    text-shadow:
+      0 0 40px rgba(0, 229, 255, 0.04),
+      0 0 100px rgba(0, 229, 255, 0.02),
+      0 0 180px rgba(0, 229, 255, 0.01);
+    white-space: nowrap;
+    line-height: 1;
+    /* Compensate for trailing letter-spacing so the word appears
+       centered rather than shifted right by one letter-spacing. */
+    padding-left: 0.10em;
+  }
+
+  #wbEmptyState .wb-empty-hint {
+    font-family: 'JetBrains Mono', 'Fira Code', 'Consolas', 'SF Mono', monospace;
+    font-size: 10px;
+    letter-spacing: 0.18em;
+    text-transform: uppercase;
+    font-weight: 700;
+    color: #3d4756;
+    text-align: center;
+    line-height: 1.6;
+  }
+  #wbEmptyState .wb-empty-hint .plus {
+    color: #00e5ff;
+    font-size: 13px;
+    font-weight: 700;
+  }
+
   .wb-banner {
     position: fixed;
     left: 50%;
@@ -338,6 +393,11 @@ WB_BODY = """
           title="Manage playgrounds (running + available to start)">&#9881;</button>
   <div id="wbStartPopup" hidden></div>
 </div>
-<div id="wbFrameContainer"></div>
+<div id="wbFrameContainer">
+  <div id="wbEmptyState">
+    <div class="wb-empty-word">kritomatic</div>
+    <div class="wb-empty-hint">no playgrounds open &mdash; press <span class="plus">+</span> to start one</div>
+  </div>
+</div>
 <div id="wbBanner" class="wb-banner"></div>
 """

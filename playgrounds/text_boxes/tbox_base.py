@@ -293,9 +293,13 @@ TEXT_BOXES_PANEL_BODY = r"""
     <hr>
 
     <div class="row">
-      <button id="exportJsonBtn"
-              title="Download a JSON dump of the text shapes pulled from Krita">
-        Export as JSON
+      <button id="exportWithWordsBtn"
+              title="Download JSON with text objects AND their per-word boxes (children included — full dump for word-level comparison)">
+        Export text + words
+      </button>
+      <button id="exportTextOnlyBtn"
+              title="Download JSON with just the text objects (no per-word boxes — parents only)">
+        Export text only
       </button>
     </div>
 """

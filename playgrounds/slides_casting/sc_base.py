@@ -139,6 +139,39 @@ SC_SPECIFIC_CSS = r"""
     border-color: rgba(255, 230, 0, 0.7);
     color: #ffe600;
   }
+  #ui .field input#scOutInput {
+    flex: 1 1 auto;
+    min-width: 0;
+    background: transparent;
+    border: 0;
+    border-bottom: 1px solid #223040;
+    color: #00e5ff;
+    font-family: inherit;
+    font-size: 11px;
+    font-weight: 700;
+    padding: 3px 4px;
+    outline: none;
+  }
+  #ui .field input#scOutInput:focus {
+    border-bottom-color: #00e5ff;
+  }
+
+  #ui button#scGenBtn {
+    flex: 0 0 auto;
+    border-color: rgba(140, 225, 160, 0.72);
+    color: #b8f0c8;
+    font-size: 10px;
+    padding: 3px 10px;
+  }
+  #ui button#scGenBtn:hover:not(:disabled) {
+    border-color: rgba(160, 240, 180, 1.0);
+    background: rgba(140, 225, 160, 0.10);
+    color: #d8ffe0;
+  }
+  #ui button#scGenBtn:disabled {
+    cursor: wait;
+    opacity: 0.85;
+  }
 
   /* ============================================================
      FIXED LEFT SIDEBAR LAYOUT (from kra_inspector)
@@ -319,6 +352,13 @@ SC_BODY = (
     +   '<input type="text" id="scFilterInput" '
     +     'placeholder="filename or text" '
     +     'autocomplete="off" spellcheck="false">'
+    + '</div>'
+    + '<div class="field">'
+    +   '<label>Output</label>'
+    +   '<input type="text" id="scOutInput" '
+    +     'placeholder="/tmp/slide.kra" '
+    +     'autocomplete="off" spellcheck="false">'
+    +   '<button id="scGenBtn">Generate .kra</button>'
     + '</div>'
     + '<div class="scDropZone" id="scSourceDrop" data-role="source">'
     +   '<label>Source</label>'

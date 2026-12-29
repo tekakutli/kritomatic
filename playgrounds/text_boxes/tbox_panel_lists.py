@@ -1,9 +1,22 @@
 """
 tbox_panel_lists.py — the item list, the cursor readout, the document
-picker, and the canvas-JSON export.
+picker, and the canvas-JSON exports.
 
 `syncDocPicker()` populates the `<select id="docPicker">` from
 `board.availableDocuments` and highlights `board.displayedDocumentPath`.
+
+JSON EXPORTS
+============
+Two exports, semantically symmetric:
+
+    exportTextWithWords   text objects + per-word boxes (children)
+    exportTextOnly        text objects only (parents, no children)
+
+Both share the same envelope (`exportedAt`, `window`, `view`, `board`,
+`document`, `canvasTransform`).  Only the `items[]` payload differs:
+`exportTextWithWords` adds `document.wordBoxes`, `document.unionBounds`,
+`documentScreen.shapeBounds`, and the `expected*` / `actual*` comparison
+fields; `exportTextOnly` drops all of those.
 """
 
 TEXT_BOXES_PANEL_LISTS_JS = r"""
@@ -188,25 +201,14 @@ export function clearCursorReadout() {
 }
 
 /* ==========================================================================
-   CANVAS JSON EXPORT
-   ==========================================================================
-   Full per-word data for comparison against the scripter ink-dump.
-   Breaking change vs. the old export: `document.wordBoxes` is now an
-   array of `{word, docCorners, docBounds, screenCorners}` objects,
-   not a count.
+   SHARED EXPORT HELPERS
    ========================================================================== */
 
-export function exportCanvasJSON() {
-  // doc-pixel -> screen-pixel transform (constant for the whole doc)
+function _exportEnvelope() {
   const [docOriginScreenX, docOriginScreenY] = b2s(0, 0);
   const docToScreenScale = board.scale * view.zoom;
 
-  const docToScreen = (dx, dy) => [
-    dx * docToScreenScale + docOriginScreenX,
-    dy * docToScreenScale + docOriginScreenY,
-  ];
-
-  const data = {
+  return {
     exportedAt: new Date().toISOString(),
     window: {
       innerWidth:       window.innerWidth,
@@ -215,12 +217,9 @@ export function exportCanvasJSON() {
     },
     view: { zoom: view.zoom, panX: view.panX, panY: view.panY },
     board: {
-      defaultWidth:  board.defaultWidth,
-      boardScale:    board.scale,
-      gridGap:       board.gridGap,
-      scaleUserSet:  board._scaleUserSet,
-      autoFitDone:   board._autoFitDone,
-      showWordBoxes: board.showWordBoxes,
+      defaultWidth: board.defaultWidth,
+      boardScale:   board.scale,
+      gridGap:      board.gridGap,
     },
     document: board.documentPath
       ? {
@@ -230,13 +229,51 @@ export function exportCanvasJSON() {
           height: board.documentHeight,
         }
       : null,
-    contentBounds: _contentBounds(),
     canvasTransform: {
       docToScreenScale,
       docOriginOnScreen: { x: docOriginScreenX, y: docOriginScreenY },
     },
     items: [],
   };
+}
+
+function _downloadJSON(data, filename, flashMsg) {
+  const text = JSON.stringify(data, null, 2);
+  const url  = "data:application/json;charset=utf-8," + encodeURIComponent(text);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.style.display = "none";
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  flashStatus(flashMsg, "ok");
+}
+
+/* ==========================================================================
+   EXPORT — TEXT + WORDS
+   ==========================================================================
+   Full dump: text objects with all their children (word boxes), plus
+   the expected/actual comparison fields.  Semantically the mirror of
+   exportTextOnly below.
+   ========================================================================== */
+
+export function exportTextWithWords() {
+  const data = _exportEnvelope();
+  const docToScreenScale = data.canvasTransform.docToScreenScale;
+  const docOriginScreenX = data.canvasTransform.docOriginOnScreen.x;
+  const docOriginScreenY = data.canvasTransform.docOriginOnScreen.y;
+
+  // Full envelope gets the extra flags the lean one omits.
+  data.board.scaleUserSet  = board._scaleUserSet;
+  data.board.autoFitDone   = board._autoFitDone;
+  data.board.showWordBoxes = board.showWordBoxes;
+  data.contentBounds       = _contentBounds();
+
+  const docToScreen = (dx, dy) => [
+    dx * docToScreenScale + docOriginScreenX,
+    dy * docToScreenScale + docOriginScreenY,
+  ];
 
   for (const it of board.items) {
     const [scrX, scrY] = b2s(it.bx, it.by);
@@ -370,15 +407,68 @@ export function exportCanvasJSON() {
     });
   }
 
-  const text = JSON.stringify(data, null, 2);
-  const url  = "data:application/json;charset=utf-8," + encodeURIComponent(text);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = "text_boxes.json";
-  a.style.display = "none";
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  flashStatus("exported " + board.items.length + " item(s)", "ok");
+  _downloadJSON(
+    data,
+    "text_boxes_text_with_words.json",
+    "exported " + board.items.length + " text object(s) with words"
+  );
+}
+
+/* ==========================================================================
+   EXPORT — TEXT ONLY
+   ==========================================================================
+   Lean dump: only the parent text objects.  No wordBoxes, no
+   unionBounds, no documentScreen, no expected/actual lists.  The
+   mirror of exportTextWithWords.
+   ========================================================================== */
+
+export function exportTextOnly() {
+  const data = _exportEnvelope();
+
+  for (const it of board.items) {
+    const [scrX, scrY] = b2s(it.bx, it.by);
+
+    data.items.push({
+      id:           it.id,
+      documentPath: it.documentPath,
+      documentName: it.documentName,
+      layerName:    it.layerName,
+      textIndex:    it.textIndex,
+      text:         it.text,
+
+      fontFamily:  it.fontFamily,
+      fontSize:    it.fontSize,
+      color:       it.color,
+      alignment:   it.alignment,
+      rotationDeg: it.rotationDeg,
+
+      // shape-level geometry in doc space
+      document: {
+        x:              it.x,
+        y:              it.y,
+        shapeBounds:    it.shapeBounds,
+        documentWidth:  it.documentWidth,
+        documentHeight: it.documentHeight,
+      },
+
+      // card position in board space
+      board: {
+        x:       it.bx,
+        y:       it.by,
+        w:       it.bw,
+        h:       it.bh,
+        screenX: scrX,
+        screenY: scrY,
+        screenW: it.bw * view.zoom,
+        screenH: it.bh * view.zoom,
+      },
+    });
+  }
+
+  _downloadJSON(
+    data,
+    "text_boxes_text_only.json",
+    "exported " + board.items.length + " text object(s)"
+  );
 }
 """

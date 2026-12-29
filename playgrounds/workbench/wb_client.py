@@ -190,6 +190,22 @@ WB_CLIENT_JS = r"""
    already-running names, so page reloads converge to the same set
    of tabs.  See that function for the details.
 
+   EMPTY STATE
+   ===========
+   When there are zero open tabs the `#wbFrameContainer` region
+   would otherwise be blank.  `#wbEmptyState` (defined in wb_base.py
+   WB_BODY, styled in WB_CSS) renders a large, faint "kritomatic"
+   word plus a hint line over that region.  It is visible by default
+   (no `hidden` attribute in the markup), so it appears immediately
+   on first paint before the hub even connects — which is the case
+   the empty state is for.
+
+   `wbUpdateEmptyState()` toggles its `hidden` attribute based on
+   `_wb.tabs.size`.  It is called from `wbCreateTab` and
+   `wbRemoveTab` — the only two places the tab count changes — so
+   the empty state stays in sync with the actual tab set without a
+   separate broadcast hook or a per-broadcast recompute.
+
    OPTIMIZATIONS
    =============
    Five changes, all behaviour-preserving.  They target the hot
@@ -524,6 +540,8 @@ function wbCreateTab(pg, base) {
   _wb.tabs.set(name, { tabEl, iframeEl, url });
 
   if ((location.hash || "").slice(1) === name) wbActivateTab(name);
+
+  wbUpdateEmptyState();
 }
 
 function wbRemoveTab(name) {
@@ -539,6 +557,21 @@ function wbRemoveTab(name) {
       wbActivateTab(Array.from(_wb.tabs.keys()).sort()[0]);
     }
   }
+
+  wbUpdateEmptyState();
+}
+
+/* ============ EMPTY STATE ============ */
+
+/* Shown inside #wbFrameContainer when there are zero open tabs.
+   The #wbEmptyState element lives in the HTML (WB_BODY, wb_base.py)
+   and is visible by default.  wbCreateTab and wbRemoveTab call this
+   after every tab mutation so the empty state stays in sync with
+   _wb.tabs.size without a separate broadcast hook. */
+function wbUpdateEmptyState() {
+  const el = document.getElementById("wbEmptyState");
+  if (!el) return;
+  el.hidden = _wb.tabs.size > 0;
 }
 
 /* Activate a tab.  See the module docstring, OPTIMIZATIONS: this

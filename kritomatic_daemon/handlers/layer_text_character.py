@@ -363,7 +363,10 @@ def handle_character_patch(doc, layer, old_shape, patch, current,
 
     marker = f">{text}<"
     new_shape = None
-    for s in layer.shapes():
+    # Iterate REVERSED — layer.shapes() returns bottom-to-top, so the
+    # shape we just added is the LAST one.  Checking newest-first
+    # avoids picking an older shape that shares the same text.
+    for s in reversed(list(layer.shapes())):
         try:
             if marker in s.toSvg():
                 new_shape = s

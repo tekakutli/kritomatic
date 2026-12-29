@@ -19,7 +19,11 @@ TEXT_BOXES_PANEL_BINDINGS_JS = r"""
 import {
   board, bringToTop, arrangeGrid, fitAll, groupByFormat,
 } from "./tbox_core.js";
-import { syncItemList, syncDocPicker, exportCanvasJSON, clearCursorReadout } from "./tbox_panel_lists.js";
+import {
+  syncItemList, syncDocPicker,
+  exportTextWithWords, exportTextOnly,
+  clearCursorReadout,
+} from "./tbox_panel_lists.js";
 import { _syncEditor, syncPanelSliders } from "./tbox_panel_fields.js";
 import {
   refreshFromKrita, activateItemDocument,
@@ -176,24 +180,26 @@ export function pgkitHandleSelect(level, name) {
    ========================================================================== */
 
 export function installPanelBindings() {
-  const refreshBtn    = document.getElementById("refreshBtn");
-  const gridBtn       = document.getElementById("gridBtn");
-  const fitBtn        = document.getElementById("fitBtn");
-  const resetBtn      = document.getElementById("resetBtn");
-  const groupBtn      = document.getElementById("groupBtn");
-  const clearBtn      = document.getElementById("clearBtn");
-  const exportJsonBtn = document.getElementById("exportJsonBtn");
-  const rebindDocBtn  = document.getElementById("rebindDocBtn");
-  const docPicker     = document.getElementById("docPicker");
+  const refreshBtn         = document.getElementById("refreshBtn");
+  const gridBtn            = document.getElementById("gridBtn");
+  const fitBtn             = document.getElementById("fitBtn");
+  const resetBtn           = document.getElementById("resetBtn");
+  const groupBtn           = document.getElementById("groupBtn");
+  const clearBtn           = document.getElementById("clearBtn");
+  const exportWithWordsBtn = document.getElementById("exportWithWordsBtn");
+  const exportTextOnlyBtn  = document.getElementById("exportTextOnlyBtn");
+  const rebindDocBtn       = document.getElementById("rebindDocBtn");
+  const docPicker          = document.getElementById("docPicker");
 
-  if (refreshBtn)    refreshBtn.addEventListener("click", refreshFromKrita);
-  if (gridBtn)       gridBtn.addEventListener("click", _arrangeGridAction);
-  if (fitBtn)        fitBtn.addEventListener("click", _fitAction);
-  if (resetBtn)      resetBtn.addEventListener("click", _resetViewAction);
-  if (groupBtn)      groupBtn.addEventListener("click", _groupByFormatAction);
-  if (clearBtn)      clearBtn.addEventListener("click", _clearBoardAction);
-  if (exportJsonBtn) exportJsonBtn.addEventListener("click", exportCanvasJSON);
-  if (rebindDocBtn)  rebindDocBtn.addEventListener("click", _rebindDocAction);
+  if (refreshBtn)         refreshBtn.addEventListener("click", refreshFromKrita);
+  if (gridBtn)            gridBtn.addEventListener("click", _arrangeGridAction);
+  if (fitBtn)             fitBtn.addEventListener("click", _fitAction);
+  if (resetBtn)           resetBtn.addEventListener("click", _resetViewAction);
+  if (groupBtn)           groupBtn.addEventListener("click", _groupByFormatAction);
+  if (clearBtn)           clearBtn.addEventListener("click", _clearBoardAction);
+  if (exportWithWordsBtn) exportWithWordsBtn.addEventListener("click", exportTextWithWords);
+  if (exportTextOnlyBtn)  exportTextOnlyBtn.addEventListener("click", exportTextOnly);
+  if (rebindDocBtn)       rebindDocBtn.addEventListener("click", _rebindDocAction);
 
   if (docPicker) {
     docPicker.addEventListener("change", () => {
@@ -249,8 +255,24 @@ pgkitRegisterAction("action.groupByFormat", {
   label: "Group by format", scope: "global", run: _groupByFormatAction, meta: { variant: "plain" },
 });
 
-pgkitRegisterAction("action.exportCanvasJSON", {
-  label: "Export as JSON", scope: "global", run: exportCanvasJSON, meta: { variant: "plain" },
+pgkitRegisterAction("action.exportTextWithWords", {
+  label: "Export text + words",
+  scope: "global",
+  run:   exportTextWithWords,
+  meta:  {
+    variant: "plain",
+    description: "JSON dump of text objects and their per-word boxes (children included).",
+  },
+});
+
+pgkitRegisterAction("action.exportTextOnly", {
+  label: "Export text only",
+  scope: "global",
+  run:   exportTextOnly,
+  meta:  {
+    variant: "plain",
+    description: "JSON dump of text objects only (parents, no per-word data).",
+  },
 });
 
 pgkitRegisterAction("action.clearBoard", {

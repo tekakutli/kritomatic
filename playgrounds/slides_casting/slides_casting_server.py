@@ -14,6 +14,7 @@ from pgruntime.ports import port_for
 
 from . import sc_kra
 from . import sc_cache
+from . import sc_generate
 
 
 PLAYGROUND_ID   = "slides_casting"
@@ -140,6 +141,50 @@ def handle_scan_directory(payload):
     return {"success": True, "slots": slots}
 
 
+def handle_generate_kra(payload):
+    if not isinstance(payload, dict):
+        return {"success": False, "message": "expected JSON object"}
+
+    shapes = payload.get("shapes", [])
+    if not isinstance(shapes, list) or len(shapes) == 0:
+        return {"success": False, "message": "shapes list required"}
+
+    try:
+        canvas_w = int(payload.get("canvas_width", 0) or 0)
+        canvas_h = int(payload.get("canvas_height", 0) or 0)
+    except (TypeError, ValueError):
+        return {"success": False,
+                "message": "canvas_width / canvas_height must be integers"}
+    if canvas_w <= 0 or canvas_h <= 0:
+        return {"success": False,
+                "message": "canvas_width and canvas_height required"}
+
+    output_path = str(payload.get("output_path", "")).strip()
+    if not output_path:
+        return {"success": False, "message": "output_path required"}
+
+    source_kind = str(payload.get("source_kind", "") or "")
+    source_b64  = str(payload.get("source_b64", "") or "")
+
+    _log(f"generate_kra: {len(shapes)} shape(s) → {output_path!r} "
+         f"(canvas {canvas_w}×{canvas_h}, source={source_kind or 'none'})")
+
+    ok, msg = sc_generate.generate_kra(
+        shapes=shapes,
+        canvas_w=canvas_w,
+        canvas_h=canvas_h,
+        output_path=output_path,
+        source_kind=source_kind,
+        source_b64=source_b64,
+    )
+    if ok:
+        _log(f"generate_kra OK: {msg}")
+        return {"success": True, "message": msg,
+                "output_path": str(Path(output_path).expanduser().resolve())}
+    _log(f"generate_kra FAILED: {msg}")
+    return {"success": False, "message": msg}
+
+
 def handle_version(_payload):
     return {"success": True, "version": ""}
 
@@ -153,6 +198,7 @@ handle_playground_reregister = reregister_handler(
 ROUTES = {
     "/version":               handle_version,
     "/scan_directory":        handle_scan_directory,
+    "/generate_kra":          handle_generate_kra,
     "/playground_reregister": handle_playground_reregister,
 }
 

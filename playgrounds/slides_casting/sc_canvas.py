@@ -60,6 +60,10 @@ export function clearSelectedSlot() {
   drawSource();
 }
 
+export function getSelectedSlot() {
+  return _selectedSlot;
+}
+
 /* ==========================================================================
    ELEMENT CREATION
    ========================================================================== */

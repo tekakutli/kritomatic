@@ -62,13 +62,23 @@ const TEXT_DEBOUNCE_MS = 250;
 const _pendingTextEdits = new Map();
 let   _globalRefreshTimer = null;
 
+const _PATCH_KEY_MAP = {
+  text:        "text",
+  fontFamily:  "font_family",
+  fontSize:    "font_size",
+  color:       "color",
+  alignment:   "alignment",
+  rotationDeg: "rotation_deg",
+};
+
 function _queueItemTextPatch(itemId, key, value) {
   let entry = _pendingTextEdits.get(itemId);
   if (!entry) {
     entry = { patch: {}, timer: null };
     _pendingTextEdits.set(itemId, entry);
   }
-  entry.patch[key] = value;
+  const patchKey = _PATCH_KEY_MAP[key] || key;
+  entry.patch[patchKey] = value;
   if (entry.timer) clearTimeout(entry.timer);
   entry.timer = setTimeout(() => _flushItemTextEdits(itemId), TEXT_DEBOUNCE_MS);
 }

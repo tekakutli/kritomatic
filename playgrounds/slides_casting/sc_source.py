@@ -6,15 +6,14 @@ wm_kra.js (zip dimension reading).  Accepts a .kra / .krz or an image
 file, extracts the canvas "area" (width × height), and dispatches a
 `sc-source-changed` event so sc_canvas.js can redraw.
 
+`sourceState.dataUrl` holds the raw base64 payload (image data URL for
+images, raw base64 for .kra).  Used by the Generate .kra flow to send
+the source to the server for embedding.
+
 The source state is CLIENT-SIDE ONLY — no server sync.  It's purely
 for the canvas preview in the right-side area.  The slides grid in
 the sidebar is independent (it scans a whole directory via
 /scan_directory).
-
-Dispatch contract:
-  · window event "sc-source-changed" — fired after any mutation of
-    sourceState (load, clear, showSource toggle).  Listeners
-    (sc_canvas.js's drawSource) read sourceState directly.
 """
 
 SC_SOURCE_JS = r"""
@@ -30,7 +29,8 @@ export const sourceState = {
   width:      0,
   height:     0,
   img:        null,    // HTMLImageElement — image sources only
-  showSource: true,    // draw image content as the canvas backdrop
+  dataUrl:    "",      // base64 payload — for generate; image: full data URL; .kra: raw base64
+  showSource: true,
 };
 
 /* ==========================================================================
@@ -87,11 +87,12 @@ async function _handleSourceFile(file) {
     if (isKra) {
       const buf = await file.arrayBuffer();
       const dims = await _readKraDimensionsFromBuffer(buf);
-      sourceState.kind   = "kra";
-      sourceState.name   = name;
-      sourceState.width  = dims.width;
-      sourceState.height = dims.height;
-      sourceState.img    = null;
+      sourceState.kind    = "kra";
+      sourceState.name    = name;
+      sourceState.width   = dims.width;
+      sourceState.height  = dims.height;
+      sourceState.img     = null;
+      sourceState.dataUrl = _arrayBufferToBase64(buf);
       _updateUI();
       _dispatchChange();
       flashStatus(
@@ -99,11 +100,12 @@ async function _handleSourceFile(file) {
     } else {
       const dataUrl = await _fileToDataUrl(file);
       const img = await _loadImageFromDataUrl(dataUrl);
-      sourceState.kind   = "image";
-      sourceState.name   = name;
-      sourceState.width  = img.naturalWidth;
-      sourceState.height = img.naturalHeight;
-      sourceState.img    = img;
+      sourceState.kind    = "image";
+      sourceState.name    = name;
+      sourceState.width   = img.naturalWidth;
+      sourceState.height  = img.naturalHeight;
+      sourceState.img     = img;
+      sourceState.dataUrl = dataUrl;
       _updateUI();
       _dispatchChange();
       flashStatus(
@@ -117,11 +119,12 @@ async function _handleSourceFile(file) {
 }
 
 function _clearSource() {
-  sourceState.kind   = "";
-  sourceState.name   = "";
-  sourceState.width  = 0;
-  sourceState.height = 0;
-  sourceState.img    = null;
+  sourceState.kind    = "";
+  sourceState.name    = "";
+  sourceState.width   = 0;
+  sourceState.height  = 0;
+  sourceState.img     = null;
+  sourceState.dataUrl = "";
   _updateUI();
   _dispatchChange();
 }
@@ -200,6 +203,16 @@ function _fileToDataUrl(file) {
   });
 }
 
+function _arrayBufferToBase64(buf) {
+  const bytes = new Uint8Array(buf);
+  const chunk = 8192;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
 function _loadImageFromDataUrl(dataUrl) {
   return new Promise((resolve, reject) => {
     const img = new Image();
@@ -211,10 +224,6 @@ function _loadImageFromDataUrl(dataUrl) {
 
 /* ==========================================================================
    .KRA DIMENSIONS READER (from watermark's wm_kra.js)
-
-   Brute-force ZIP central-directory scan to find maindoc.xml, then
-   extract width/height attributes from the <IMAGE> tag (or the first
-   tag that carries both attributes).
    ========================================================================== */
 
 async function _readKraDimensionsFromBuffer(buf) {
